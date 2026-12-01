@@ -59,15 +59,19 @@ Standard AWS S3 general-purpose buckets on HTTPS service endpoints support savin
 
 For a private gateway, turn on **Verify editor saves automatically** when adding or editing a connection. Galiot stores this preference in the local vault database. On a successful bucket listing, the server starts a background check on one random object under `.galiot-editor-check/`. It verifies that PutObject rejects a mismatched ETag, accepts a matching ETag, and returns the expected data, then removes the test object and any versions the gateway reports. It needs permission to create, read, and delete the test object (including its versions if applicable). Retention, versioning, or a dropped connection can leave test data behind. Failed checks leave the editor read-only. Results are cached for ten minutes in the server session; vault lock, session expiration, and server restart discard them. The preference is local and is not transferred when sharing or importing a connection.
 
-The automatic test covers editor saves only. Operators can still certify each operation manually after verifying that a stale ETag is rejected and the original object survives. The server-path integration suite in section 7 checks this on temporary keys. By default a move stops before copying. Ordinary copy remains available.
+The automatic test covers editor saves only. **Copy to** and **Rename or move** require an unused destination key. Galiot sends `If-None-Match: *` on the CopyObject request, or on CompleteMultipartUpload for objects over 5 GiB. For a folder, Galiot checks every mapped destination before copying and applies the condition again as it writes each object. A collision during the copy can leave completed copies at the destination. Source deletion begins only after every copy succeeds. [CopyObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html) · [CompleteMultipartUpload](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html) · [Galiot copy implementation](../src/server/api.ts)
+
+On a private gateway, run the server-path integration suite in section 7 on disposable test keys. It reports which operations the gateway enforced. Enable only the operations verified for that exact bucket. For example, a gateway that passes all checks can use the following configuration.
 
 ```bash
-export GALIOT_S3_CONDITIONS='{"https://s3.example.com/archive/":["put","move"]}'
+export GALIOT_S3_CONDITIONS='{"https://s3.example.com/archive/":["put","move","copy-create","multipart-create"]}'
 ```
 
 Use the exact bucket-root URL including addressing style, gateway path, port and trailing slash. A virtual-hosted bucket at the domain root uses `https://archive.s3.example.com/`. Enable `put` for verified PutObject If-Match. Enable `move` after verifying CopyObject and UploadPartCopy source If-Match and DeleteObject If-Match. Apply the setting to the server process and repeat verification after gateway or proxy changes.
 
-Connections with custom request headers keep the read-only editor and copy-only behavior because the same URL may route to a different provider or tenant. When a move copies a versioned source, Galiot retains all sources and reports the copy outcome. Review version history before deleting. A later version can have the same ETag as the copied one.
+Enable `copy-create` for destination If-None-Match on CopyObject, and `multipart-create` for destination If-None-Match on CompleteMultipartUpload. The existing `put`, `copy`, and `move` settings do not certify either destination check. Connections with custom request headers cannot use URL-based certifications because a header may select another tenant. [Capability checks](../src/s3/client.ts)
+
+When a move copies a versioned source, Galiot retains all sources and reports the copy outcome. Review version history before deleting. A later version can have the same ETag as the copied one.
 
 Copying an object larger than 5 GiB uses multiple requests. For mutable source versions, `copy` enables multipart copies after the gateway has demonstrated copy-source precondition enforcement. The `move` setting includes this capability. An immutable version ID also allows Galiot to read every part from the same revision.
 

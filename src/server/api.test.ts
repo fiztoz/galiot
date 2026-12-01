@@ -277,7 +277,7 @@ describe('server-side file operations', () => {
   let previousConditions: string | undefined;
   beforeEach(() => {
     previousConditions = process.env.GALIOT_S3_CONDITIONS;
-    process.env.GALIOT_S3_CONDITIONS = JSON.stringify({ 'https://s3.example.com/archive/': ['put', 'move'] });
+    process.env.GALIOT_S3_CONDITIONS = JSON.stringify({ 'https://s3.example.com/archive/': ['put', 'move', 'copy-create', 'multipart-create'] });
   });
   afterEach(() => {
     if (previousConditions === undefined) delete process.env.GALIOT_S3_CONDITIONS;
@@ -311,6 +311,7 @@ describe('server-side file operations', () => {
     expect(calls[0]?.method).toBe('HEAD');
     expect(calls[1]?.method).toBe('PUT');
     expect(calls[1]?.headers['x-amz-copy-source']).toBe('/archive/a.txt');
+    expect(calls[1]?.headers['if-none-match']).toBe('*');
     expect(calls[1]?.url).toBe('https://s3.example.com/archive/b.txt');
   });
 
@@ -318,6 +319,7 @@ describe('server-side file operations', () => {
     const sessions = new SessionStore();
     const { calls, forward } = scripted([
       { body: LIST_TWO },
+      { status: 404 }, { status: 404 },
       { headers: { 'content-length': '1', etag: '"source-x"' } },
       { body: '<CopyObjectResult><ETag>"x"</ETag></CopyObjectResult>' },
       { headers: { 'content-length': '2', etag: '"source-y"' } },
@@ -330,12 +332,44 @@ describe('server-side file operations', () => {
 
     const response = await handleAppRequest(callRequest(sessionId, { op: 'rename', sourceKey: 'a/', destKey: 'b/' }), options);
     expect(((await response.json()) as { result: { moved: number } }).result.moved).toBe(2);
-    expect(calls.map((c) => c.method)).toEqual(['GET', 'HEAD', 'PUT', 'HEAD', 'PUT', 'DELETE', 'DELETE']);
-    expect(calls[2]?.headers['x-amz-copy-source']).toBe('/archive/a/x.txt');
-    expect(calls[4]?.headers['x-amz-copy-source']).toBe('/archive/a/y.txt');
-    expect(calls[2]?.headers['x-amz-copy-source-if-match']).toBe('"source-x"');
-    expect(calls[5]?.headers['if-match']).toBe('"source-x"');
-    expect(calls[6]?.headers['if-match']).toBe('"source-y"');
+    expect(calls.map((c) => c.method)).toEqual(['GET', 'HEAD', 'HEAD', 'HEAD', 'PUT', 'HEAD', 'PUT', 'DELETE', 'DELETE']);
+    expect(calls[4]?.headers).toMatchObject({ 'x-amz-copy-source': '/archive/a/x.txt', 'x-amz-copy-source-if-match': '"source-x"', 'if-none-match': '*' });
+    expect(calls[6]?.headers['x-amz-copy-source']).toBe('/archive/a/y.txt');
+    expect(calls[7]?.headers['if-match']).toBe('"source-x"');
+    expect(calls[8]?.headers['if-match']).toBe('"source-y"');
+  });
+
+  test.each(['copy', 'rename'])('%s stops before writing when a later folder member already exists', async op => {
+    const { calls, forward } = scripted([{ body: LIST_TWO }, { status: 404 }, {}]);
+    const options = { expectedToken: GATE, sessions: new SessionStore(), lookup: LOOKUP, forward };
+    const { result } = await (await open(options)).json() as { result: { sessionId: string } };
+    const res = await handleAppRequest(callRequest(result.sessionId, { op, sourceKey: 'a/', destKey: 'b/' }), options);
+    expect(await res.json()).toMatchObject({ ok: false, status: 409, error: expect.stringContaining('b/y.txt') });
+    expect(calls.map(c => c.method)).toEqual(['GET', 'HEAD', 'HEAD']);
+  });
+
+  test('a destination created after preflight stops a rename and all source keys survive', async () => {
+    const { calls, forward } = scripted([
+      { body: LIST_TWO }, { status: 404 }, { status: 404 },
+      { headers: { etag: '"first"' } }, { body: '<CopyObjectResult><ETag>"first"</ETag></CopyObjectResult>' },
+      { headers: { etag: '"second"' } }, { status: 412 },
+    ]);
+    const options = { expectedToken: GATE, sessions: new SessionStore(), lookup: LOOKUP, forward };
+    const { result } = await (await open(options)).json() as { result: { sessionId: string } };
+    const res = await handleAppRequest(callRequest(result.sessionId, { op: 'rename', sourceKey: 'a/', destKey: 'b/' }), options);
+    expect(await res.json()).toMatchObject({ ok: false, status: 409, error: expect.stringContaining('Copied 1 of 2') });
+    expect(calls.at(-1)?.headers['if-none-match']).toBe('*');
+    expect(calls.some(c => c.method === 'DELETE')).toBe(false);
+  });
+
+  test('source conditions alone do not authorize writes to the destination', async () => {
+    process.env.GALIOT_S3_CONDITIONS = JSON.stringify({ 'https://s3.example.com/archive/': ['put', 'copy', 'move'] });
+    const { calls, forward } = scripted([{}]);
+    const options = { expectedToken: GATE, sessions: new SessionStore(), lookup: LOOKUP, forward };
+    const { result } = await (await open(options)).json() as { result: { sessionId: string } };
+    const res = await handleAppRequest(callRequest(result.sessionId, { op: 'copy', sourceKey: 'a', destKey: 'b' }), options);
+    expect(await res.json()).toMatchObject({ ok: false, error: expect.stringContaining('copy-create') });
+    expect(calls.map(c => c.method)).toEqual(['HEAD']);
   });
 
   test('an overlapping ancestor move stops before copying', async () => {
@@ -373,6 +407,7 @@ describe('server-side file operations', () => {
     const res = await handleAppRequest(callRequest(result.sessionId, { op: 'rename', sourceKey: 'a', destKey: 'b' }), options);
     expect(await res.json()).toMatchObject({ ok: false, code: 'InvalidPart' });
     const parts = calls.filter(call => call.method === 'PUT');
+    expect(calls.find(call => call.method === 'POST' && new URL(call.url).searchParams.has('uploadId'))?.headers['if-none-match']).toBe('*');
     expect(parts).toHaveLength(11);
     for (const part of parts) {
       expect(part.headers['x-amz-copy-source-if-match']).toBe('"source"');
@@ -384,7 +419,7 @@ describe('server-side file operations', () => {
   });
 
   test('an unverified gateway cannot assemble a multipart copy from mutable source revisions', async () => {
-    delete process.env.GALIOT_S3_CONDITIONS;
+    process.env.GALIOT_S3_CONDITIONS = JSON.stringify({ 'https://s3.example.com/archive/': ['multipart-create'] });
     const { calls, forward } = scripted([
       { headers: { etag: '"mutable"', 'content-length': String(5 * 1024 ** 3 + 1), 'x-amz-version-id': 'null' } },
     ]);
@@ -555,6 +590,7 @@ describe('server-side file operations', () => {
     expect(response.status).toBe(200);
     expect(calls[0]?.method).toBe('PUT');
     expect(calls[0]?.headers['x-amz-copy-source']).toBe('/archive/a.txt?versionId=v1');
+    expect(calls[0]?.headers['if-none-match']).toBeUndefined();
     expect(calls[0]?.url).toBe('https://s3.example.com/archive/a.txt');
   });
 

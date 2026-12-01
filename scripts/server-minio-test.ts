@@ -18,7 +18,7 @@
 import { createHash } from 'node:crypto';
 import { handleAppRequest } from '../src/server/api';
 import { AwsClient } from '../src/lib/aws4fetch';
-import { S3Client } from '../src/s3/client';
+import { S3Client, S3RequestError } from '../src/s3/client';
 import { buildS3Url } from '../src/s3/url';
 import { readBoundedText } from '../src/lib/boundedBody';
 
@@ -114,6 +114,47 @@ async function checkProviderConditions(prefix: string, aws: AwsClient) {
   const copy = await aws.fetch(dstUrl, { method: 'PUT', headers: { ...copyHeaders, 'x-amz-copy-source-if-match': stale } });
   const guardedCopy = copy.status === 412 && await unchanged(dstUrl, 'keep');
   if (guardedCopy) await direct.copyObject(src, dst, undefined, tag);
+  // Source revision checks and destination creation checks are independent.
+  // Try the latter on a disposable occupied key and verify its bytes survive.
+  await direct.putObject(dst, 'keep destination');
+  const collision = await aws.fetch(dstUrl, {
+    method: 'PUT', headers: { ...copyHeaders, 'x-amz-copy-source-if-match': tag, 'if-none-match': '*' },
+  });
+  let copyCreate = false;
+  if (collision.status === 412 && await unchanged(dstUrl, 'keep destination')) {
+    const fresh = prefix + 'condition-new-copy';
+    try {
+      await direct.copyObject(src, fresh, undefined, tag, '*');
+      copyCreate = await unchanged(buildS3Url(target, fresh), 'original');
+    } catch (error) {
+      if (!(error instanceof S3RequestError)) throw error;
+    }
+  }
+  await direct.putObject(dst, 'keep destination');
+
+  async function completeNew(key: string): Promise<number> {
+    const id = await direct.createMultipartUpload(key);
+    let completed = false;
+    try {
+      const part = await direct.uploadPart(key, id, 1, new Blob(['replacement']));
+      try {
+        await direct.completeMultipartUpload(key, id, [{ PartNumber: 1, ETag: part }], '*');
+        completed = true;
+        return 200;
+      } catch (error) {
+        if (!(error instanceof S3RequestError)) throw error;
+        return error.status;
+      }
+    } finally {
+      if (!completed) {
+        try { await direct.abortMultipartUpload(key, id); }
+        catch (error) { if (!(error instanceof S3RequestError && error.status === 404)) throw error; }
+      }
+    }
+  }
+  const newMultipart = prefix + 'condition-new-multipart';
+  const multipartCreate = await completeNew(dst) === 412 && await unchanged(dstUrl, 'keep destination') &&
+    await completeNew(newMultipart) === 200 && await unchanged(buildS3Url(target, newMultipart), 'replacement');
   let guardedPart = false;
   const uploadId = await direct.createMultipartUpload(dst);
   try {
@@ -135,9 +176,12 @@ async function checkProviderConditions(prefix: string, aws: AwsClient) {
   const move = guardedCopy && guardedPart && guardedDelete;
   // The in-process app uses only the operations this run actually observed.
   const capabilities = [...(put ? ['put'] : []), ...(guardedCopy && guardedPart ? ['copy'] : []), ...(move ? ['move'] : [])];
+  if (copyCreate) capabilities.push('copy-create');
+  if (multipartCreate) capabilities.push('multipart-create');
   process.env.GALIOT_S3_CONDITIONS = JSON.stringify({ [buildS3Url(target).href]: capabilities });
   console.log('  Provider enforced stale ETags:', { put, copy: guardedCopy, part: guardedPart, delete: guardedDelete });
-  return { put, move };
+  console.log('  Provider enforced destination create conditions:', { copyCreate, multipartCreate });
+  return { put, move, copyCreate };
 }
 
 async function main(): Promise<void> {
@@ -238,9 +282,30 @@ async function main(): Promise<void> {
 
   // Server-side file operations.
   await call(sessionId, { op: 'createFolder', key: `${prefix}folder/` });
-  await call(sessionId, { op: 'copy', sourceKey: helloKey, destKey: `${prefix}folder/copy.txt` });
+  const copyKey = `${prefix}folder/copy.txt`;
+  if (conditions.copyCreate) {
+    await call(sessionId, { op: 'copy', sourceKey: helloKey, destKey: copyKey });
+    const copied = await aws.fetch(buildS3Url({ endpoint, bucket, pathStyle: true }, copyKey));
+    check('guarded copy creates the new destination with the source bytes', copied.ok && await copied.text() === 'hello server');
+  } else {
+    let refused = false;
+    try { await call(sessionId, { op: 'copy', sourceKey: helloKey, destKey: copyKey }); }
+    catch (error) { refused = error instanceof Error && error.message.includes('copy-create'); }
+    const missing = await aws.fetch(buildS3Url({ endpoint, bucket, pathStyle: true }, copyKey), { method: 'HEAD' });
+    check('unverified destination writes stop before creating a copy', refused && missing.status === 404);
+  }
+  await call(sessionId, { op: 'putText', key: copyKey, body: 'keep destination', contentType: 'text/plain' });
+  for (const op of ['copy', 'rename']) {
+    let refused = false;
+    try { await call(sessionId, { op, sourceKey: helloKey, destKey: copyKey }); }
+    catch (error) { refused = error instanceof Error && /destination exists|not been verified/.test(error.message); }
+    const original = await aws.fetch(buildS3Url({ endpoint, bucket, pathStyle: true }, helloKey));
+    const destination = await aws.fetch(buildS3Url({ endpoint, bucket, pathStyle: true }, copyKey));
+    check(`${op} preserves both objects on a destination collision`, refused &&
+      await original.text() === 'hello server' && await destination.text() === 'keep destination');
+  }
   const inFolder = await call<{ objects: { key: string }[] }>(sessionId, { op: 'list', prefix: `${prefix}folder/` });
-  check('copy lands inside the new folder', inFolder.objects.some((o) => o.key === `${prefix}folder/copy.txt`));
+  check('folder contains the destination', inFolder.objects.some((o) => o.key === copyKey));
 
   const sourceHead = await call<{ versionId: string | null }>(sessionId, { op: 'head', key: prefix + 'folder/copy.txt' });
   let moved = 0;
@@ -253,11 +318,12 @@ async function main(): Promise<void> {
   }
   const inMoved = await call<{ objects: { key: string }[] }>(sessionId, { op: 'list', prefix: `${prefix}moved/` });
   const oldFolder = await call<{ objects: { key: string }[] }>(sessionId, { op: 'list', prefix: `${prefix}folder/` });
-  if (conditions.move && sourceHead.versionId === null) {
+  const canMove = conditions.move && conditions.copyCreate;
+  if (canMove && sourceHead.versionId === null) {
     check('verified folder rename moves every key and empties the source', moved >= 1 && inMoved.objects.some((o) => o.key === `${prefix}moved/copy.txt`) && oldFolder.objects.length === 0);
   } else {
     check('source-preserving move reports why the original remains', retainedSources && oldFolder.objects.some(o => o.key === prefix + 'folder/copy.txt'));
-    check('destination matches reported copy outcome', inMoved.objects.length === (conditions.move ? inFolder.objects.length : 0));
+    check('destination matches reported copy outcome', inMoved.objects.length === (canMove ? inFolder.objects.length : 0));
   }
 
   // Share grants: readable without the gate, revocable only with it.

@@ -73,7 +73,8 @@ bun run build && bun run server
 A public bind refuses to start unless `GALIOT_PROXY_TOKEN` or `GALIOT_GATE` is set (or you explicitly set `GALIOT_PROXY_OPEN=1`). The gate is not an S3 key.
 
 Rename, move, copy and new folders run inside S3 (`CopyObject`, multipart
-`UploadPartCopy` above 5 GiB). Moves and editor saves depend on the bucket
+`UploadPartCopy` above 5 GiB). Copy and rename require an unused destination
+and verified overwrite protection. Moves and editor saves depend on the bucket
 enforcing revision checks. On private gateways, see the
 [conditional operation settings](docs/OPERATIONS.md#conditional-saves-and-moves). Share
 links default to a short-lived URL that streams from this server, so they work

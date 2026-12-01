@@ -562,11 +562,15 @@ async function copyOne(s3: ReturnType<typeof client>, sourceKey: string, destKey
     throw new BadRequestError('Invalid object size for S3 copy.');
   }
   const multipart = meta.contentLength > COPY_SINGLE_LIMIT;
+  const destinationCondition = multipart ? 'multipart-create' : 'copy-create';
+  if (!s3.supportsCondition(destinationCondition)) {
+    throw new BadRequestError(`Overwrite protection (${destinationCondition}) has not been verified for this bucket.`);
+  }
   if (!eTag && (moving || (multipart && !immutableVersion))) {
     throw new BadRequestError(`Cannot safely copy ${sourceKey}: the provider did not return a strong ETag.`);
   }
   if (!multipart) {
-    await s3.copyObject(sourceKey, destKey, versionId, eTag);
+    await s3.copyObject(sourceKey, destKey, versionId, eTag, '*');
     return source;
   }
   if (!immutableVersion && !s3.supportsCondition('copy')) {
@@ -582,7 +586,7 @@ async function copyOne(s3: ReturnType<typeof client>, sourceKey: string, destKey
       const partTag = await s3.copyPart(sourceKey, destKey, uploadId, partNumber, start, end, eTag, versionId);
       parts.push({ PartNumber: partNumber, ETag: partTag });
     }
-    await s3.completeMultipartUpload(destKey, uploadId, parts);
+    await s3.completeMultipartUpload(destKey, uploadId, parts, '*');
   } catch (error) {
     await s3.abortMultipartUpload(destKey, uploadId).catch(() => {});
     throw error;
@@ -615,8 +619,31 @@ async function copyTree(
     return { key, destination };
   });
   const copied = [];
+  // Catch existing collisions across the folder before creating any copies.
+  // The condition on each final write also covers changes after these reads.
+  if (folder) {
+    for (const { destination } of mapping) {
+      try {
+        await s3.headObject(destination);
+      } catch (error) {
+        if (error instanceof S3RequestError && error.status === 404) continue;
+        throw error;
+      }
+      throw new S3RequestError('CopyObject', 409, 'DestinationExists', `"${destination}" already exists. Choose a different destination.`);
+    }
+  }
   for (const { key, destination } of mapping) {
-    copied.push(await copyOne(s3, key, destination, moving));
+    try {
+      copied.push(await copyOne(s3, key, destination, moving));
+    } catch (error) {
+      if (error instanceof S3RequestError && (error.status === 409 || error.status === 412 ||
+          error.code === 'PreconditionFailed' || error.code === 'ConditionalRequestConflict')) {
+        throw new S3RequestError(error.operation, 409, error.code,
+          `Copy to "${destination}" stopped because the destination exists or a revision changed. ` +
+          `Copied ${copied.length} of ${mapping.length}. All sources were retained. Refresh and choose an unused destination.`);
+      }
+      throw error;
+    }
   }
   return copied;
 }

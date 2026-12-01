@@ -333,7 +333,7 @@ export class S3Client {
    * CopySourceIfMatch (including multipart) and DeleteObject If-Match.
    * Successful writes, provider names and ETag presence prove none of these.
    */
-  public supportsCondition(operation: 'put' | 'copy' | 'move'): boolean {
+  public supportsCondition(operation: 'put' | 'copy' | 'move' | 'copy-create' | 'multipart-create'): boolean {
     // A custom header can select another tenant or backing service at this URL.
     if (Object.keys(this.customHeaders).length) return false;
     if (operation === 'put' && this.allowConditionalPut) return true;
@@ -519,13 +519,14 @@ export class S3Client {
    * Server-side copy. The bytes never leave S3: one PUT with a copy-source
    * header. Objects above 5 GiB must use `copyPart` instead (AWS limit).
    */
-  public async copyObject(sourceKey: string, destKey: string, versionId?: string, ifMatch?: string): Promise<{ eTag: string }> {
+  public async copyObject(sourceKey: string, destKey: string, versionId?: string, ifMatch?: string, ifNoneMatch?: '*'): Promise<{ eTag: string }> {
     const url = this.buildUrl(destKey);
     const res = await this.request(url, {
       method: 'PUT',
       headers: {
         'x-amz-copy-source': this.copySource(sourceKey, versionId),
         ...(ifMatch && { 'x-amz-copy-source-if-match': ifMatch }),
+        ...(ifNoneMatch && { 'if-none-match': ifNoneMatch }),
       },
     });
     return { eTag: await confirmedETag(res, 'CopyObject', 'CopyObjectResult') };
@@ -779,7 +780,7 @@ export class S3Client {
     return res.headers.get('etag') || '';
   }
 
-  public async completeMultipartUpload(key: string, uploadId: string, parts: PartInfo[]): Promise<void> {
+  public async completeMultipartUpload(key: string, uploadId: string, parts: PartInfo[], ifNoneMatch?: '*'): Promise<void> {
     const url = this.buildUrl(key, { uploadId });
     const xml = `<?xml version="1.0" encoding="UTF-8"?>
 <CompleteMultipartUpload>
@@ -791,6 +792,7 @@ export class S3Client {
       headers: {
         'content-type': 'application/xml',
         'x-amz-content-sha256': 'UNSIGNED-PAYLOAD',
+        ...(ifNoneMatch && { 'if-none-match': ifNoneMatch }),
       },
       body: xml,
     });

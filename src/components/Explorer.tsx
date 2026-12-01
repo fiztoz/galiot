@@ -1700,7 +1700,7 @@ export function Explorer({ db, profile, onBack }: ExplorerProps) {
           hint={
             action.kind === 'folder'
               ? `Created under ${prefix || 'the bucket root'}.`
-              : 'The copy happens inside S3. A different prefix moves the object.'
+              : 'Enter an unused destination key. An existing object at the destination stops the operation.'
           }
           onSubmit={runObjectAction}
           onClose={() => setAction(null)}
