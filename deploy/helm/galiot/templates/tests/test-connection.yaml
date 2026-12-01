@@ -22,13 +22,17 @@ spec:
   activeDeadlineSeconds: 120
   serviceAccountName: {{ include "galiot.serviceAccountName" . }}
   automountServiceAccountToken: false
+  {{- with .Values.imagePullSecrets }}
+  imagePullSecrets:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   {{- with .Values.podSecurityContext }}
   securityContext:
     {{- toYaml . | nindent 4 }}
   {{- end }}
   containers:
     - name: health-gate-check
-      image: {{ include "galiot.image" . }}
+      image: {{ .Values.testImage | default "oven/bun:1.4.2@sha256:9114c058aeae42162ee16dd5084b95fe9473970bb6bcb5b232ab1630f0546895" | quote }}
       imagePullPolicy: {{ .Values.image.pullPolicy | default "IfNotPresent" }}
       {{- with .Values.securityContext }}
       securityContext:

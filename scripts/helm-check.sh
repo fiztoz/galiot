@@ -79,6 +79,12 @@ if [ "$(grep -o 'checksum/gate: .*' "$WORK/default.yaml")" = "$(grep -o 'checksu
 fi
 echo "ok: rotating gate.value changes the pod checksum"
 assert_contains "$WORK/default.yaml" 'value: "http://galiot:8788"' "test pod targets the rendered Service"
+tpl --show-only templates/tests/test-connection.yaml --set gate.existingSecret=my-gate > "$WORK/hook.yaml"
+assert_contains "$WORK/hook.yaml" 'image: "oven/bun:.*@sha256:[0-9a-f]\{64\}"' "test hook uses a pinned Bun runtime"
+tpl --show-only templates/tests/test-connection.yaml --set gate.existingSecret=my-gate \
+  --set testImage=registry.example.com/bun:mirror --set 'imagePullSecrets[0].name=mirror-pull' > "$WORK/hook-mirror.yaml"
+assert_contains "$WORK/hook-mirror.yaml" 'image: "registry.example.com/bun:mirror"' "test hook honors the mirror"
+assert_contains "$WORK/hook-mirror.yaml" 'name: mirror-pull' "test hook receives registry credentials"
 assert_contains "$WORK/default.yaml" 'path: /api/health' "probes use /api/health"
 assert_contains "$WORK/default.yaml" 'runAsNonRoot: true' "pod runs non-root"
 assert_contains "$WORK/default.yaml" 'readOnlyRootFilesystem: true' "root filesystem read-only"
@@ -335,7 +341,7 @@ assert_render_fails "referenceGrant.create without namespace" -f "$WORK/gateway-
 KUBECONFORM="${KUBECONFORM:-$(command -v kubeconform || true)}"
 if [[ -n "$KUBECONFORM" ]]; then
   echo "== kubeconform schema validation =="
-  for f in default existing ingress netpol netpol-legacy netpol-empty netpol-scoped pdb pdb2 open origins origins-wildcard origins-override origins-from r0 port digest branded branded-existing preset; do
+  for f in default hook-mirror existing ingress netpol netpol-legacy netpol-empty netpol-scoped pdb pdb2 open origins origins-wildcard origins-override origins-from r0 port digest branded branded-existing preset; do
     "$KUBECONFORM" -strict -summary -kubernetes-version 1.31.0 "$WORK/$f.yaml"
   done
   # Gateway API kinds are CRDs: validate against the community CRD schema catalog.

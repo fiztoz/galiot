@@ -27,6 +27,10 @@ image:
   digest: ""
   pullPolicy: IfNotPresent
 
+# -- Full Bun image reference for the Helm test pod. Empty uses the chart's
+# pinned multi-architecture Bun image. Set this to your mirror if needed.
+testImage: ""
+
 # -- Pull secrets for a private registry mirror.
 imagePullSecrets: []
 

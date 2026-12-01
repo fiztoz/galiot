@@ -238,6 +238,11 @@ helm test galiot                    # in-cluster health + gate wiring check
 `helm test` runs a pod labeled `app.kubernetes.io/name: galiot-test`. If you
 restrict `networkPolicy.ingressFrom`, allow that pod too or the test is blocked.
 
+The test pod uses a digest-pinned Bun image with native builds for amd64 and
+arm64. For an offline or private registry, mirror the multi-architecture
+image, set `testImage` to its full reference, and configure `imagePullSecrets`
+if the mirror requires credentials. [Bun Docker images](https://bun.com/docs/installation#docker)
+
 ## Key values
 
 | Value | Default | Meaning |
