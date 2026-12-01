@@ -28,16 +28,17 @@ import {
 import { closeBrackets, closeBracketsKeymap } from '@codemirror/autocomplete';
 import { searchKeymap, highlightSelectionMatches } from '@codemirror/search';
 import { MergeView } from '@codemirror/merge';
-import { X, Save, Columns2, PenLine, Loader2, AlertTriangle, CheckCircle2, FileText, Maximize2, Minimize2 } from 'lucide-react';
+import { X, Save, Columns2, PenLine, Eye, Loader2, AlertTriangle, CheckCircle2, FileText, Maximize2, Minimize2 } from 'lucide-react';
 import type { AppDB, ConnectionRow, ObjectRow } from '../db/client';
 import { profileConfig, listingCredentials } from '../db/objects';
 import { vaultService } from '../vault/vaultService';
-import { detectLanguage, hasTypeClue, mediaKind, type EditorLanguage, type PreviewKind } from './filetypes';
+import { detectLanguage, hasTypeClue, isMarkdownFile, mediaKind, type EditorLanguage, type PreviewKind } from './filetypes';
 import { SNIFF_LIMIT, sampleStream, sniffBytes } from './sniff';
 import { languageSupport } from './languages';
 import { formatBytes } from '../lib/format';
 import { useFocusTrap } from '../lib/useFocusTrap';
 import { FilePreview } from './FilePreview';
+import { MarkdownPreview } from './MarkdownPreview';
 import { isStrongETag } from '../s3/clientHeaders';
 
 interface EditorPanelProps {
@@ -48,7 +49,7 @@ interface EditorPanelProps {
   onSaved: () => void;
 }
 
-type Mode = 'edit' | 'diff';
+type Mode = 'edit' | 'diff' | 'preview';
 
 /** Mirrors @codemirror/theme-one-dark defaults without pulling the package in. */
 const darkTheme = EditorView.theme(
@@ -256,6 +257,7 @@ export function EditorPanel({ db, profile, file, onClose, onSaved }: EditorPanel
   useEffect(() => {
     let active = true;
     setLoading(true);
+    setMode('edit');
     setLangResolved(false);
     setDirty(false);
     setError(null);
@@ -285,7 +287,8 @@ export function EditorPanel({ db, profile, file, onClose, onSaved }: EditorPanel
         }
 
         const result = await readRemote();
-        const language = detectLanguage(filename, sample);
+        const language = isMarkdownFile(filename, result.contentType) || isMarkdownFile(filename, file.content_type)
+          ? 'markdown' : detectLanguage(filename, sample);
         const support = await languageSupport(language);
         if (!active) return;
         setContentLang(language);
@@ -316,7 +319,7 @@ export function EditorPanel({ db, profile, file, onClose, onSaved }: EditorPanel
   useEffect(() => {
     // `langSupport` may legitimately be undefined (plain text has no grammar),
     // so the gate is `canMountEditor` — resolution finished — not the extension.
-    if (!canMountEditor({ loading, error, media, langResolved })) return;
+    if (mode === 'preview' || !canMountEditor({ loading, error, media, langResolved })) return;
     const container = containerRef.current;
     if (!container) return;
     const base = [...baseExtensions(langSupport), darkTheme, lightTheme, EditorState.lineSeparator.of('\n')];
@@ -451,7 +454,7 @@ export function EditorPanel({ db, profile, file, onClose, onSaved }: EditorPanel
           className="absolute z-10 left-0 top-0 bottom-0 w-1.5 touch-none cursor-col-resize hover:bg-teal-500/40 focus-visible:bg-teal-500/60 transition-colors"
         />
       )}
-      <header className="flex-none flex items-center gap-3 px-4 py-2.5 border-b border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">
+      <header className="flex-none flex flex-wrap items-center gap-2 px-4 py-2.5 border-b border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">
         <FileText size={16} className="text-teal-500 flex-none" />
         <div className="min-w-0">
           <p className="text-sm font-medium text-zinc-900 dark:text-zinc-50 truncate" title={file.key}>
@@ -494,6 +497,18 @@ export function EditorPanel({ db, profile, file, onClose, onSaved }: EditorPanel
               <Columns2 size={13} />
               Diff
             </button>
+            {contentLang === 'markdown' && (
+              <button
+                type="button"
+                onClick={() => setMode('preview')}
+                aria-pressed={mode === 'preview'}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs transition-colors ${
+                  mode === 'preview' ? 'bg-teal-600 text-white' : 'text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                }`}
+              >
+                <Eye size={13} /> Preview
+              </button>
+            )}
           </div>
         )}
 
@@ -565,6 +580,10 @@ export function EditorPanel({ db, profile, file, onClose, onSaved }: EditorPanel
           </div>
         ) : media !== null ? (
           <FilePreview db={db} profile={profile} file={file} kind={media} />
+        ) : mode === 'preview' && !error ? (
+          <div className="h-full overflow-auto bg-white dark:bg-zinc-950">
+            <MarkdownPreview text={currentTextRef.current} />
+          </div>
         ) : (
           <div ref={containerRef} className="h-full overflow-hidden" />
         )}

@@ -109,6 +109,10 @@ export function isTextualFilename(filename: string): boolean {
   return detectLanguage(filename) !== 'text' || TEXTUAL_EXTENSION.test(filename);
 }
 
+export function isMarkdownFile(filename: string, contentType?: string | null): boolean {
+  return detectLanguage(filename) === 'markdown' || /^text\/(?:x-)?markdown(?:\s*;|$)/i.test(contentType ?? '');
+}
+
 /**
  * Whether the name alone already tells us how to open the object. When false
  * (no extension, or one nobody recognises) the editor sniffs the first bytes

@@ -235,7 +235,7 @@ either case: the browser never calls S3.
 |---|---|
 | List, search, folder sizes | Galiot server → S3 |
 | Upload, download, resume | browser → Galiot server → S3 |
-| Edit, preview (image/PDF/audio/video) | Galiot server → S3 |
+| Edit and preview (Markdown, image, PDF, audio, video) | browser → Galiot server → S3 |
 | Rename, move, copy, new folder | inside S3 (`CopyObject` / `UploadPartCopy`); bytes never pass through the browser |
 | Object versions (list, restore, download, purge) | Galiot server → S3; restore is a server-side copy of the old version onto the key |
 | Whole-bucket search | Galiot server walks the bucket (capped at 50,000 keys / 500 matches) |
@@ -251,6 +251,25 @@ memory, so it survives the operator locking the vault; it dies at its expiry,
 at revocation, or at server restart. A presigned S3 link cannot be revoked; it
 stays valid until it expires, and the recipient must be able to reach the
 bucket.
+
+### Share a rendered Markdown file
+
+Open a Markdown object and choose **Preview** beside **Edit** and **Diff** to
+read your current draft. Choose **Save & upload** to publish edits to the bucket.
+Recipients see the saved object each time they open the link.
+
+1. Select the file in the explorer and choose **Share → Read → Through this server**.
+2. Choose an expiry, leave **Open as Markdown preview** checked, and select
+   **Generate preview link**. Copy the link from history.
+3. A recipient can open the document in a fresh browser or choose **Download
+   original** for the source bytes. Use **Revoke this link now** in history to
+   stop subsequent reads and downloads.
+
+The rendered view supports UTF-8 Markdown up to 2 MiB, including files ending
+in `.md`, `.markdown`, and `.mdx`. MDX is displayed as Markdown. Clear the
+preview checkbox for a regular server read link. **Direct S3** generates a
+presigned URL that serves the object using the bucket's response headers.
+[Preview implementation](../src/editor/SharedMarkdown.tsx) · [Share controls](../src/components/ShareDialog.tsx)
 
 Upload links through the server accept a single PUT to exactly one key, up to
 the byte cap chosen at creation (10 MiB / 100 MiB / 1 GiB), until they expire

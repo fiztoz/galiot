@@ -66,6 +66,21 @@ test('object sharing, stale selection and connection-wide revocation use distinc
     expect(container.textContent).toContain('Earlier target');
     expect(container.querySelectorAll('button[aria-label="Revoke this link now"]')).toHaveLength(4);
     expect(container.querySelector('button[aria-label="Copy URL"], a')).toBeNull();
+
+    await render({ ...file, key: 'guide.MDX', size: 1024 }, 'current');
+    const button = (label: string) => [...container.querySelectorAll('button')].find(b => b.textContent?.trim() === label)!;
+    const checkbox = () => container.querySelector<HTMLInputElement>('input[type=checkbox]');
+    expect(checkbox()?.checked).toBe(true);
+    expect(button('Generate preview link')).toBeDefined();
+    await act(async () => checkbox()!.click());
+    expect(button('Generate download link')).toBeDefined();
+    await act(async () => button('Direct S3').click());
+    expect(checkbox()).toBeNull();
+    expect(button('Generate download link')).toBeDefined();
+    await act(async () => button('Through this server').click());
+    await act(async () => button('Write').click());
+    expect(checkbox()).toBeNull();
+    expect(button('Generate upload link')).toBeDefined();
   } finally {
     await act(async () => root.unmount());
     await db.close();

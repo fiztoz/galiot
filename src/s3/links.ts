@@ -5,6 +5,7 @@ import { vaultService } from '../vault/vaultService';
 import { BRAND } from '../branding';
 import { getProxyToken } from '../server/session';
 import { S3_ACCESS_TOKEN_HEADER } from '../server/protocol';
+import { isMarkdownView, markdownGrantPath, MARKDOWN_VIEW } from './markdownShare';
 
 export type LinkPermission = 'read' | 'write';
 
@@ -49,13 +50,21 @@ export const EXPIRY_PRESETS: { label: string; seconds: number }[] = [
 ];
 
 /** Recognizes server grant URLs, including grants issued before a host change. */
-export function isServerLink(url: string): boolean {
+function serverGrantUrl(url: string): URL | null {
   try {
     const link = new URL(url, globalThis.window?.location.origin);
-    return !link.search && /^\/api\/s3\/(media|upload)\/[A-Za-z0-9_-]{32,128}$/.test(link.pathname);
+    if (isMarkdownView(link)) {
+      const path = markdownGrantPath(link.hash);
+      return path ? new URL(path, link.origin) : null;
+    }
+    return !link.search && /^\/api\/s3\/(media|upload)\/[A-Za-z0-9_-]{32,128}$/.test(link.pathname) ? link : null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+export function isServerLink(url: string): boolean {
+  return serverGrantUrl(url) !== null;
 }
 
 export async function createLink(
@@ -64,7 +73,7 @@ export async function createLink(
   key: string,
   permission: LinkPermission,
   expiresIn: number,
-  via: 'server' | 's3' = 'server',
+  via: 'server' | 's3' | 'markdown' = 'server',
   maxBytes = 100 * 1024 * 1024,
 ): Promise<PresignedRecord> {
   return db.transaction(async tx => {
@@ -81,11 +90,13 @@ export async function createLink(
     let url: string;
     // The server clamps a grant's lifetime; record the one it applied.
     let lifetime = expiresIn;
-    if (via === 'server') {
+    if (via !== 's3') {
+      if (via === 'markdown' && permission !== 'read') throw new Error('Markdown previews require a read link.');
       const grant = permission === 'read'
         ? await vaultService.call('s3.shareLink', common)
         : await vaultService.call('s3.shareWrite', { ...common, maxBytes });
-      url = `${window.location.origin}${grant.url}`;
+      const path = via === 'markdown' ? `${MARKDOWN_VIEW}#${grant.url.split('/').pop()}` : grant.url;
+      url = new URL(path, window.location.origin).href;
       lifetime = grant.expiresIn;
     } else if (permission === 'read') {
       url = (await vaultService.call('s3.presignGet', common)).url;
@@ -110,8 +121,8 @@ export async function createLink(
 export async function deleteLink(db: AppDB, id: string): Promise<void> {
   const found = await db.query<PresignedRecord>(`SELECT url FROM presigned_history WHERE id = $1`, [id]);
   const url = found.rows[0]?.url;
-  if (url && isServerLink(url)) {
-    const issuer = new URL(url, window.location.origin);
+  const issuer = url && serverGrantUrl(url);
+  if (issuer) {
     if (issuer.origin !== window.location.origin) {
       throw new Error('Open the issuing server to revoke this link. The link has been kept in history.');
     }

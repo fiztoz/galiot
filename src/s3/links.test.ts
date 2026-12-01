@@ -153,6 +153,36 @@ test('keeps a grant in history until the issuer confirms revocation', async () =
   }
 });
 
+test('Markdown share history copies the viewer URL and revokes its underlying read grant', async () => {
+  const db = await seededDb();
+  const appDb = db as unknown as AppDB;
+  const profile = (await db.query<ConnectionRow>('SELECT * FROM profiles')).rows[0]!;
+  const target = (await db.query<ShareTarget>(SHARE_TARGET_QUERY, shareTargetParams(profile))).rows[0]!;
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const origin = 'https://example.com';
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { location: new URL(origin) } });
+  const token = 'a'.repeat(43);
+  const path = '/api/s3/media/' + token;
+  const rpc = spyOn(vaultService, 'call').mockResolvedValueOnce({ url: path, expiresIn: 60 });
+  const network = spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({ result: { revoked: true } }));
+  try {
+    const record = await createLink(appDb, target, 'README.md', 'read', 60, 'markdown');
+    expect(rpc).toHaveBeenCalledWith('s3.shareLink', expect.objectContaining({ key: 'README.md', expiresIn: 60 }));
+    expect(record.url).toBe(origin + '/?view=markdown#' + token);
+    expect(isServerLink(record.url)).toBe(true);
+    expect(isServerLink(origin + '/?view=markdown#https://s3.example.com')).toBe(false);
+    await deleteLink(appDb, record.id);
+    expect(network).toHaveBeenCalledWith(path, expect.objectContaining({ method: 'DELETE' }));
+    expect(await remainingKeys(db)).toEqual([]);
+  } finally {
+    rpc.mockRestore();
+    network.mockRestore();
+    if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+    await db.close();
+  }
+});
+
 async function remainingKeys(db: PGlite): Promise<string[]> {
   const res = await db.query<{ key: string }>(`SELECT key FROM presigned_history ORDER BY key`);
   return res.rows.map((row) => row.key);

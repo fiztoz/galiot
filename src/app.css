@@ -34,6 +34,32 @@
 }
 
 /* Base resets */
+.markdown-preview {
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+.markdown-preview :where(h1, h2, h3, h4, h5, h6) {
+  font-weight: 650;
+  line-height: 1.25;
+  margin-block: 1.4em .55em;
+}
+.markdown-preview h1 { font-size: 2em; }
+.markdown-preview h2 { font-size: 1.5em; }
+.markdown-preview h3 { font-size: 1.25em; }
+.markdown-preview :where(p, ul, ol, pre, blockquote, table, hr) { margin-block: 1em; }
+.markdown-preview > :first-child { margin-top: 0; }
+.markdown-preview ul { list-style: disc; padding-inline-start: 1.6em; }
+.markdown-preview ol { list-style: decimal; padding-inline-start: 1.6em; }
+.markdown-preview li > :is(ol, ul) { margin-block: .25em; }
+.markdown-preview a { color: light-dark(#0f766e, #5eead4); text-decoration: underline; }
+.markdown-preview blockquote { border-inline-start: 3px solid #0d9488; padding-inline-start: 1em; }
+.markdown-preview :where(pre, code) { background: light-dark(#f4f4f5, #27272a); border-radius: .3rem; }
+.markdown-preview code { padding: .1em .25em; font-size: .9em; }
+.markdown-preview pre { padding: 1em; overflow-x: auto; }
+.markdown-preview pre code { padding: 0; }
+.markdown-preview table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; }
+.markdown-preview :is(td, th) { border: 1px solid light-dark(#d4d4d8, #52525b); padding: .35em .7em; }
+
 :root {
   color-scheme: light dark;
 }

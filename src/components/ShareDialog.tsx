@@ -16,6 +16,10 @@ import {
 import type { AppDB, ObjectRow } from '../db/client';
 import { useFocusTrap } from '../lib/useFocusTrap';
 import { Select } from './Select';
+import { Checkbox } from './Checkbox';
+import { isMarkdownFile } from '../editor/filetypes';
+import { MARKDOWN_VIEW } from '../s3/markdownShare';
+import { MAX_EDITOR_BYTES } from '../s3/remote';
 import {
   EXPIRY_PRESETS,
   createLink,
@@ -42,6 +46,10 @@ interface ShareDialogProps {
 export function ShareDialog({ db, target, currentIdentity, file, onClose }: ShareDialogProps) {
   const [permission, setPermission] = useState<LinkPermission>('read');
   const [via, setVia] = useState<'server' | 's3'>('server');
+  const [previewMarkdown, setPreviewMarkdown] = useState(true);
+  const markdownRead = file && permission === 'read' && isMarkdownFile(file.key, file.content_type);
+  const canPreview = markdownRead && via === 'server' && Number(file.size) <= MAX_EDITOR_BYTES;
+  const sharePreview = Boolean(canPreview && previewMarkdown);
   const [maxBytes, setMaxBytes] = useState(100 * 1024 * 1024);
   const [expirySeconds, setExpirySeconds] = useState(EXPIRY_PRESETS[0]?.seconds ?? 3600);
   const [busy, setBusy] = useState(false);
@@ -70,13 +78,13 @@ export function ShareDialog({ db, target, currentIdentity, file, onClose }: Shar
     setBusy(true);
     setError(null);
     try {
-      await createLink(db, target, file.key, permission, expirySeconds, via, maxBytes);
+      await createLink(db, target, file.key, permission, expirySeconds, sharePreview ? 'markdown' : via, maxBytes);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
-  }, [db, target, currentIdentity, file, permission, expirySeconds, via, maxBytes]);
+  }, [db, target, currentIdentity, file, permission, expirySeconds, via, maxBytes, sharePreview]);
 
   const handleCopy = useCallback(async (link: PresignedRecord) => {
     try {
@@ -225,6 +233,15 @@ export function ShareDialog({ db, target, currentIdentity, file, onClose }: Shar
               </p>
           </div>
 
+          {canPreview && (
+            <Checkbox checked={previewMarkdown} onChange={setPreviewMarkdown}>Open as Markdown preview</Checkbox>
+          )}
+          {markdownRead && !canPreview && (
+            <p className="text-xs text-zinc-500 dark:text-zinc-400">
+              {via === 'server' ? 'Markdown previews support files up to 2 MiB.' : 'Choose Through this server to share a rendered Markdown preview.'}
+            </p>
+          )}
+
           {permission === 'write' && via === 'server' && (
             <div>
               <label htmlFor="share-upload-cap" className="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400 mb-1">
@@ -262,7 +279,7 @@ export function ShareDialog({ db, target, currentIdentity, file, onClose }: Shar
             className="w-full inline-flex items-center justify-center gap-2 bg-teal-600 hover:bg-teal-700 text-white px-4 py-2.5 rounded-lg font-medium text-sm transition-colors disabled:opacity-60"
           >
             {busy ? <Loader2 size={15} className="animate-spin" /> : <Link2 size={15} />}
-            Generate {permission === 'read' ? 'download' : 'upload'} link
+            Generate {sharePreview ? 'preview' : permission === 'read' ? 'download' : 'upload'} link
           </button>
           </>}
 
@@ -309,7 +326,7 @@ export function ShareDialog({ db, target, currentIdentity, file, onClose }: Shar
                         {expired ? ' (expired)' : ''}
                       </span>
                       <span className="flex-none text-[10px] px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 text-zinc-500 dark:text-zinc-400">
-                        {isServerLink(link.url) ? 'server' : 'S3'}
+                        {isServerLink(link.url) ? (link.url.includes(MARKDOWN_VIEW + '#') ? 'Markdown preview' : 'server') : 'S3'}
                       </span>
                       {file && <>
                       <button

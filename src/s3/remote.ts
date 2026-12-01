@@ -55,7 +55,7 @@ export async function readEditorText(response: Response, maxBytes: number) {
   const encoding = response.headers.get('content-encoding');
   if ((charset && !/^utf-?8$/i.test(charset)) || (encoding && encoding.toLowerCase() !== 'identity')) {
     void response.body?.cancel().catch(() => {});
-    throw new Error('This encoding cannot be edited losslessly. Use Download instead.');
+    throw new Error('This encoding is unsupported. Download the original file to open it.');
   }
   const reader = response.body?.getReader();
   const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -67,7 +67,7 @@ export async function readEditorText(response: Response, maxBytes: number) {
         const { value, done } = await reader.read();
         if (done) break;
         size += value.byteLength;
-        if (size > limit) throw new Error('File is too large for the editor. Use Download instead.');
+        if (size > limit) throw new Error('This file is too large to display. Download the original file to open it.');
         chunks.push(decoder.decode(value, { stream: true }));
       }
     }

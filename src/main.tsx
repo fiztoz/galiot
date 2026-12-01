@@ -1,9 +1,13 @@
-import { StrictMode } from 'react';
+import { lazy, StrictMode, Suspense } from 'react';
 import { createRoot } from 'react-dom/client';
-import { App } from './App';
+import { isMarkdownView } from './s3/markdownShare';
 import { BRAND } from './branding';
 import './app.css';
-document.title = BRAND.title;
+const shared = isMarkdownView(new URL(window.location.href));
+document.title = shared ? `Markdown preview · ${BRAND.name}` : BRAND.title;
+const Page = shared
+  ? lazy(() => import('./editor/SharedMarkdown').then(m => ({ default: m.SharedMarkdown })))
+  : lazy(() => import('./App').then(m => ({ default: m.App })));
 
 const rootElement = document.getElementById('root');
 if (!rootElement) {
@@ -40,12 +44,14 @@ const root = createRoot(rootElement, {
 });
 root.render(
   <StrictMode>
-    <App />
+    <Suspense fallback={<p role="status" className="p-6">Loading…</p>}>
+      <Page />
+    </Suspense>
   </StrictMode>
 );
 
 // App-shell caching only in production builds; dev relies on Vite HMR.
-if (import.meta.env.PROD && 'serviceWorker' in navigator) {
+if (!shared && import.meta.env.PROD && 'serviceWorker' in navigator) {
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch((error) => {
       console.error('Service Worker registration failed:', error);

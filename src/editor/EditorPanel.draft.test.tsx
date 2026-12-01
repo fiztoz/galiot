@@ -6,7 +6,7 @@ import { EditorPanel } from './EditorPanel';
 import type { AppDB, ConnectionRow, ObjectRow } from '../db/client';
 import { vaultService } from '../vault/vaultService';
 
-test('Diff edits survive mode switches and a failed save, then use the reviewed revision on retry', async () => {
+test('Diff edits render in Markdown Preview and survive a failed save before revision-checked retry', async () => {
   const window = new Window();
   const globals = {
     window, document: window.document, navigator: window.navigator, MutationObserver: window.MutationObserver,
@@ -20,28 +20,37 @@ test('Diff edits survive mode switches and a failed save, then use the reviewed 
   document.body.appendChild(container);
   const root = createRoot(container);
   const rpc = spyOn(vaultService, 'call');
-  const baseline = { text: 'one\r\ntwo', size: 8, contentType: 'application/json', eTag: '"read"', conditionalPut: true };
+  const baseline = { text: '# One\r\ntwo', size: 10, contentType: 'text/markdown', eTag: '"read"', conditionalPut: true };
   rpc.mockResolvedValueOnce(baseline).mockRejectedValueOnce(new Error('remote changed'))
     .mockResolvedValueOnce({ ...baseline, text: 'latest', eTag: '"reviewed"' }).mockResolvedValueOnce({ eTag: '"saved"' });
   const db = { query: async () => ({ rows: [{ encrypted_credentials: {} }] }) } as unknown as AppDB;
   const profile = { id: 'profile', bucket: 'archive', updated_at: '2026-01-01T00:00:00.000Z' } as ConnectionRow;
-  const file = { key: 'doc.txt', size: 8 } as ObjectRow;
+  const file = { key: 'doc.md', size: 10 } as ObjectRow;
   const button = (label: string) => [...container.querySelectorAll('button')].find(b => b.textContent?.trim() === label)!;
   const draft = () => EditorView.findFromDOM(container.querySelector('[aria-label="Local edits"]')!)!;
   try {
     await act(async () => { root.render(<EditorPanel db={db} profile={profile} file={file} onSaved={() => {}} onClose={() => {}} />); });
+    // The Markdown grammar loads asynchronously on the first open.
+    for (let i = 0; i < 100 && !button('Preview'); i++) {
+      await act(async () => { await Bun.sleep(10); });
+    }
+    expect(button('Preview')).toBeDefined();
     await act(async () => { button('Diff').click(); });
-    await act(async () => { draft().dispatch({ changes: { from: draft().state.doc.length, insert: '!' } }); });
+    await act(async () => { draft().dispatch({ changes: { from: draft().state.doc.length, insert: ' **draft**' } }); });
+    await act(async () => { button('Preview').click(); });
+    expect(container.querySelector('article h1')?.textContent).toBe('One');
+    expect(container.querySelector('article strong')?.textContent).toBe('draft');
+    expect(container.querySelector('.cm-editor')).toBeNull();
     await act(async () => { button('Edit').click(); });
-    expect(draft().state.sliceDoc()).toBe('one\r\ntwo!');
+    expect(draft().state.sliceDoc()).toBe('# One\r\ntwo **draft**');
     await act(async () => { button('Save & upload').click(); });
     expect(container.textContent).toContain('remote changed');
     expect(button('Save & upload').disabled).toBe(false);
-    expect(draft().state.sliceDoc()).toBe('one\r\ntwo!');
+    expect(draft().state.sliceDoc()).toBe('# One\r\ntwo **draft**');
     await act(async () => { button('Compare with latest').click(); });
     expect(EditorView.findFromDOM(container.querySelector('[aria-label="Remote version"]')!)!.state.sliceDoc()).toBe('latest');
     await act(async () => { button('Save & upload').click(); });
-    expect(rpc.mock.calls.at(-1)).toMatchObject(['s3.putText', { body: 'one\r\ntwo!', eTag: '"reviewed"', contentType: 'application/json' }]);
+    expect(rpc.mock.calls.at(-1)).toMatchObject(['s3.putText', { body: '# One\r\ntwo **draft**', eTag: '"reviewed"', contentType: 'text/markdown' }]);
     expect(button('Save & upload').disabled).toBe(true);
   } finally {
     act(() => root.unmount());
@@ -78,6 +87,7 @@ test('closing with unsaved edits asks first; Escape keeps the draft, Discard clo
   try {
     await act(async () => { root.render(<EditorPanel db={db} profile={profile} file={file} onSaved={() => {}} onClose={() => { closed += 1; }} />); });
     const view = EditorView.findFromDOM(container.querySelector('.cm-editor')!)!;
+    expect(button('Preview')).toBeUndefined();
     await act(async () => { view.dispatch({ changes: { from: view.state.doc.length, insert: '!' } }); });
     await act(async () => { escape(); });
     expect(closed).toBe(0);
