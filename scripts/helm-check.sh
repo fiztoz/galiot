@@ -357,6 +357,8 @@ if [[ "$LIVE" == 1 ]]; then
   LIVE_NS="galiot-helm-verify-$$"
   helm install galiot "$CHART" -n "$LIVE_NS" --create-namespace \
     --set gate.value="$GATE" --wait --timeout 240s
+  helm test galiot -n "$LIVE_NS" --timeout 120s
+  ok "helm test passed immediately after install"
   kubectl -n "$LIVE_NS" rollout status deployment/galiot --timeout=120s
   ok "release installed and rolled out"
 
@@ -388,8 +390,6 @@ if [[ "$LIVE" == 1 ]]; then
 
   kill "$PF_PID" 2>/dev/null || true
   PF_PID=""
-  helm test galiot -n "$LIVE_NS" --timeout 120s
-  ok "helm test passed"
   echo "LIVE verification passed; tearing down $LIVE_NS"
 fi
 
