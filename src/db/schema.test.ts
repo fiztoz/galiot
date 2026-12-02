@@ -70,7 +70,7 @@ describe('schema migrations', () => {
     expect(version.rows[0]?.value).toBe(String(SCHEMA_VERSION));
     // Pinned so bumping the schema is a deliberate, reviewed edit: a new version
     // needs a migration step for every vault already in the field.
-    expect(SCHEMA_VERSION).toBe(7);
+    expect(SCHEMA_VERSION).toBe(8);
 
     const tables = await db.query<{ table_name: string }>(
       `SELECT table_name FROM information_schema.tables
@@ -528,9 +528,10 @@ describe('wipeVaultData (vault delete)', () => {
        VALUES ('22222222-2222-4222-8222-222222222222', 1, 0, 9, 'completed')`,
     );
     await db.query(
-      `INSERT INTO presigned_history (id, profile_id, bucket, key, url, permission, expires_at)
-       VALUES ('33333333-3333-4333-8333-333333333333', $1, 'my-bucket', 'a/b.txt', 'https://x', 'read', NOW())`,
-      [PROFILE_ID],
+      `INSERT INTO presigned_history
+         (id, profile_id, bucket, key, encrypted_url, link_type, permission, expires_at)
+       VALUES ('33333333-3333-4333-8333-333333333333', $1, 'my-bucket', 'a/b.txt', $2, 's3', 'read', NOW())`,
+      [PROFILE_ID, JSON.stringify({ ciphertext: 'sealed-link', iv: 'link-iv' })],
     );
     await db.query(
       `INSERT INTO _meta (key, value) VALUES ('salt', 's'), ('wrapped_dek', 'w')

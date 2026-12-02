@@ -59,11 +59,9 @@ function Shell({ db }: { db: AppDB }) {
   useEffect(() => {
     void transferManager.init(db);
 
-    // A presigned URL is a bearer token, and `presigned_history.url` stores it in
-    // cleartext — unlike S3 credentials, which are sealed. Expired links used to
-    // survive indefinitely unless the user clicked purge in the share dialog, so
-    // drop them on every boot. Best-effort: a failure here (e.g. a database from
-    // before the table existed) must not block the UI.
+    // History URLs are sealed, but expired capabilities and their metadata have
+    // no remaining purpose. Drop them on every boot as well as on demand.
+    // Best-effort: a failure here must not block the UI.
     purgeExpiredLinks(db).catch(() => {});
   }, [db]);
 

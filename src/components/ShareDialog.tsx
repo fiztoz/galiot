@@ -18,15 +18,15 @@ import { useFocusTrap } from '../lib/useFocusTrap';
 import { Select } from './Select';
 import { Checkbox } from './Checkbox';
 import { isMarkdownFile } from '../editor/filetypes';
-import { MARKDOWN_VIEW } from '../s3/markdownShare';
 import { MAX_EDITOR_BYTES } from '../s3/remote';
 import {
   EXPIRY_PRESETS,
   createLink,
   deleteLink,
   isExpired,
-  isServerLink,
+  isServerRecord,
   purgeExpiredLinks,
+  revealLink,
   revocationHint,
   serverLinkHint,
   serverWriteHint,
@@ -88,11 +88,35 @@ export function ShareDialog({ db, target, currentIdentity, file, onClose }: Shar
 
   const handleCopy = useCallback(async (link: PresignedRecord) => {
     try {
-      await navigator.clipboard.writeText(link.url);
+      const url = await revealLink(link);
+      try {
+        await navigator.clipboard.writeText(url);
+      } catch {
+        throw new Error('Clipboard unavailable in this context.');
+      }
       setCopiedId(link.id);
       setTimeout(() => setCopiedId(null), 1500);
-    } catch {
-      setError('Clipboard unavailable in this context.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }, []);
+
+  const handleOpen = useCallback(async (link: PresignedRecord) => {
+    const opened = window.open('about:blank', '_blank');
+    if (!opened) {
+      setError('Pop-up blocked. Copy the URL instead.');
+      return;
+    }
+    try {
+      opened.opener = null;
+      const referrer = opened.document.createElement('meta');
+      referrer.name = 'referrer';
+      referrer.content = 'no-referrer';
+      opened.document.head.append(referrer);
+      opened.location.replace(await revealLink(link));
+    } catch (err) {
+      opened.close();
+      setError(err instanceof Error ? err.message : String(err));
     }
   }, []);
 
@@ -326,9 +350,11 @@ export function ShareDialog({ db, target, currentIdentity, file, onClose }: Shar
                         {expired ? ' (expired)' : ''}
                       </span>
                       <span className="flex-none text-[10px] px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 text-zinc-500 dark:text-zinc-400">
-                        {isServerLink(link.url) ? (link.url.includes(MARKDOWN_VIEW + '#') ? 'Markdown preview' : 'server') : 'S3'}
+                        {link.link_type === 'markdown' ? 'Markdown preview'
+                          : link.link_type === 'server' ? 'server'
+                          : link.link_type === 's3' ? 'S3' : 'legacy metadata'}
                       </span>
-                      {file && <>
+                      {file && link.link_type !== 'legacy' && <>
                       <button
                         type="button"
                         onClick={() => void handleCopy(link)}
@@ -342,16 +368,15 @@ export function ShareDialog({ db, target, currentIdentity, file, onClose }: Shar
                           <Copy size={12} />
                         )}
                       </button>
-                      <a
-                        href={link.url}
-                        target="_blank"
-                        rel="noreferrer noopener"
+                      <button
+                        type="button"
+                        onClick={() => void handleOpen(link)}
                         className="p-1.5 rounded text-zinc-500 hover:text-teal-600 dark:hover:text-teal-400"
                         title="Open link"
                         aria-label="Open link"
                       >
                         <Link2 size={12} />
-                      </a>
+                      </button>
                       </>}
                       <DeleteLinkButton db={db} link={link} />
                     </li>
@@ -363,7 +388,7 @@ export function ShareDialog({ db, target, currentIdentity, file, onClose }: Shar
 
           {file && !stale && <p className="flex items-start gap-2 text-[11px] text-zinc-500 dark:text-zinc-400 leading-relaxed">
             <Clock size={13} className="flex-none mt-0.5" />
-            {rows.some((link) => isServerLink(link.url))
+            {rows.some(isServerRecord)
               ? permission === 'write' && via === 'server'
                 ? serverWriteHint
                 : serverLinkHint
@@ -378,7 +403,7 @@ export function ShareDialog({ db, target, currentIdentity, file, onClose }: Shar
 function DeleteLinkButton({ db, link }: { db: AppDB; link: PresignedRecord }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const server = isServerLink(link.url);
+  const server = isServerRecord(link);
   return (
     <span className="relative flex-none">
     <button

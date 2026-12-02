@@ -39,19 +39,25 @@ test('object sharing, stale selection and connection-wide revocation use distinc
     await db.query(`INSERT INTO profiles (id, name, protocol, endpoint, region, bucket, encrypted_credentials)
       VALUES ($1, 'Test', 's3', 'https://s3.example.com', 'us-east-1', 'archive', '{}')`, [id]);
     const records = [
-      { identity: 'current', key: 'item' }, { identity: 'earlier', key: 'item' },
-      { identity: null, key: 'item' }, { identity: 'earlier', key: 'missing-key' },
+      { identity: 'current', key: 'item', type: 'server' },
+      { identity: 'earlier', key: 'item', type: 'server' },
+      { identity: null, key: 'item', type: 'legacy' },
+      { identity: 'earlier', key: 'missing-key', type: 'server' },
     ];
-    const urls = records.map(() => 'https://example.com/api/s3/media/' + crypto.randomUUID());
     for (const [index, record] of records.entries()) {
-      await db.query(`INSERT INTO presigned_history (id, profile_id, bucket, key, target_identity, url, permission, expires_at)
-        VALUES ($1, $2, 'archive', $3, $4, $5, 'read', NOW() + INTERVAL '1 hour')`,
-      [crypto.randomUUID(), id, record.key, record.identity, urls[index]]);
+      const encrypted = record.type === 'legacy' ? null
+        : JSON.stringify({ ciphertext: `sealed-${index}`, iv: `iv-${index}` });
+      await db.query(`INSERT INTO presigned_history
+          (id, profile_id, bucket, key, target_identity, encrypted_url, link_type, permission, expires_at)
+        VALUES ($1, $2, 'archive', $3, $4, $5, $6, 'read', NOW() + INTERVAL '1 hour')`,
+      [crypto.randomUUID(), id, record.key, record.identity, encrypted, record.type]);
     }
 
     await render(file, 'current');
     await waitForRows(1);
-    expect(container.querySelector('a')?.href).toBe(urls[0]!);
+    expect(container.querySelector('button[aria-label="Copy URL"]')).not.toBeNull();
+    expect(container.querySelector('button[aria-label="Open link"]')).not.toBeNull();
+    expect(container.querySelector('a')).toBeNull();
     expect(container.textContent).toContain('Generate download link');
 
     await render(file, 'replacement');
@@ -64,8 +70,9 @@ test('object sharing, stale selection and connection-wide revocation use distinc
     expect(container.textContent).toContain('archive/missing-key');
     expect(container.textContent).toContain('Unverified legacy target');
     expect(container.textContent).toContain('Earlier target');
-    expect(container.querySelectorAll('button[aria-label="Revoke this link now"]')).toHaveLength(4);
-    expect(container.querySelector('button[aria-label="Copy URL"], a')).toBeNull();
+    expect(container.querySelectorAll('button[aria-label="Revoke this link now"]')).toHaveLength(3);
+    expect(container.querySelectorAll('button[aria-label="Forget this link"]')).toHaveLength(1);
+    expect(container.querySelector('button[aria-label="Copy URL"], button[aria-label="Open link"], a')).toBeNull();
 
     await render({ ...file, key: 'guide.MDX', size: 1024 }, 'current');
     const button = (label: string) => [...container.querySelectorAll('button')].find(b => b.textContent?.trim() === label)!;

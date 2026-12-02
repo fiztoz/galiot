@@ -8,7 +8,7 @@ import schemaSql from './schema.sql?raw';
  * OPFS or IndexedDB and outlives every deploy, so an existing database has to be
  * upgraded in place — a fresh `schema.sql` only ever runs for a new vault.
  */
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 8;
 
 /** The transaction handle PGlite hands the callback. */
 type Tx = Parameters<Parameters<PGlite['transaction']>[0]>[0];
@@ -123,6 +123,22 @@ export async function runMigrations(db: PGlite): Promise<void> {
 
     if (current < 7) {
       await tx.exec('ALTER TABLE profiles ADD COLUMN IF NOT EXISTS verify_editor_writes BOOLEAN NOT NULL DEFAULT FALSE');
+    }
+
+    if (current < 8 && await columnExists(tx, 'presigned_history', 'url')) {
+      await tx.exec(`ALTER TABLE presigned_history
+        ADD COLUMN IF NOT EXISTS encrypted_url JSONB,
+        ADD COLUMN IF NOT EXISTS link_type TEXT`);
+      // Migrations run before the vault is unlocked, so old bearer URLs cannot
+      // be re-encrypted here. Preserve their nonsecret context and remove the
+      // usable capability instead.
+      await tx.exec(`UPDATE presigned_history SET encrypted_url = NULL, link_type = 'legacy';
+        ALTER TABLE presigned_history DROP COLUMN url;
+        ALTER TABLE presigned_history ALTER COLUMN link_type SET NOT NULL;
+        ALTER TABLE presigned_history ADD CONSTRAINT presigned_history_link_type_check
+          CHECK (link_type IN ('server', 's3', 'markdown', 'legacy'));
+        ALTER TABLE presigned_history ADD CONSTRAINT presigned_history_encrypted_url_check
+          CHECK ((link_type = 'legacy') = (encrypted_url IS NULL))`);
     }
 
     if (current !== SCHEMA_VERSION) {
