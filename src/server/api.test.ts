@@ -376,10 +376,12 @@ describe('server-side file operations', () => {
     const sessionId = ((await created.json()) as { result: { sessionId: string } }).result.sessionId;
 
     const response = await handleAppRequest(callRequest(sessionId, { op: 'rename', sourceKey: 'a/', destKey: 'b/' }), options);
-    expect(await response.json()).toMatchObject({
-      ok: false,
-      error: expect.stringContaining('Copied 2 objects. All sources were retained'),
-    });
+    expect(response.status).toBe(200);
+    const result = await response.json() as { ok: boolean; error: string; result?: unknown };
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain('Copied 2 objects. All sources were retained');
+    expect(result.error).toContain('Automatic deletion is unsafe');
+    expect(result.result).toBeUndefined();
     expect(calls.map((c) => c.method)).toEqual(['GET', 'HEAD', 'HEAD', 'HEAD', 'PUT', 'HEAD', 'PUT']);
     expect(calls[4]?.headers).toMatchObject({ 'x-amz-copy-source': '/archive/a/x.txt', 'x-amz-copy-source-if-match': '"source-x"', 'if-none-match': '*' });
     expect(calls[6]?.headers['x-amz-copy-source']).toBe('/archive/a/y.txt');

@@ -48,7 +48,7 @@ import { scheduleListingRefresh } from '../transfer/listingRefresh';
 import { transferManager } from '../transfer/manager';
 import { LocalPane, REMOTE_OBJECT_MIME, type RemoteDropItem } from './LocalPane';
 import { hasWritePermission } from '../localfs/localDirectory';
-import { FolderOpen, PanelLeftClose, Pencil, Link2, FolderPlus, FolderUp, Files, Info, PencilLine, Snowflake, Command, Keyboard, Rows3 } from 'lucide-react';
+import { FolderOpen, PanelLeftClose, Pencil, Link2, FolderPlus, FolderUp, Files, Info, Snowflake, Command, Keyboard, Rows3 } from 'lucide-react';
 import { collectDroppedFiles } from '../localfs/dropEntries';
 import { relativeNameOf, uploadKey } from '../transfer/paths';
 import { CommandPalette, type PaletteCommand } from './CommandPalette';
@@ -174,7 +174,7 @@ export function Explorer({ db, profile, onBack }: ExplorerProps) {
   const [sharing, setSharing] = useState<{ file: ObjectRow | null; target: ShareTarget } | null>(null);
   const shareTarget = useLiveQuery<ShareTarget>(SHARE_TARGET_QUERY, shareTargetParams(profile))?.rows[0];
   const [details, setDetails] = useState<ObjectRow | null>(null);
-  const [action, setAction] = useState<{ kind: 'rename' | 'copy' | 'folder'; row: ObjectRow | null } | null>(null);
+  const [action, setAction] = useState<{ kind: 'copy' | 'folder'; row: ObjectRow | null } | null>(null);
   const [bucketSearch, setBucketSearch] = useState<string | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
@@ -520,7 +520,7 @@ export function Explorer({ db, profile, onBack }: ExplorerProps) {
   }, [dialogOpen, paletteOpen, moveSelection, rows, selected, handleRowDoubleClick]);
 
 
-  /** Rename, copy, and new folder all run inside S3, on the server. */
+  /** Copy and new folder run inside S3, on the server. */
   const runObjectAction = useCallback(
     async (value: string) => {
       if (!action) return;
@@ -537,11 +537,8 @@ export function Explorer({ db, profile, onBack }: ExplorerProps) {
         if (!dest) throw new Error('Enter a destination key.');
         if (action.row.is_dir && !dest.endsWith('/')) dest += '/';
         if (dest === action.row.key) throw new Error('Destination is the same as the source.');
-        if (action.kind === 'rename') {
-          await vaultService.call('s3.rename', { profile: config, credentials, sourceKey: action.row.key, destKey: dest });
-        } else {
-          await vaultService.call('s3.copy', { profile: config, credentials, sourceKey: action.row.key, destKey: dest });
-        }
+        await vaultService.call('s3.copy', { profile: config, credentials, sourceKey: action.row.key, destKey: dest });
+        setNotice('Copy complete. Originals were retained. Review the copy and each original before deleting anything; automatic deletion is not available.');
       }
       setAction(null);
       setSelected(new Set());
@@ -1582,15 +1579,6 @@ export function Explorer({ db, profile, onBack }: ExplorerProps) {
             <>
             <button
               type="button"
-              onClick={() => selectedRows[0] && setAction({ kind: 'rename', row: selectedRows[0] })}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800 font-medium transition-colors"
-            >
-              <PencilLine size={13} />
-              Rename
-            </button>
-
-            <button
-              type="button"
               onClick={() => selectedRows[0] && setAction({ kind: 'copy', row: selectedRows[0] })}
               className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800 font-medium transition-colors"
             >
@@ -1716,14 +1704,14 @@ export function Explorer({ db, profile, onBack }: ExplorerProps) {
 
       {action && (
         <ObjectActionDialog
-          title={action.kind === 'rename' ? 'Rename or move' : action.kind === 'copy' ? 'Copy to' : 'New folder'}
+          title={action.kind === 'copy' ? 'Copy to' : 'New folder'}
           label={action.kind === 'folder' ? 'Folder name' : 'Destination key'}
           initialValue={action.kind === 'folder' ? '' : action.row?.key ?? ''}
-          confirmLabel={action.kind === 'rename' ? 'Rename' : action.kind === 'copy' ? 'Copy' : 'Create'}
+          confirmLabel={action.kind === 'copy' ? 'Copy' : 'Create'}
           hint={
             action.kind === 'folder'
               ? `Created under ${prefix || 'the bucket root'}.`
-              : 'Enter an unused destination key. An existing object at the destination stops the operation.'
+              : 'Enter an unused destination key. Originals are retained; review the copy and originals before deleting anything. Automatic deletion is not available.'
           }
           onSubmit={runObjectAction}
           onClose={() => setAction(null)}

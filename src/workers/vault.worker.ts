@@ -526,12 +526,6 @@ async function dispatch<M extends VaultMethod>(
       return (await sessionClient(p.profile, creds)).copy(p.sourceKey, p.destKey);
     }
 
-    case 's3.rename': {
-      const p = params as NonNullable<VaultRequest<'s3.rename'>['params']>;
-      const creds = await resolveCredentials(p.credentials);
-      return (await sessionClient(p.profile, creds)).rename(p.sourceKey, p.destKey);
-    }
-
     case 's3.shareLink': {
       const p = params as NonNullable<VaultRequest<'s3.shareLink'>['params']>;
       const creds = await resolveCredentials(p.credentials);

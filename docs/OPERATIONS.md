@@ -270,7 +270,7 @@ either case: the browser never calls S3.
 | List, search, folder sizes | Galiot server → S3 |
 | Upload, download, resume | browser → Galiot server → S3 |
 | Edit and preview (Markdown, image, PDF, audio, video) | browser → Galiot server → S3 |
-| Rename, move, copy, new folder | inside S3 (`CopyObject` / `UploadPartCopy`); bytes never pass through the browser |
+| Copy, new folder | inside S3 (`CopyObject` / `UploadPartCopy`); bytes never pass through the browser |
 | Object versions (list, restore, download, purge) | Galiot server → S3; restore is a server-side copy of the old version onto the key |
 | Whole-bucket search | Galiot server walks the bucket (capped at 50,000 keys / 500 matches) |
 | Share link, "Through this server" | recipient → Galiot server → S3 |
@@ -322,8 +322,11 @@ failed upload needs a new link. The recipient can upload directly with
 
 - Single-request copy is limited to 5 GiB by S3. Larger objects are copied with
   multipart `UploadPartCopy`, still entirely inside S3.
-- Rename/move/copy of a folder walks at most 10,000 objects and refuses beyond
-  that, so one click cannot run away on a huge prefix.
+- Copying a folder walks at most 10,000 objects and refuses beyond that. To
+  rename or move, copy to an unused destination, review the copy and originals,
+  then explicitly delete originals if appropriate. Automatic deletion is not
+  available. The legacy rename API copies but returns a failure explaining that
+  sources remain, preventing older clients from reporting a successful move.
 - The in-browser editor opens text files up to 2 MB. Larger files: download.
 - Uploads are multipart with a part ledger, so a paused or interrupted transfer
   resumes from the parts S3 already acknowledged.

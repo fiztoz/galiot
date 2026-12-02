@@ -122,7 +122,6 @@ export type VaultMethod =
   | 's3.head'
   | 's3.createFolder'
   | 's3.copy'
-  | 's3.rename'
   | 's3.shareLink'
   | 's3.shareWrite'
   | 's3.listBuckets'
@@ -217,7 +216,6 @@ export interface VaultParams {
   's3.head': { profile: S3ProfileConfig; credentials: Credentials; key: string };
   's3.createFolder': { profile: S3ProfileConfig; credentials: Credentials; key: string };
   's3.copy': { profile: S3ProfileConfig; credentials: Credentials; sourceKey: string; destKey: string };
-  's3.rename': { profile: S3ProfileConfig; credentials: Credentials; sourceKey: string; destKey: string };
   /** Server-streamed share link. Relative URL; the caller makes it absolute. */
   's3.shareLink': { profile: S3ProfileConfig; credentials: Credentials; key: string; expiresIn: number };
   's3.shareWrite': { profile: S3ProfileConfig; credentials: Credentials; key: string; expiresIn: number; maxBytes: number };
@@ -284,7 +282,6 @@ export type VaultResults = {
   's3.head': ObjectMeta;
   's3.createFolder': { created: boolean };
   's3.copy': { copied: number };
-  's3.rename': { moved: number };
   's3.shareLink': { url: string; expiresIn: number };
   's3.shareWrite': { url: string; expiresIn: number; maxBytes: number };
   's3.listBuckets': { buckets: string[] };
