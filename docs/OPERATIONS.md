@@ -62,6 +62,7 @@ browser vault; server sessions are memory-only.
 | `GALIOT_PROXY_TOKEN` / `GALIOT_GATE` | Access gate for a non-loopback bind. Not an S3 key. |
 | `GALIOT_PROXY_OPEN` / `GALIOT_GATE_OPEN` | Set to `1` to accept an unauthenticated public bind. Only if you understand what that exposes. |
 | `GALIOT_PUBLIC_ORIGINS` | Comma-separated browser origins for gate-free controls behind a reverse proxy, e.g. `https://galiot.example.com`. Preserve the public Host header. Direct connections to loopback, or to an IP address on an explicitly open listener, work without this setting. |
+| `GALIOT_S3_PRIVATE_ORIGINS` | Comma-separated exact HTTP(S) S3 origins allowed to resolve to loopback, RFC1918, carrier-grade NAT, or IPv6 ULA addresses, e.g. `https://s3.example.com:9021`. Unset denies those address classes. Paths, wildcards, and credentials are invalid. |
 | `GALIOT_INSECURE_S3_ORIGINS` | Optional comma-separated list of exact HTTPS S3 origins for which the server skips certificate verification, e.g. `https://s3.example.com:9021`. Unset by default; prefer `NODE_EXTRA_CA_CERTS`. |
 | `GALIOT_BRAND_NAME` | White-label display name, max 64 characters. Default `Galiot`. |
 | `GALIOT_BRAND_TAGLINE` | Tagline beneath the brand name in the header and after the name in the browser title, max 96 characters. Unset keeps `The Agile Cloud Explorer`; an empty string removes it. |
@@ -147,8 +148,9 @@ With Helm: `--set preset.endpoint=https://s3.example.com`
 - Presets are a convenience, not a policy: every field stays editable, and
   presets never contain credentials. Users still bring their own keys.
 - The endpoint is screened at startup with the same rules as a live
-  connection target (absolute http/https URL, no embedded credentials, no
-  link-local/metadata addresses). A bad value refuses startup.
+  connection target (absolute http/https URL, no embedded credentials, and the
+  outbound address policy). A private preset must also be listed in
+  `GALIOT_S3_PRIVATE_ORIGINS`; a bad value refuses startup.
 - Existing connections and user drafts are never overwritten; presets apply
   to new connection forms only.
 
@@ -229,10 +231,15 @@ This is the whole point of the architecture, and the most common failure.
 - The machine running Galiot must resolve the endpoint's hostname and open a
   TCP connection to its port. A bucket that is only routable from a laptop VPN
   is unreachable from a server that is not on that VPN.
-- Private LAN addresses (`10.x`, `192.168.x`, `127.0.0.1`) are allowed.
-  Link-local and cloud-metadata addresses (`169.254.x`, `0.0.0.0`, the IPv6
-  metadata address) are refused, as are non-HTTP schemes and URLs with embedded
-  credentials.
+- Public destination addresses are allowed by default. Loopback, RFC1918,
+  carrier-grade NAT, and IPv6 ULA addresses require the operator to list the
+  endpoint's exact scheme, host, and port in `GALIOT_S3_PRIVATE_ORIGINS`. The
+  exception is evaluated after every DNS resolution, and any unapproved answer
+  rejects the whole request.
+- Link-local, metadata, multicast, reserved, benchmarking, and documentation
+  addresses remain refused even when configured as private origins. This also
+  covers IPv4-mapped IPv6 and standard NAT64 representations. Non-HTTP schemes
+  and URLs with embedded credentials are refused.
 - TLS is verified, including the endpoint hostname. For a private CA or
   self-signed gateway, supply a trusted public PEM certificate with
   [`NODE_EXTRA_CA_CERTS`](https://nodejs.org/api/cli.html#node_extra_ca_certsfile)

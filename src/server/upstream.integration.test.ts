@@ -7,7 +7,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { PreviewServer, ViteDevServer } from 'vite';
 import { AwsClient } from '../lib/aws4fetch';
-import { BlockedProxyTargetError, resolveProxyAddresses, type ProxyLookup } from './target';
+import {
+  BlockedProxyTargetError,
+  proxyTargetPolicyFromEnv,
+  resolveProxyAddresses,
+  S3_PRIVATE_ORIGINS_ENV,
+  type ProxyLookup,
+} from './target';
 import { forwardRequest, s3UpstreamFromEnv } from './upstream';
 import { s3ProxyPlugin } from './vite';
 
@@ -52,7 +58,8 @@ async function send(
   const headers = new Headers(signed.headers);
   if (body !== undefined) headers.set('content-length', String(Buffer.byteLength(body)));
   const url = new URL(target);
-  const addresses = await resolveProxyAddresses(url, lookup);
+  const policy = proxyTargetPolicyFromEnv({ [S3_PRIVATE_ORIGINS_ENV]: url.origin });
+  const addresses = await resolveProxyAddresses(url, lookup, policy);
   const request = new Request(target, { method, headers, ...(body !== undefined ? { body } : {}) });
   return forward(url, addresses, request, headers);
 }

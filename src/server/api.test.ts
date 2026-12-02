@@ -2,7 +2,11 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { handleAppRequest } from './api';
 import { SessionStore } from './sessions';
 import { publicOrigins } from './proxy';
-import type { ProxyAddress } from './target';
+import {
+  proxyTargetPolicyFromEnv,
+  S3_PRIVATE_ORIGINS_ENV,
+  type ProxyAddress,
+} from './target';
 
 const GATE = 'alpha-gate';
 
@@ -56,7 +60,7 @@ function callRequest(sessionId: string, body: Record<string, unknown>): Request 
   });
 }
 
-const LOOKUP = async () => [{ address: '10.0.0.5', family: 4 }] as ProxyAddress[];
+const LOOKUP = async () => [{ address: '93.184.216.34', family: 4 }] as ProxyAddress[];
 
 describe('browser control and share boundaries', () => {
   test('gate-free controls accept local clients and reject foreign origins, hosts and plain-text requests', async () => {
@@ -871,13 +875,72 @@ describe('server-side S3 API', () => {
     expect(forwarded).toBe(false);
   });
 
+  test('private DNS answers are denied across session, list-buckets, and probe entrypoints', async () => {
+    let forwarded = false;
+    const options = {
+      expectedToken: GATE,
+      sessions: new SessionStore(),
+      lookup: async () => [{ address: '10.0.0.5', family: 4 }] as ProxyAddress[],
+      forward: async () => {
+        forwarded = true;
+        return new Response('no');
+      },
+    };
+    const control = (path: string) => handleAppRequest(new Request(`http://127.0.0.1${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-galiot-access-token': GATE },
+      body: sessionBody(),
+    }), options);
+    expect((await control('/api/s3/sessions')).status).toBe(400);
+    expect((await control('/api/s3/list-buckets')).status).toBe(400);
+    expect((await control('/api/s3/probe')).status).toBe(400);
+    expect(forwarded).toBe(false);
+  });
+
+  test('GET HEAD and PUT recheck policy while exact private origins remain usable', async () => {
+    const sessions = new SessionStore();
+    const sessionId = sessions.create(JSON.parse(sessionBody()));
+    const methods = ['GET', 'HEAD', 'PUT'] as const;
+    const calls: string[] = [];
+    const lookup = async () => [{ address: '10.0.0.5', family: 4 }] as ProxyAddress[];
+    const forward = async (_url: URL, _addresses: readonly ProxyAddress[], request: Request) => {
+      calls.push(request.method);
+      return new Response(request.method === 'HEAD' ? null : 'ok');
+    };
+    const objectRequest = (method: typeof methods[number]) => new Request(
+      `http://127.0.0.1/api/s3/sessions/${sessionId}/object?key=example.txt`, {
+        method,
+        headers: {
+          'x-galiot-access-token': GATE,
+          ...(method === 'PUT' ? { 'content-length': '1' } : {}),
+        },
+        ...(method === 'PUT' ? { body: 'x' } : {}),
+      },
+    );
+
+    for (const method of methods) {
+      const response = await handleAppRequest(objectRequest(method), { expectedToken: GATE, sessions, lookup, forward });
+      expect(response.status).toBe(400);
+    }
+    expect(calls).toHaveLength(0);
+
+    const targetPolicy = proxyTargetPolicyFromEnv({ [S3_PRIVATE_ORIGINS_ENV]: 'https://s3.example.com' });
+    for (const method of methods) {
+      const response = await handleAppRequest(objectRequest(method), {
+        expectedToken: GATE, sessions, lookup, forward, targetPolicy,
+      });
+      expect(response.status).toBe(200);
+    }
+    expect(calls).toEqual(methods);
+  });
+
   test('signs and connects only to the session endpoint', async () => {
     const sessions = new SessionStore();
     const calls: { url: string; authorization: string | null; tenant: string | null }[] = [];
     const options = {
       expectedToken: GATE,
       sessions,
-      lookup: async () => [{ address: '10.0.0.5', family: 4 }] as ProxyAddress[],
+      lookup: LOOKUP,
       forward: async (url: URL, _addresses: readonly ProxyAddress[], _request: Request, headers: Headers) => {
         calls.push({
           url: url.toString(),

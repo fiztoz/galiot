@@ -25,6 +25,8 @@ services:
       # GALIOT_PRESET_ENDPOINT: "https://s3.example.com"
       # GALIOT_PRESET_REGION: "eu-central-1"
       # GALIOT_PRESET_PATH_STYLE: "1"
+      # Required when the S3 endpoint resolves to a private address:
+      # GALIOT_S3_PRIVATE_ORIGINS: "https://s3.example.com"
     # volumes:
     #   - ./logo.svg:/etc/galiot/logo.svg:ro
     restart: unless-stopped

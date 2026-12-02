@@ -13,7 +13,7 @@
 ### The Core Architectural Pillars:
 1. **Self-hosted server, local vault**: You run Galiot. The Bun server signs each S3 request and opens the connection. Credentials are sealed in the browser vault and sent to your own server for the session only. It is not a Cloudflare Worker or a Vercel function.
 2. **PGlite WASM Engine**: Runs genuine PostgreSQL 18.3 compiled to WebAssembly inside a browser Web Worker, persisting data locally to the browser's **Origin Private File System (OPFS)**.
-3. **The host must reach S3**: listing, transfer, edit, and preview all go through the server. The visitor's browser does not need a route to the bucket, and the bucket does not need CORS for those operations. A private MinIO or on-premises gateway works when the Galiot host can reach it.
+3. **The host must reach S3**: listing, transfer, edit, and preview all go through the server. The visitor's browser does not need a route to the bucket, and the bucket does not need CORS for those operations. A private MinIO or on-premises gateway works when the Galiot host can reach it and the operator lists its exact origin in `GALIOT_S3_PRIVATE_ORIGINS`.
 4. **HTML5 Dual-Pane Local Explorer**: Mounts local computer directories using the **File System Access API** (`window.showDirectoryPicker()`).
 5. **In-Browser CodeMirror 6 Editor**: Edit remote files, review a side-by-side diff, and preview Markdown drafts before saving to the bucket. Share the saved Markdown as a rendered document with an expiring server link. Images, PDFs, audio and video also have previews. [Markdown sharing guide](docs/OPERATIONS.md#share-a-rendered-markdown-file)
 6. **Bun 1.4 Toolchain**: Developed and bundled with Bun 1.4 for sub-second builds and instant static packaging.

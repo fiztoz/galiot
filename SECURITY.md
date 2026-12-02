@@ -78,5 +78,9 @@ an S3 credential and grants nothing in the bucket.
 - **TLS is always verified.** There is no skip-verification switch; a private or
   self-signed CA belongs in the trust store of the host running Galiot, not
   pasted into a connection.
+- **Private S3 routing is operator-controlled.** Public destinations work by
+  default. Loopback, private, carrier-grade NAT and IPv6 ULA destinations require
+  an exact `GALIOT_S3_PRIVATE_ORIGINS` entry; metadata and non-routable ranges
+  remain blocked.
 - Stored credentials are only as safe as that machine's browser profile and
   vault passphrase. Export a vault backup before wiping a browser.

@@ -10,6 +10,7 @@
  * Requires a live endpoint. See scripts/minio-test.sh.
  *
  *   GALIOT_S3_ENDPOINT=http://127.0.0.1:9000 \
+ *   GALIOT_S3_PRIVATE_ORIGINS=http://127.0.0.1:9000 \
  *   GALIOT_S3_BUCKET=galiot-test \
  *   GALIOT_S3_KEY=… GALIOT_S3_SECRET=… \
  *   bun run test:minio-server
@@ -21,6 +22,7 @@ import { AwsClient } from '../src/lib/aws4fetch';
 import { S3Client, S3RequestError } from '../src/s3/client';
 import { buildS3Url } from '../src/s3/url';
 import { readBoundedText } from '../src/lib/boundedBody';
+import { proxyTargetPolicyFromEnv } from '../src/server/target';
 
 const endpoint = process.env.GALIOT_S3_ENDPOINT ?? '';
 const bucket = process.env.GALIOT_S3_BUCKET ?? '';
@@ -37,6 +39,7 @@ const sts = process.env.GALIOT_S3_STS || undefined;
 const scoped = process.env.GALIOT_LIVE_SCOPED === '1';
 const GATE = 'live-suite-gate';
 const PART_SIZE = 6 * 1024 * 1024;
+const targetPolicy = proxyTargetPolicyFromEnv();
 
 if (!endpoint || !bucket || !accessKeyId || !secretAccessKey) {
   console.error('Set GALIOT_S3_ENDPOINT, GALIOT_S3_BUCKET, GALIOT_S3_KEY, GALIOT_S3_SECRET. See scripts/minio-test.sh.');
@@ -59,7 +62,7 @@ function check(label: string, ok: boolean, detail = ''): void {
 const server = Bun.serve({
   hostname: '127.0.0.1',
   port: 0,
-  fetch: (request) => handleAppRequest(request, { expectedToken: GATE }),
+  fetch: (request) => handleAppRequest(request, { expectedToken: GATE, targetPolicy }),
 });
 const origin = `http://127.0.0.1:${server.port}`;
 

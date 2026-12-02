@@ -4,7 +4,12 @@
  */
 
 import { S3_PROXY_DEFAULT_PORT } from './protocol.ts';
-import { isBlockedProxyHost } from './target.ts';
+import {
+  DEFAULT_PROXY_TARGET_POLICY,
+  isBlockedProxyHost,
+  privateTargetAllowed,
+  type ProxyTargetPolicy,
+} from './target.ts';
 
 export { isBlockedProxyHost } from './target.ts';
 
@@ -48,7 +53,10 @@ export function assertBindAllowed(hostname: string, token: string | null, open: 
   );
 }
 
-export function checkProxyTarget(target: string): { ok: true; url: URL } | { ok: false; detail: string } {
+export function checkProxyTarget(
+  target: string,
+  policy: ProxyTargetPolicy = DEFAULT_PROXY_TARGET_POLICY,
+): { ok: true; url: URL } | { ok: false; detail: string } {
   let url: URL;
   try {
     url = new URL(target);
@@ -61,8 +69,8 @@ export function checkProxyTarget(target: string): { ok: true; url: URL } | { ok:
   if (url.username || url.password) {
     return { ok: false, detail: 'Targets must not embed credentials.' };
   }
-  if (isBlockedProxyHost(url.hostname)) {
-    return { ok: false, detail: 'This target address is blocked.' };
+  if (isBlockedProxyHost(url.hostname, privateTargetAllowed(url, policy))) {
+    return { ok: false, detail: 'This target address is blocked by server policy.' };
   }
   return { ok: true, url };
 }

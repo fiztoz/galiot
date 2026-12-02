@@ -15,6 +15,7 @@
  */
 
 import { checkProxyTarget } from './proxy';
+import { proxyTargetPolicyFromEnv, type ProxyTargetPolicy } from './target';
 import { assertConnectionEndpoint } from '../s3/endpoint';
 import {
   MAX_PRESET_ENDPOINT_LENGTH,
@@ -47,7 +48,10 @@ function cleanRegion(raw: string): string {
 }
 
 /** Reads and validates presets from the environment. Throws on bad config. */
-export function presetsFromEnv(env: NodeJS.ProcessEnv = process.env): ConnectionPresets {
+export function presetsFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+  policy: ProxyTargetPolicy = proxyTargetPolicyFromEnv(env),
+): ConnectionPresets {
   const endpoint = (env[PRESET_ENDPOINT_ENV] ?? '').trim();
   if (endpoint !== '') {
     if (endpoint.length > MAX_PRESET_ENDPOINT_LENGTH) {
@@ -56,7 +60,7 @@ export function presetsFromEnv(env: NodeJS.ProcessEnv = process.env): Connection
     if (/[\u0000-\u001f\u007f]/.test(endpoint)) {
       throw new Error(`${PRESET_ENDPOINT_ENV} must not contain control characters.`);
     }
-    const checked = checkProxyTarget(endpoint);
+    const checked = checkProxyTarget(endpoint, policy);
     if (!checked.ok) {
       throw new Error(`${PRESET_ENDPOINT_ENV} is not a usable S3 endpoint: ${checked.detail} Include the scheme, e.g. https://s3.example.com`);
     }
