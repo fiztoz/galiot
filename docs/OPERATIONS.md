@@ -76,11 +76,11 @@ needed, because only this machine can reach the listener.
 
 ### Conditional saves and moves
 
-Standard AWS S3 general-purpose buckets on HTTPS service endpoints support saving with the ETag read by the editor and moving with conditional source deletion. [AWS S3 endpoints](https://docs.aws.amazon.com/general/latest/gr/s3.html) · [Conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) · [DeleteObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html)
+Standard AWS S3 general-purpose buckets on HTTPS service endpoints support saving with the ETag read by the editor and conditionally copying the source for **Rename or move**. [AWS S3 endpoints](https://docs.aws.amazon.com/general/latest/gr/s3.html) · [Conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) · [CopyObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html)
 
 For a private gateway, turn on **Verify editor saves automatically** when adding or editing a connection. Galiot stores this preference in the local vault database. On a successful bucket listing, the server starts a background check on one random object under `.galiot-editor-check/`. It verifies that PutObject rejects a mismatched ETag, accepts a matching ETag, and returns the expected data, then removes the test object and any versions the gateway reports. It needs permission to create, read, and delete the test object (including its versions if applicable). Retention, versioning, or a dropped connection can leave test data behind. Failed checks leave the editor read-only. Results are cached for ten minutes in the server session; vault lock, session expiration, and server restart discard them. The preference is local and is not transferred when sharing or importing a connection.
 
-The automatic test covers editor saves only. **Copy to** and **Rename or move** require an unused destination key. Galiot sends `If-None-Match: *` on the CopyObject request, or on CompleteMultipartUpload for objects over 5 GiB. For a folder, Galiot checks every mapped destination before copying and applies the condition again as it writes each object. A collision during the copy can leave completed copies at the destination. Source deletion begins only after every copy succeeds. [CopyObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html) · [CompleteMultipartUpload](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html) · [Galiot copy implementation](../src/server/api.ts)
+The automatic test covers editor saves only. **Copy to** and **Rename or move** require an unused destination key. Galiot sends `If-None-Match: *` on the CopyObject request, or on CompleteMultipartUpload for objects over 5 GiB. For a folder, Galiot checks every mapped destination before copying and applies the condition again as it writes each object. A collision during the copy can leave completed copies at the destination. After every copy succeeds, **Rename or move** reports the copy outcome and retains every source. [CopyObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html) · [CompleteMultipartUpload](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html) · [Galiot copy implementation](../src/server/api.ts)
 
 On a private gateway, run the server-path integration suite in section 7 on disposable test keys. It reports which operations the gateway enforced. Enable only the operations verified for that exact bucket. For example, a gateway that passes all checks can use the following configuration.
 
@@ -92,7 +92,7 @@ Use the exact bucket-root URL including addressing style, gateway path, port and
 
 Enable `copy-create` for destination If-None-Match on CopyObject, and `multipart-create` for destination If-None-Match on CompleteMultipartUpload. The existing `put`, `copy`, and `move` settings do not certify either destination check. Connections with custom request headers cannot use URL-based certifications because a header may select another tenant. [Capability checks](../src/s3/client.ts)
 
-When a move copies a versioned source, Galiot retains all sources and reports the copy outcome. Review version history before deleting. A later version can have the same ETag as the copied one.
+Galiot never automatically deletes sources after **Rename or move**. An ETag identifies object content, not an immutable source revision, so a same-byte replacement or metadata-only update can keep the copied ETag. Versioned objects can likewise acquire a later version with the same ETag. Review the current source state or version history before deleting explicitly. [DeleteObject conditions](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html)
 
 Copying an object larger than 5 GiB uses multiple requests. For mutable source versions, `copy` enables multipart copies after the gateway has demonstrated copy-source precondition enforcement. The `move` setting includes this capability. An immutable version ID also allows Galiot to read every part from the same revision.
 
@@ -270,7 +270,7 @@ either case: the browser never calls S3.
 | List, search, folder sizes | Galiot server → S3 |
 | Upload, download, resume | browser → Galiot server → S3 |
 | Edit and preview (Markdown, image, PDF, audio, video) | browser → Galiot server → S3 |
-| Rename, move, copy, new folder | inside S3 (`CopyObject` / `UploadPartCopy`); bytes never pass through the browser |
+| Copy, new folder | inside S3 (`CopyObject` / `UploadPartCopy`); bytes never pass through the browser |
 | Object versions (list, restore, download, purge) | Galiot server → S3; restore is a server-side copy of the old version onto the key |
 | Whole-bucket search | Galiot server walks the bucket (capped at 50,000 keys / 500 matches) |
 | Share link, "Through this server" | recipient → Galiot server → S3 |
@@ -285,6 +285,28 @@ memory, so it survives the operator locking the vault; it dies at its expiry,
 at revocation, or at server restart. A presigned S3 link cannot be revoked; it
 stays valid until it expires, and the recipient must be able to reach the
 bucket.
+
+### Upgrading to encrypted link history
+
+**Before upgrading, close other Galiot tabs and revoke any outstanding server
+links you no longer want active from the old share dialog, or wait for them to
+expire.** This includes download, upload, and Markdown preview links. If you
+already upgraded, restarting the issuing Galiot server clears its in-memory
+shares. Direct S3 links are not revoked by Galiot or a server restart; let them
+expire, or invalidate the signing credentials at the storage provider if
+immediate cutoff is needed.
+
+The upgrade replaces the live history table. Old entries keep metadata such as
+object key and expiry, but no URL: they cannot be copied, opened, or used to
+revoke a grant. Forgetting an entry is not revocation, and the migration does
+not invalidate URLs that were already issued. Newly issued links are stored
+encrypted in the vault's local database.
+
+Replacing the table is **not secure erasure**. Older browser profiles, database
+backups or exports, storage snapshots, and residual database or browser storage
+may still contain the original URLs. Treat those copies as sensitive; protect
+or dispose of them under your retention policy. The migration cannot scrub
+those copies, and the URLs can remain usable until expiry or invalidation.
 
 ### Image previews
 
@@ -322,8 +344,11 @@ failed upload needs a new link. The recipient can upload directly with
 
 - Single-request copy is limited to 5 GiB by S3. Larger objects are copied with
   multipart `UploadPartCopy`, still entirely inside S3.
-- Rename/move/copy of a folder walks at most 10,000 objects and refuses beyond
-  that, so one click cannot run away on a huge prefix.
+- Copying a folder walks at most 10,000 objects and refuses beyond that. To
+  rename or move, copy to an unused destination, review the copy and originals,
+  then explicitly delete originals if appropriate. Automatic deletion is not
+  available. The legacy rename API copies but returns a failure explaining that
+  sources remain, preventing older clients from reporting a successful move.
 - The in-browser editor opens text files up to 2 MB. Larger files: download.
 - Uploads are multipart with a part ledger, so a paused or interrupted transfer
   resumes from the parts S3 already acknowledged.

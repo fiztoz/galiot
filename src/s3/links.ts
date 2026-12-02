@@ -8,6 +8,7 @@ import { S3_ACCESS_TOKEN_HEADER } from '../server/protocol';
 import { isMarkdownView, markdownGrantPath, MARKDOWN_VIEW } from './markdownShare';
 
 export type LinkPermission = 'read' | 'write';
+export type LinkType = 'server' | 's3' | 'markdown' | 'legacy';
 
 export interface ShareTarget {
   profile_id: string;
@@ -37,7 +38,8 @@ export interface PresignedRecord {
   bucket: string;
   target_identity: string | null;
   key: string;
-  url: string;
+  encrypted_url: EncryptedPayload | string | null;
+  link_type: LinkType;
   permission: LinkPermission;
   expires_at: Date | string;
   created_at: Date | string;
@@ -67,6 +69,36 @@ export function isServerLink(url: string): boolean {
   return serverGrantUrl(url) !== null;
 }
 
+export function isServerRecord(link: Pick<PresignedRecord, 'link_type'>): boolean {
+  return link.link_type === 'server' || link.link_type === 'markdown';
+}
+
+function encryptedLinkPayload(link: Pick<PresignedRecord, 'encrypted_url'>): EncryptedPayload {
+  if (link.encrypted_url === null) {
+    throw new Error('This legacy history entry no longer retains a bearer URL.');
+  }
+  let payload: unknown = link.encrypted_url;
+  if (typeof payload === 'string') {
+    try {
+      payload = JSON.parse(payload);
+    } catch {
+      throw new Error('This stored link is damaged and cannot be opened.');
+    }
+  }
+  if (!payload || typeof payload !== 'object' ||
+      typeof (payload as Partial<EncryptedPayload>).ciphertext !== 'string' ||
+      typeof (payload as Partial<EncryptedPayload>).iv !== 'string') {
+    throw new Error('This stored link is damaged and cannot be opened.');
+  }
+  return payload as EncryptedPayload;
+}
+
+/** Reveals a retained bearer only for an explicit action in the unlocked UI. */
+export async function revealLink(link: Pick<PresignedRecord, 'id' | 'encrypted_url'>): Promise<string> {
+  const result = await vaultService.call('link.open', { id: link.id, payload: encryptedLinkPayload(link) });
+  return result.url;
+}
+
 export async function createLink(
   db: AppDB,
   target: ShareTarget,
@@ -87,6 +119,7 @@ export async function createLink(
     const sealed = typeof profile.encrypted_credentials === 'string'
       ? JSON.parse(profile.encrypted_credentials) as EncryptedPayload : profile.encrypted_credentials;
     const common = { profile: profileConfig(profile), credentials: { sealed }, key, expiresIn };
+    const id = crypto.randomUUID();
     let url: string;
     // The server clamps a grant's lifetime; record the one it applied.
     let lifetime = expiresIn;
@@ -103,10 +136,12 @@ export async function createLink(
     } else {
       url = (await vaultService.call('s3.presignPut', { ...common, contentType: 'application/octet-stream' })).url;
     }
+    const { payload } = await vaultService.call('link.seal', { id, url });
     const inserted = await tx.query<PresignedRecord>(
-      `INSERT INTO presigned_history (id, profile_id, bucket, target_identity, key, url, permission, expires_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
-      [crypto.randomUUID(), profile.id, profile.bucket, target.target_identity, key, url, permission,
+      `INSERT INTO presigned_history
+         (id, profile_id, bucket, target_identity, key, encrypted_url, link_type, permission, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
+      [id, profile.id, profile.bucket, target.target_identity, key, JSON.stringify(payload), via, permission,
         new Date(Date.now() + lifetime * 1000).toISOString()],
     );
     return inserted.rows[0]!;
@@ -119,10 +154,15 @@ export async function createLink(
  * deleting those only forgets the local record.
  */
 export async function deleteLink(db: AppDB, id: string): Promise<void> {
-  const found = await db.query<PresignedRecord>(`SELECT url FROM presigned_history WHERE id = $1`, [id]);
-  const url = found.rows[0]?.url;
-  const issuer = url && serverGrantUrl(url);
-  if (issuer) {
+  const found = (await db.query<PresignedRecord>(
+    `SELECT id, encrypted_url, link_type FROM presigned_history WHERE id = $1`, [id],
+  )).rows[0];
+  if (!found) return;
+  if (isServerRecord(found)) {
+    const issuer = serverGrantUrl(await revealLink(found));
+    if (!issuer) {
+      throw new Error('The stored server link is invalid. The link has been kept in history.');
+    }
     if (issuer.origin !== window.location.origin) {
       throw new Error('Open the issuing server to revoke this link. The link has been kept in history.');
     }

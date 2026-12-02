@@ -330,6 +330,58 @@ describe('server-side file operations', () => {
     else process.env.GALIOT_S3_CONDITIONS = previousConditions;
   });
 
+  test('a call whose body finishes after session destruction never reaches S3', async () => {
+    const sessions = new SessionStore();
+    const { calls, forward } = scripted([]);
+    const options = { expectedToken: GATE, sessions, lookup: LOOKUP, forward };
+    const { result: { sessionId } } = await (await open(options)).json() as { result: { sessionId: string } };
+    const release = Promise.withResolvers<void>();
+    const request = new Request(`http://127.0.0.1/api/s3/sessions/${sessionId}/call`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-galiot-access-token': GATE },
+      body: new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          await release.promise;
+          controller.enqueue(new TextEncoder().encode(JSON.stringify({ op: 'putText', key: 'late.txt', body: 'late' })));
+          controller.close();
+        },
+      }),
+      duplex: 'half',
+    } as RequestInit);
+
+    const pending = handleAppRequest(request, options);
+    await Promise.resolve();
+    sessions.destroy(sessionId);
+    release.resolve();
+
+    expect((await pending).status).toBe(404);
+    expect(calls).toHaveLength(0);
+  });
+
+  test('destroying a session during rename prevents the later source delete', async () => {
+    const sessions = new SessionStore();
+    const scriptedUpstream = scripted([
+      { headers: { 'content-length': '1', etag: '"source"' } },
+      { body: '<CopyObjectResult><ETag>"copy"</ETag></CopyObjectResult>' },
+    ]);
+    let sessionId = '';
+    const forward: typeof scriptedUpstream.forward = async (...args) => {
+      const response = await scriptedUpstream.forward(...args);
+      if (scriptedUpstream.calls.length === 2) sessions.destroy(sessionId);
+      return response;
+    };
+    const options = { expectedToken: GATE, sessions, lookup: LOOKUP, forward };
+    const opened = await open(options);
+    sessionId = ((await opened.json()) as { result: { sessionId: string } }).result.sessionId;
+
+    const response = await handleAppRequest(callRequest(sessionId, {
+      op: 'rename', sourceKey: 'source.txt', destKey: 'destination.txt',
+    }), options);
+
+    expect(response.status).toBe(404);
+    expect(scriptedUpstream.calls.map(call => call.method)).toEqual(['HEAD', 'PUT']);
+  });
+
   test('uncertified buckets offer read-only editing and retain move sources without an upstream operation', async () => {
     process.env.GALIOT_S3_CONDITIONS = JSON.stringify({ 'https://s3.example.com/other/': ['put', 'move'] });
     const { calls, forward } = scripted([]);
@@ -361,7 +413,7 @@ describe('server-side file operations', () => {
     expect(calls[1]?.url).toBe('https://s3.example.com/archive/b.txt');
   });
 
-  test('rename copies every key before conditionally deleting the observed sources', async () => {
+  test('rename copies every key and reports that all sources were retained', async () => {
     const sessions = new SessionStore();
     const { calls, forward } = scripted([
       { body: LIST_TWO },
@@ -370,19 +422,21 @@ describe('server-side file operations', () => {
       { body: '<CopyObjectResult><ETag>"x"</ETag></CopyObjectResult>' },
       { headers: { 'content-length': '2', etag: '"source-y"' } },
       { body: '<CopyObjectResult><ETag>"y"</ETag></CopyObjectResult>' },
-      {}, {},
     ]);
     const options = { expectedToken: GATE, sessions, lookup: LOOKUP, forward };
     const created = await open(options);
     const sessionId = ((await created.json()) as { result: { sessionId: string } }).result.sessionId;
 
     const response = await handleAppRequest(callRequest(sessionId, { op: 'rename', sourceKey: 'a/', destKey: 'b/' }), options);
-    expect(((await response.json()) as { result: { moved: number } }).result.moved).toBe(2);
-    expect(calls.map((c) => c.method)).toEqual(['GET', 'HEAD', 'HEAD', 'HEAD', 'PUT', 'HEAD', 'PUT', 'DELETE', 'DELETE']);
+    expect(response.status).toBe(200);
+    const result = await response.json() as { ok: boolean; error: string; result?: unknown };
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain('Copied 2 objects. All sources were retained');
+    expect(result.error).toContain('Automatic deletion is unsafe');
+    expect(result.result).toBeUndefined();
+    expect(calls.map((c) => c.method)).toEqual(['GET', 'HEAD', 'HEAD', 'HEAD', 'PUT', 'HEAD', 'PUT']);
     expect(calls[4]?.headers).toMatchObject({ 'x-amz-copy-source': '/archive/a/x.txt', 'x-amz-copy-source-if-match': '"source-x"', 'if-none-match': '*' });
     expect(calls[6]?.headers['x-amz-copy-source']).toBe('/archive/a/y.txt');
-    expect(calls[7]?.headers['if-match']).toBe('"source-x"');
-    expect(calls[8]?.headers['if-match']).toBe('"source-y"');
   });
 
   test.each(['copy', 'rename'])('%s stops before writing when a later folder member already exists', async op => {
@@ -490,18 +544,17 @@ describe('server-side file operations', () => {
     expect(calls[0]?.headers['content-length']).toBe('0');
   });
 
-  test('a conditional cleanup refusal reports the key without retrying an unconditional deletion', async () => {
+  test('an unversioned source is retained because its ETag cannot identify a concurrent replacement', async () => {
     const { calls, forward } = scripted([
-      { headers: { etag: '"source"', 'content-length': '12' } },
-      { body: '<CopyObjectResult><ETag>"dest"</ETag></CopyObjectResult>' },
-      { status: 412, body: '<Error><Code>PreconditionFailed</Code></Error>' },
+      { headers: { etag: '"same-bytes"', 'content-length': '12' } },
+      { body: '<CopyObjectResult><ETag>"same-bytes"</ETag></CopyObjectResult>' },
     ]);
     const options = { expectedToken: GATE, sessions: new SessionStore(), lookup: LOOKUP, forward };
     const { result } = await (await open(options)).json() as { result: { sessionId: string } };
     const res = await handleAppRequest(callRequest(result.sessionId, { op: 'rename', sourceKey: 'a.txt', destKey: 'b.txt' }), options);
-    expect(await res.json()).toMatchObject({ ok: false, error: expect.stringContaining('a.txt') });
-    expect(calls.map(call => call.method)).toEqual(['HEAD', 'PUT', 'DELETE']);
-    expect(calls[2]?.headers['if-match']).toBe('"source"');
+    expect(await res.json()).toMatchObject({ ok: false, error: expect.stringContaining('All sources were retained') });
+    expect(calls.map(call => call.method)).toEqual(['HEAD', 'PUT']);
+    expect(calls[1]?.headers['x-amz-copy-source-if-match']).toBe('"same-bytes"');
   });
 
   test('a version-pinned copy retains the source, including the null version on suspended buckets', async () => {

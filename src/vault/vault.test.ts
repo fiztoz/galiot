@@ -51,6 +51,20 @@ describe('VaultManager', () => {
     expect(await reopened.decryptCredentials(payload)).toEqual(creds);
   });
 
+  test('history URLs are encrypted, row-bound and unavailable while locked', async () => {
+    const { vault } = await VaultManager.create('passphrase-links');
+    const id = '11111111-1111-4111-8111-111111111111';
+    const url = 'https://bucket.example.com/item?X-Amz-Signature=bearer-secret';
+
+    const payload = await vault.encryptLinkUrl(id, url);
+    expect(JSON.stringify(payload)).not.toContain('bearer-secret');
+    expect(await vault.decryptLinkUrl(id, payload)).toBe(url);
+    await expect(vault.decryptLinkUrl('22222222-2222-4222-8222-222222222222', payload)).rejects.toThrow();
+
+    vault.lock();
+    await expect(vault.decryptLinkUrl(id, payload)).rejects.toThrow('Vault is locked');
+  });
+
   test('lock is idempotent and notifies once per unlock cycle', async () => {
     let lockEvents = 0;
     const { vault } = await VaultManager.create('passphrase-six', () => {
