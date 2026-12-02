@@ -36,10 +36,13 @@ export interface SessionView {
   accessKeyId: string;
   secretAccessKey: string;
   sessionToken?: string;
+  /** Aborted when this non-delegated session is destroyed or expires. */
+  signal?: AbortSignal;
 }
 
 interface SessionRecord {
   id: string;
+  abort: AbortController;
   verifyEditorWrites: boolean;
   editorWriteResult?: { check: EditorWriteCheck; expiresAt: number };
   editorWriteProbe?: { abort: AbortController; result: Promise<EditorWriteCheck> };
@@ -122,6 +125,7 @@ export class SessionStore {
     const expiresAt = this.now() + ttlMs;
     this.sessions.set(id, {
       id,
+      abort: new AbortController(),
       verifyEditorWrites: material.verifyEditorWrites === true,
       endpoint: material.endpoint,
       region: material.region,
@@ -137,15 +141,22 @@ export class SessionStore {
     return id;
   }
 
-  /** Returns a live view and extends the idle timer. Secrets are copies. */
-  use(id: string, ttlMs = SESSION_TTL_MS): SessionView | null {
+  /** Extends a live session without copying its credentials. */
+  touch(id: string, ttlMs = SESSION_TTL_MS): boolean {
     const record = this.sessions.get(id);
     if (!record || record.expiresAt <= this.now()) {
       if (record) this.destroy(id);
-      return null;
+      return false;
     }
     record.expiresAt = this.now() + ttlMs;
     this.scheduleExpiry(record.expiresAt);
+    return true;
+  }
+
+  /** Returns a live view and extends the idle timer. Secrets are copies. */
+  use(id: string, ttlMs = SESSION_TTL_MS): SessionView | null {
+    if (!this.touch(id, ttlMs)) return null;
+    const record = this.sessions.get(id)!;
     return {
       endpoint: record.endpoint,
       region: record.region,
@@ -155,6 +166,7 @@ export class SessionStore {
       accessKeyId: decode(record.accessKeyId),
       secretAccessKey: decode(record.secretAccessKey),
       sessionToken: record.sessionToken ? decode(record.sessionToken) : undefined,
+      signal: record.abort.signal,
     };
   }
 
@@ -193,6 +205,7 @@ export class SessionStore {
   destroy(id: string): void {
     const record = this.sessions.get(id);
     if (!record) return;
+    record.abort.abort();
     record.editorWriteProbe?.abort.abort();
     wipe(record.accessKeyId);
     wipe(record.secretAccessKey);

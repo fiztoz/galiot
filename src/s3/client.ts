@@ -32,6 +32,8 @@ export interface S3ClientOptions {
    * The browser does not set this.
    */
   dispatch?: S3Dispatch;
+  /** Server-owned authority signal checked before signing and dispatching. */
+  signal?: AbortSignal;
   /** Server-only: allow conditional PUT for a verified session or its isolated probe. */
   allowConditionalPut?: boolean;
 }
@@ -275,7 +277,7 @@ async function confirmedETag(res: Response, operation: string, root: string): Pr
 export function s3ClientForProfile(
   profile: S3ProfileConfig,
   creds: CredentialPlaintext,
-  options?: Pick<S3ClientOptions, 'direct' | 'dispatch' | 'allowConditionalPut'>,
+  options?: Pick<S3ClientOptions, 'direct' | 'dispatch' | 'signal' | 'allowConditionalPut'>,
 ): S3Client {
   return new S3Client({
     endpoint: profile.endpoint,
@@ -289,6 +291,7 @@ export function s3ClientForProfile(
     proxyToken: profile.proxyToken,
     direct: options?.direct,
     dispatch: options?.dispatch,
+    signal: options?.signal,
     allowConditionalPut: options?.allowConditionalPut,
   });
 }
@@ -301,6 +304,7 @@ export class S3Client {
   private customHeaders: Record<string, string>;
   private direct: boolean;
   private dispatch?: S3Dispatch;
+  private readonly signal?: AbortSignal;
   private readonly allowConditionalPut: boolean;
   /** Set once a gateway proves it only speaks ListObjects v1; pages stay on v1. */
   private listV1 = false;
@@ -319,6 +323,7 @@ export class S3Client {
     this.customHeaders = options.headers ?? {};
     this.direct = options.direct === true;
     this.dispatch = options.dispatch;
+    this.signal = options.signal;
     this.allowConditionalPut = options.allowConditionalPut === true;
   }
 
@@ -369,6 +374,11 @@ export class S3Client {
    * displaced by a stale row that predates the screening rule.
    */
   private async request(url: URL, init?: RequestInit & AwsSignOptions): Promise<Response> {
+    const callSignal = init?.signal ?? undefined;
+    const signal = this.signal && callSignal && this.signal !== callSignal
+      ? AbortSignal.any([this.signal, callSignal])
+      : this.signal ?? callSignal;
+    signal?.throwIfAborted();
     if (init?.method === 'PUT' && new Headers(init.headers).has('if-match') && !this.supportsCondition('put')) {
       throw new S3RequestError('PutObject', 501, 'ConditionalWriteUnverified',
         'Conditional writes have not been verified for this bucket.');
@@ -379,6 +389,7 @@ export class S3Client {
           ...init,
           headers: withCustomHeaders(this.customHeaders, headersToRecord(init?.headers)),
         };
+    if (signal && requestInit?.signal !== signal) requestInit = { ...requestInit, signal };
     if (this.dispatch) {
       if (requestInit?.body != null) {
         const headers = headersToRecord(requestInit.headers);
@@ -389,8 +400,10 @@ export class S3Client {
           }
         }
       }
+      signal?.throwIfAborted();
       const signed = await this.awsClient.sign(url, requestInit);
-      return this.dispatch(signed, requestInit?.signal ?? undefined);
+      signal?.throwIfAborted();
+      return this.dispatch(signed, signal);
     }
     if (this.direct) return this.awsClient.fetch(url, requestInit);
     throw new Error(
