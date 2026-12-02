@@ -15,6 +15,7 @@ export function pinnedDispatch(lookup?: ProxyLookup, forward = forwardRequest): 
     const headers = new Headers(signed.headers);
     const addresses = await resolveProxyAddresses(url, lookup);
     signal?.throwIfAborted();
+    signal?.throwIfAborted();
     const request = new Request(signed, signal ? { signal } : undefined);
     return forward(url, addresses, request, headers);
   };

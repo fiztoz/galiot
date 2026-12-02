@@ -18,9 +18,12 @@ test('session-bound preview grants die with the session; share grants outlive it
   const share = store.mintMedia(session, 'object');
   expect(preview).not.toBeNull();
   expect(share).not.toBeNull();
-  expect(store.useMedia(preview!)).not.toBeNull();
+  const previewView = store.useMedia(preview!)!.session;
+  const shareView = store.useMedia(share!)!.session;
 
   store.destroy(session);
+  expect(previewView.signal?.aborted).toBe(true);
+  expect(shareView.signal?.aborted).toBe(false);
   expect(store.useMedia(preview!)).toBeNull();
   expect(store.useMedia(share!)).not.toBeNull();
 });

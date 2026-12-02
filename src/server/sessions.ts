@@ -36,7 +36,7 @@ export interface SessionView {
   accessKeyId: string;
   secretAccessKey: string;
   sessionToken?: string;
-  /** Aborted when this non-delegated session is destroyed or expires. */
+  /** Stops dispatch when the session or read grant supplying this view ends. */
   signal?: AbortSignal;
 }
 
@@ -64,6 +64,7 @@ interface SessionRecord {
  * when the grant expires or is revoked.
  */
 interface MediaGrant {
+  readAbort?: AbortController;
   endpoint: string;
   region: string;
   bucket: string;
@@ -250,6 +251,9 @@ export class SessionStore {
     const token = this.issuer + '_' + newCapabilityId();
     const expiresAt = this.now() + ttlMs;
     this.media.set(token, {
+      // Write grants are consumed before their single PUT; consumption must
+      // not abort that accepted upload. Read grants own their stream lifetime.
+      readAbort: opts.kind === 'write' ? undefined : new AbortController(),
       endpoint: session.endpoint,
       region: session.region,
       bucket: session.bucket,
@@ -274,6 +278,7 @@ export class SessionStore {
     // Only this process can confirm that a previously consumed or revoked
     // capability it issued is already inactive.
     if (!grant) return token.startsWith(this.issuer + '_');
+    grant.readAbort?.abort();
     wipe(grant.accessKeyId);
     wipe(grant.secretAccessKey);
     wipe(grant.sessionToken);
@@ -289,6 +294,7 @@ export class SessionStore {
     }
     return {
       session: {
+        signal: grant.readAbort?.signal,
         endpoint: grant.endpoint,
         region: grant.region,
         bucket: grant.bucket,
