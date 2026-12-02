@@ -1,13 +1,14 @@
 # Galiot — example compose file for self-hosting.
 #
+#   export GALIOT_IMAGE_DIGEST=sha256:REPLACE_WITH_REVIEWED_MANIFEST_DIGEST
 #   GALIOT_GATE=$(openssl rand -hex 24) docker compose -f deploy/compose.example.yml up -d
 #
 # The host running this container must be able to reach your S3 endpoint
 # (DNS, port, TLS). See docs/OPERATIONS.md.
 services:
   galiot:
-    image: ghcr.io/fiztoz/galiot:latest
-    # build: .        # uncomment to build locally instead of pulling
+    image: ghcr.io/fiztoz/galiot@${GALIOT_IMAGE_DIGEST:?set GALIOT_IMAGE_DIGEST to the reviewed sha256 manifest digest}
+    # To build this checkout instead, replace the image line with `build: ..`.
     ports:
       - "8788:8788"
     environment:
