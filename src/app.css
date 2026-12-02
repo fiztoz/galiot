@@ -161,3 +161,14 @@
     scroll-behavior: auto !important;
   }
 }
+
+/* Markdown preview additions */
+.markdown-preview mark { background: light-dark(#fef08a, #854d0e); color: inherit; padding: .05em .15em; border-radius: .2rem; }
+.markdown-preview :where(h1, h2, h3, h4, h5, h6):target { scroll-margin-top: 1em; }
+.markdown-preview .markdown-alert { margin-block: 1em; padding: .6em 1em; border-inline-start: 3px solid var(--alert-color, #0d9488); background: light-dark(#f4f4f5, #27272a); border-radius: .3rem; }
+.markdown-preview .markdown-alert-title { font-weight: 650; margin-block: 0 .4em; color: var(--alert-color, inherit); }
+.markdown-preview .markdown-alert-note { --alert-color: #0969da; }
+.markdown-preview .markdown-alert-tip { --alert-color: #1a7f37; }
+.markdown-preview .markdown-alert-important { --alert-color: #8250df; }
+.markdown-preview .markdown-alert-warning { --alert-color: #9a6700; }
+.markdown-preview .markdown-alert-caution { --alert-color: #cf222e; }

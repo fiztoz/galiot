@@ -39,11 +39,15 @@
     "@electric-sql/pglite-react": "^0.4.8",
     "@tanstack/react-virtual": "^3.14.13",
     "lucide-react": "^0.468.0",
+    "mdast-util-find-and-replace": "^3.0.5",
     "pdfjs-dist": "^6.5.438",
     "react": "^19.3.0",
     "react-dom": "^19.3.0",
     "react-markdown": "^10.1.0",
-    "remark-gfm": "^4.0.1"
+    "rehype-slug": "^6.0.0",
+    "remark-frontmatter": "^5.0.0",
+    "remark-gfm": "^4.0.1",
+    "remark-github-blockquote-alert": "^2.1.1"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.3",
