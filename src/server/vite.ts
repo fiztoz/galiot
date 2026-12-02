@@ -6,6 +6,7 @@ import type { Plugin } from 'vite';
 import { handleAppRequest } from './api.ts';
 import { isAppApiPath } from './protocol.ts';
 import { accessGate, assertBindAllowed, publicOrigins } from './proxy.ts';
+import { s3UpstreamFromEnv } from './upstream.ts';
 
 /** Same proxy and bind policy for Vite dev and preview, under Bun or Node. */
 export function s3ProxyPlugin(env: NodeJS.ProcessEnv = process.env): Plugin {
@@ -17,6 +18,7 @@ export function s3ProxyPlugin(env: NodeJS.ProcessEnv = process.env): Plugin {
     const hostname = host === undefined || host === false ? 'localhost' : host === true || host === '' ? '0.0.0.0' : host;
     const gate = accessGate(env);
     const origins = publicOrigins(env);
+    const forward = s3UpstreamFromEnv(env);
     assertBindAllowed(hostname, gate.token, gate.open);
     middlewares.use(async (req, res, next) => {
       const pathname = req.url?.split('?')[0];
@@ -41,7 +43,7 @@ export function s3ProxyPlugin(env: NodeJS.ProcessEnv = process.env): Plugin {
           duplex: 'half',
         } as RequestInit);
         const response = await handleAppRequest(request, {
-          expectedToken: gate.token, open: gate.open, listenerPort: req.socket.localPort, listenerHost: hostname, publicOrigins: origins,
+          expectedToken: gate.token, open: gate.open, listenerPort: req.socket.localPort, listenerHost: hostname, publicOrigins: origins, forward,
         });
         res.statusCode = response.status;
         response.headers.forEach((value, key) => res.setHeader(key, value));

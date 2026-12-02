@@ -173,10 +173,60 @@ gateway:
 
 ## Private CAs
 
-TLS to S3 is always verified; there is no skip-verify switch. A container does
-not inherit the node's trust store. For a private CA, build a derived image
-that installs the CA into the image's trust store, and point `image.repository`
-at it (see `docs/OPERATIONS.md`).
+TLS to S3 is verified by default, including the endpoint hostname. A container does
+not inherit the node's trust store. To use a private CA without building a new
+image, mount a PEM bundle and point `NODE_EXTRA_CA_CERTS` at it. Use the issuing
+CA certificate, or the gateway's certificate if it is truly self-signed. Get the
+PEM from your gateway administrator; do not put a private key in the ConfigMap.
+
+Create the ConfigMap in the release namespace:
+
+```sh
+kubectl -n <namespace> create configmap galiot-s3-ca --from-file=ca.pem=./s3-ca.pem
+```
+
+Merge the following entries into your Helm values (preserve any existing entries
+in these lists):
+
+```yaml
+extraEnv:
+  - name: NODE_EXTRA_CA_CERTS
+    value: /etc/galiot/s3-ca/ca.pem
+extraVolumes:
+  - name: s3-ca
+    configMap:
+      name: galiot-s3-ca
+extraVolumeMounts:
+  - name: s3-ca
+    mountPath: /etc/galiot/s3-ca
+    readOnly: true
+```
+
+Apply the updated values with your Helm upgrade, then retry **Test connection**.
+Restart the Galiot pod after updating the ConfigMap: the
+[extra CA bundle is loaded at process startup](https://nodejs.org/api/cli.html#node_extra_ca_certsfile).
+A `getaddrinfo ENOTFOUND` error is a DNS failure, not a certificate error. For a
+path-style gateway, keep **Path-style addressing** enabled so Galiot connects to
+the endpoint hostname rather than the bucket-prefixed hostname.
+
+### Temporary verification exception
+
+Only if the trusted PEM is unavailable, an operator can disable certificate
+and hostname verification for specific outbound HTTPS origins. The connection
+stays encrypted but Galiot cannot authenticate the gateway. Do not use this on
+untrusted networks, and remove the exception once trust is configured.
+
+```yaml
+extraEnv:
+  - name: GALIOT_INSECURE_S3_ORIGINS
+    value: "https://s3.example.com:9021"
+```
+
+Merge with existing `extraEnv` entries. Use the exact S3 origin (scheme,
+hostname, and port), not the Galiot URL. With virtual-hosted addressing, this
+means the actual bucket-prefixed hostname. Multiple origins are comma-separated;
+wildcards and URL paths are rejected at startup. This setting does not affect
+browser/Ingress TLS or S3 signing.
 
 ## Security defaults
 

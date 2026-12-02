@@ -267,7 +267,7 @@ export function mapGaleonProfile(raw: GaleonProfile): GaleonMapped {
   if (raw.dangerDisableSslVerification === true) {
     // Galeon forces this off on import for the same reason: an untrusted file
     // should not be able to turn off TLS verification for the user.
-    notes.push('This profile disabled TLS verification in Galeon. Galiot always verifies TLS.');
+    notes.push('This profile disabled TLS verification in Galeon. Galiot does not import that setting; only the server operator can configure TLS exceptions.');
   }
 
   const accessKeyId = trimmedOrNull(raw.accessKey);

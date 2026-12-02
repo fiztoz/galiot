@@ -1,11 +1,14 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { gzipSync } from 'node:zlib';
 import { createServer, type Server as HttpServer } from 'node:http';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer as createTcpServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { PreviewServer, ViteDevServer } from 'vite';
 import { AwsClient } from '../lib/aws4fetch';
 import { BlockedProxyTargetError, resolveProxyAddresses, type ProxyLookup } from './target';
-import { forwardRequest } from './upstream';
+import { forwardRequest, s3UpstreamFromEnv } from './upstream';
 import { s3ProxyPlugin } from './vite';
 
 const payload = 'example payload '.repeat(8192);
@@ -40,7 +43,9 @@ const toLoopback: ProxyLookup = async () => [{ address: '127.0.0.1', family: 4 }
 /** Signs like the server does, then connects through the live transport. */
 async function send(
   target: string,
-  { method = 'GET', body, lookup = toLoopback }: { method?: string; body?: string; lookup?: ProxyLookup } = {},
+  { method = 'GET', body, lookup = toLoopback, forward = forwardRequest }: {
+    method?: string; body?: string; lookup?: ProxyLookup; forward?: typeof forwardRequest;
+  } = {},
 ): Promise<Response> {
   const signer = new AwsClient({ accessKeyId: 'review-key', secretAccessKey: 'review-secret', service: 's3', region: 'us-east-1' });
   const signed = await signer.sign(target, { method, ...(body !== undefined ? { body } : {}), headers: { 'x-tenant-id': 'example' } });
@@ -49,10 +54,54 @@ async function send(
   const url = new URL(target);
   const addresses = await resolveProxyAddresses(url, lookup);
   const request = new Request(target, { method, headers, ...(body !== undefined ? { body } : {}) });
-  return forwardRequest(url, addresses, request, headers);
+  return forward(url, addresses, request, headers);
 }
 
 describe('upstream transport', () => {
+  test('rejects malformed or overbroad TLS exceptions at startup', () => {
+    for (const value of [
+      '*', 'https://*.example.com', 'https://%2A.example.com', 'http://s3.example.com',
+      'https://s3.example.com/bucket', 'https://user@s3.example.com', 'https://s3.example.com?',
+      'https://s3.example.com#', 'https://169.254.169.254', 'https://s3.example.com,',
+    ]) {
+      expect(() => s3UpstreamFromEnv({ GALIOT_INSECURE_S3_ORIGINS: value })).toThrow('GALIOT_INSECURE_S3_ORIGINS');
+    }
+    expect(s3UpstreamFromEnv({})).toBe(forwardRequest);
+  });
+
+  // Generate throwaway material so no private key is checked into the repo.
+  test.skipIf(!Bun.which('openssl'))('accepts a self-signed certificate only for the exact configured HTTPS origin', async () => {
+    const temp = mkdtempSync(join(tmpdir(), 'galiot-tls-'));
+    const key = join(temp, 'key.pem');
+    const cert = join(temp, 'cert.pem');
+    let tlsServer: ReturnType<typeof Bun.serve> | undefined;
+    try {
+      const generated = Bun.spawnSync(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+        '-subj', '/CN=s3.example.com', '-keyout', key, '-out', cert]);
+      if (generated.exitCode !== 0) throw new Error('Could not generate the loopback TLS test certificate.');
+      tlsServer = Bun.serve({
+        hostname: '127.0.0.1', port: 0, tls: { key: Bun.file(key), cert: Bun.file(cert) },
+        fetch: request => new Response(request.headers.get('host')),
+      });
+      const { port } = tlsServer;
+      const url = `https://s3.example.com:${port}/bucket`;
+      const forward = s3UpstreamFromEnv({
+        GALIOT_INSECURE_S3_ORIGINS: `https://s3.example.com:${port}/, https://s3.example.org`,
+      });
+      await expect(send(url)).rejects.toThrow(/self.signed/i);
+      await expect(send(url, { forward: s3UpstreamFromEnv({ GALIOT_INSECURE_S3_ORIGINS: 'https://s3.example.com' }) }))
+        .rejects.toThrow(/self.signed/i);
+      await expect(send(`https://bucket.s3.example.com:${port}/`, { forward })).rejects.toThrow(/self.signed/i);
+      await expect(send(url, { forward, lookup: async () => [{ address: '169.254.169.254', family: 4 }] }))
+        .rejects.toBeInstanceOf(BlockedProxyTargetError);
+      const response = await send(url, { forward });
+      expect(response.status).toBe(200);
+      expect(await response.text()).toBe(`s3.example.com:${port}`);
+    } finally {
+      await tlsServer?.stop(true);
+      rmSync(temp, { recursive: true, force: true });
+    }
+  });
   test('falls back within the validated DNS set when the first address refuses connections', async () => {
     let resolutions = 0;
     const response = await send(`http://s3.example.com:${upstream.port}/example-bucket/fallback`, {

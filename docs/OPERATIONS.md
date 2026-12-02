@@ -42,6 +42,7 @@ browser vault; server sessions are memory-only.
 | `GALIOT_PROXY_TOKEN` / `GALIOT_GATE` | Access gate for a non-loopback bind. Not an S3 key. |
 | `GALIOT_PROXY_OPEN` / `GALIOT_GATE_OPEN` | Set to `1` to accept an unauthenticated public bind. Only if you understand what that exposes. |
 | `GALIOT_PUBLIC_ORIGINS` | Comma-separated browser origins for gate-free controls behind a reverse proxy, e.g. `https://galiot.example.com`. Preserve the public Host header. Direct connections to loopback, or to an IP address on an explicitly open listener, work without this setting. |
+| `GALIOT_INSECURE_S3_ORIGINS` | Optional comma-separated list of exact HTTPS S3 origins for which the server skips certificate verification, e.g. `https://s3.example.com:9021`. Unset by default; prefer `NODE_EXTRA_CA_CERTS`. |
 | `GALIOT_BRAND_NAME` | White-label display name, max 64 characters. Default `Galiot`. |
 | `GALIOT_BRAND_TAGLINE` | Browser-title tagline, max 96 characters. Unset keeps `The Agile Cloud Explorer`; an empty string removes it. |
 | `GALIOT_BRAND_LOGO` | Path to a logo image file (svg, png, jpg, jpeg, webp, gif, ico; ≤1 MiB), served same-origin at `/branding/logo`. |
@@ -212,9 +213,18 @@ This is the whole point of the architecture, and the most common failure.
   Link-local and cloud-metadata addresses (`169.254.x`, `0.0.0.0`, the IPv6
   metadata address) are refused, as are non-HTTP schemes and URLs with embedded
   credentials.
-- TLS is always verified. There is no "skip verification" switch. For a private
-  certificate authority, install that CA into the trust store of the host
-  running Galiot; do not paste certificates into the connection form.
+- TLS is verified, including the endpoint hostname. For a private CA or
+  self-signed gateway, supply a trusted public PEM certificate with
+  [`NODE_EXTRA_CA_CERTS`](https://nodejs.org/api/cli.html#node_extra_ca_certsfile)
+  when starting Bun. For Kubernetes, mount it into the Galiot pod using the
+  [Helm private CA instructions](../deploy/helm/galiot/README.md#private-cas).
+  Do not paste certificates into the connection form.
+- **Last resort:** `GALIOT_INSECURE_S3_ORIGINS` skips certificate and hostname
+  verification only for the listed outbound HTTPS origins. The connection stays
+  encrypted but the server identity is not authenticated: an impostor can read
+  or alter traffic. Configure only a gateway you control, remove the exception
+  after troubleshooting, and restart Galiot. DNS and address checks still apply;
+  this will not fix `SignatureDoesNotMatch`. Do not use a process-wide TLS bypass.
 - Most MinIO and on-premises gateways need **path-style addressing** (Advanced
   settings in the connection form). The connection test turns it on
   automatically when the endpoint is an IP address.
@@ -386,9 +396,10 @@ buckets work through the same server path. What to set:
 - **Path-style addressing: on.** ECS is a path-style vendor; virtual-hosted
   bucket subdomains generally do not resolve. IP endpoints turn it on
   automatically.
-- **Namespace.** ECS buckets live in a namespace. If your endpoint does not
-  encode it, add `x-emc-namespace: <namespace>` under Advanced settings →
-  custom headers. It is a routing header, not a secret, so it is allowed there.
+- **Namespace.** Only if your gateway requires an explicit namespace for this
+  connection, add `x-emc-namespace: <namespace>` under Advanced settings →
+  custom headers. If the same connection works without it in another client,
+  leave it unset. It is a routing header, not a secret.
 - **Region.** Galiot never calls `GetBucketLocation`, which Dell's S3 support
   matrix lists as unsupported. Type the region your ECS namespace signs with
   (commonly `us-east-1`); a wrong region shows up as `SignatureDoesNotMatch`.
@@ -403,8 +414,8 @@ buckets work through the same server path. What to set:
   headers, Details shows mode / retain-until / legal hold, and Galiot refuses
   single-object delete, rename, and copy-over early with the date instead of
   forwarding a doomed request.
-- **TLS.** Private ECS certificates belong in the trust store of the host
-  running Galiot. There is no skip-verification switch.
+- **TLS.** Configure the private CA in the Galiot process as described in
+  [The host must reach the bucket](#2-the-host-must-reach-the-bucket).
 
 Verified against: Zenko CloudServer, real AWS S3 (§27 of the decision log),
 and — on 2026-11-17 — a live on-premises ECS dev gateway in **scoped mode**

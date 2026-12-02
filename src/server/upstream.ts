@@ -4,10 +4,28 @@ import { isIP } from 'node:net';
 import { Readable } from 'node:stream';
 import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
 import { pipeline } from 'node:stream/promises';
+import { checkProxyTarget } from './proxy.ts';
 import { unbracketHost, type ProxyAddress } from './target.ts';
 
 /** An endpoint that accepts the connection and then goes silent is dropped after this. */
 export const UPSTREAM_IDLE_MS = 120_000;
+
+/** Read the operator-only exceptions once, matching exact HTTPS origins. */
+export function s3UpstreamFromEnv(env: NodeJS.ProcessEnv = process.env): typeof forwardRequest {
+  const raw = env.GALIOT_INSECURE_S3_ORIGINS?.trim();
+  if (!raw) return forwardRequest;
+
+  const insecureOrigins = new Set(raw.split(',').map(value => {
+    const entry = value.trim();
+    const target = checkProxyTarget(entry);
+    if (!/^https:\/\/[^/?#\s\\*@%]+\/?$/i.test(entry) || !target.ok) {
+      throw new Error('GALIOT_INSECURE_S3_ORIGINS must contain comma-separated HTTPS origins without wildcards, paths, or credentials.');
+    }
+    return target.url.origin;
+  }));
+  return (url, addresses, request, headers) =>
+    sendUpstream(url, addresses, request, headers, !insecureOrigins.has(url.origin));
+}
 
 /**
  * Connect only to validated addresses, retaining the signed Host and TLS name.
@@ -20,6 +38,16 @@ export function forwardRequest(
   request: Request,
   headers: Headers,
 ): Promise<Response> {
+  return sendUpstream(url, addresses, request, headers, true);
+}
+
+function sendUpstream(
+  url: URL,
+  addresses: ProxyAddress[],
+  request: Request,
+  headers: Headers,
+  verifyTls: boolean,
+): Promise<Response> {
   return new Promise((resolve, reject) => {
     const secure = url.protocol === 'https:';
     const originalHost = unbracketHost(url.hostname);
@@ -30,7 +58,7 @@ export function forwardRequest(
       path: url.pathname + url.search,
       method: request.method,
       headers: { ...Object.fromEntries(headers), host: url.host },
-      ...(secure && !isIP(originalHost) ? { servername: originalHost } : {}),
+      ...(secure ? { rejectUnauthorized: verifyTls, ...(!isIP(originalHost) ? { servername: originalHost } : {}) } : {}),
       signal: request.signal,
       // No DNS occurs here. Preserve dual-stack fallback within the checked set.
       autoSelectFamily: true,
