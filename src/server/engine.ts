@@ -20,9 +20,11 @@ export function pinnedDispatch(
   policyTarget?: URL,
 ): S3Dispatch {
   return async (signed, signal) => {
+    signal?.throwIfAborted();
     const url = new URL(signed.url);
     const headers = new Headers(signed.headers);
     const addresses = await resolveProxyAddresses(url, lookup, policy, policyTarget ?? url);
+    signal?.throwIfAborted();
     const request = new Request(signed, signal ? { signal } : undefined);
     return forward(url, addresses, request, headers);
   };
@@ -49,6 +51,7 @@ export function clientForSession(
   };
   return s3ClientForProfile(profile, creds, {
     dispatch: pinnedDispatch(lookup, forward, policy, new URL(session.endpoint)),
+    signal: session.signal,
     allowConditionalPut,
   });
 }

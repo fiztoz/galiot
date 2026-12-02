@@ -310,23 +310,21 @@ async function main(): Promise<void> {
   const inFolder = await call<{ objects: { key: string }[] }>(sessionId, { op: 'list', prefix: `${prefix}folder/` });
   check('folder contains the destination', inFolder.objects.some((o) => o.key === copyKey));
 
-  const sourceHead = await call<{ versionId: string | null }>(sessionId, { op: 'head', key: prefix + 'folder/copy.txt' });
-  let moved = 0;
-  let retainedSources = false;
+  let renameError = '';
   try {
-    const renamed = await call<{ moved: number }>(sessionId, { op: 'rename', sourceKey: `${prefix}folder/`, destKey: `${prefix}moved/` });
-    moved = renamed.moved;
+    await call(sessionId, { op: 'rename', sourceKey: `${prefix}folder/`, destKey: `${prefix}moved/` });
   } catch (error) {
-    retainedSources = error instanceof Error && /not been verified|sources were retained/.test(error.message);
+    renameError = error instanceof Error ? error.message : String(error);
   }
   const inMoved = await call<{ objects: { key: string }[] }>(sessionId, { op: 'list', prefix: `${prefix}moved/` });
   const oldFolder = await call<{ objects: { key: string }[] }>(sessionId, { op: 'list', prefix: `${prefix}folder/` });
-  const canMove = conditions.move && conditions.copyCreate;
-  if (canMove && sourceHead.versionId === null) {
-    check('verified folder rename moves every key and empties the source', moved >= 1 && inMoved.objects.some((o) => o.key === `${prefix}moved/copy.txt`) && oldFolder.objects.length === 0);
+  check('legacy rename never reports a successful move and retains originals',
+    /sources were retained|not been verified/i.test(renameError) && oldFolder.objects.some(o => o.key === copyKey));
+  if (conditions.copyCreate) {
+    check('legacy rename reports copies retained for review', /Copied \d+ objects\. All sources were retained/.test(renameError) &&
+      inMoved.objects.some(o => o.key === `${prefix}moved/copy.txt`) && inMoved.objects.length === inFolder.objects.length);
   } else {
-    check('source-preserving move reports why the original remains', retainedSources && oldFolder.objects.some(o => o.key === prefix + 'folder/copy.txt'));
-    check('destination matches reported copy outcome', inMoved.objects.length === (canMove ? inFolder.objects.length : 0));
+    check('unverified legacy rename creates no destination', inMoved.objects.length === 0);
   }
 
   // Share grants: readable without the gate, revocable only with it.

@@ -1,13 +1,14 @@
 import { describe, expect, spyOn, test } from 'bun:test';
 import { PGlite } from '@electric-sql/pglite';
 import { pg_trgm } from '@electric-sql/pglite/contrib/pg_trgm';
-import { runMigrations } from '../db/migrations';
+import { runMigrations, SCHEMA_VERSION } from '../db/migrations';
 import type { AppDB, ConnectionRow } from '../db/client';
 import { vaultService } from '../vault/vaultService';
 import { createLink, deleteLink, EXPIRY_PRESETS, isExpired, isServerLink, purgeExpiredLinks,
   SHARE_TARGET_QUERY, shareTargetParams, type ShareTarget } from './links';
 
 const PROFILE_ID = '33333333-3333-4333-8333-333333333333';
+const SEALED_LINK = { ciphertext: 'sealed-link', iv: 'link-iv' };
 
 async function seededDb(): Promise<PGlite> {
   const db = await PGlite.create(undefined, { extensions: { pg_trgm } });
@@ -16,7 +17,7 @@ async function seededDb(): Promise<PGlite> {
   await db.query(
     `INSERT INTO profiles
        (id, name, protocol, endpoint, region, bucket, path_style, encrypted_credentials, created_at, updated_at)
-     VALUES ($1, 'test', 's3', 'https://s3.example.com', 'us-east-1', 'bucket.example.com', false, $2, $3, $4)`,
+     VALUES ($1, 'test', 's3', 'https://s3.example.com', 'us-east-1', 'archive', false, $2, $3, $4)`,
     [PROFILE_ID, JSON.stringify({ ciphertext: 'abc', iv: 'def' }), now, now],
   );
   return db;
@@ -30,13 +31,14 @@ async function seededDb(): Promise<PGlite> {
 async function insertLink(db: PGlite, label: string, offsetMs: number): Promise<void> {
   const now = new Date();
   await db.query(
-    `INSERT INTO presigned_history (id, profile_id, bucket, key, url, permission, expires_at, created_at)
-     VALUES ($1, $2, 'bucket.example.com', $3, $4, 'read', $5, $6)`,
+    `INSERT INTO presigned_history
+       (id, profile_id, bucket, key, encrypted_url, link_type, permission, expires_at, created_at)
+     VALUES ($1, $2, 'archive', $3, $4, 's3', 'read', $5, $6)`,
     [
       crypto.randomUUID(),
       PROFILE_ID,
       `file-${label}.txt`,
-      `https://bucket.example.com/file-${label}.txt?X-Amz-Signature=sig`,
+      JSON.stringify({ ciphertext: `sealed-${label}`, iv: 'test-iv' }),
       new Date(now.getTime() + offsetMs).toISOString(),
       now.toISOString(),
     ],
@@ -45,16 +47,80 @@ async function insertLink(db: PGlite, label: string, offsetMs: number): Promise<
 
 const HOUR = 3_600_000;
 
-test('v5 history retains its bearer and revocation record without guessing its target', async () => {
+async function historyRelation(db: PGlite) {
+  return (await db.query<{ oid: string; dropped: number }>(`SELECT attrelid::text AS oid,
+    COUNT(*) FILTER (WHERE attisdropped)::int AS dropped FROM pg_attribute
+    WHERE attrelid = 'public.presigned_history'::regclass GROUP BY attrelid`)).rows[0]!;
+}
+
+test('v5 history is replaced with a clean relation containing only legacy metadata', async () => {
   const db = await seededDb();
   try {
-    await db.exec(`ALTER TABLE presigned_history DROP COLUMN target_identity;
+    await db.exec(`DROP TABLE presigned_history;
+      CREATE TABLE presigned_history (
+        id UUID PRIMARY KEY,
+        profile_id UUID NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+        bucket TEXT NOT NULL,
+        key TEXT NOT NULL,
+        url TEXT NOT NULL,
+        permission TEXT NOT NULL CHECK (permission IN ('read', 'write')),
+        expires_at TIMESTAMPTZ NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
       UPDATE _meta SET value = '5' WHERE key = 'schema_version'`);
-    await insertLink(db, 'legacy', HOUR);
-    const before = (await db.query<Record<string, unknown>>('SELECT * FROM presigned_history')).rows[0]!;
+    const id = crypto.randomUUID();
+    const bearer = 'https://archive.s3.example.com/file-legacy.txt?X-Amz-Signature=legacy-fixture';
+    await db.query(`INSERT INTO presigned_history (id, profile_id, bucket, key, url, permission, expires_at)
+      VALUES ($1, $2, 'archive', 'file-legacy.txt', $3, 'read', NOW() + INTERVAL '1 hour')`,
+    [id, PROFILE_ID, bearer]);
+    const before = await historyRelation(db);
     await runMigrations(db);
+    const after = await historyRelation(db);
+    expect(after.oid).not.toBe(before.oid);
+    expect(after.dropped).toBe(0);
     await runMigrations(db);
-    expect((await db.query('SELECT * FROM presigned_history')).rows).toEqual([{ ...before, target_identity: null }]);
+    expect(await historyRelation(db)).toEqual(after);
+    const rows = (await db.query<Record<string, unknown>>('SELECT * FROM presigned_history')).rows;
+    expect(rows).toEqual([expect.objectContaining({
+      id, profile_id: PROFILE_ID, target_identity: null, bucket: 'archive', key: 'file-legacy.txt',
+      encrypted_url: null, link_type: 'legacy', permission: 'read',
+    })]);
+    expect(JSON.stringify(rows)).not.toContain(bearer);
+    const columns = await db.query<{ column_name: string }>(`SELECT column_name FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'presigned_history'`);
+    expect(columns.rows.map(row => row.column_name)).not.toContain('url');
+    await db.query('DELETE FROM profiles WHERE id = $1', [PROFILE_ID]);
+    expect((await db.query('SELECT id FROM presigned_history')).rows).toEqual([]);
+  } finally {
+    await db.close();
+  }
+});
+
+test('replaces v8 history with a dropped URL column without changing encrypted rows', async () => {
+  const db = await seededDb();
+  try {
+    await db.exec(`ALTER TABLE presigned_history ADD COLUMN url TEXT;
+      UPDATE _meta SET value = '8' WHERE key = 'schema_version'`);
+    await db.query(`INSERT INTO presigned_history
+      (id, profile_id, bucket, key, link_type, permission, expires_at, url)
+      VALUES ($1, $2, 'archive', 'file-legacy.txt', 'legacy', 'read', NOW() + INTERVAL '1 hour', $3)`,
+    [crypto.randomUUID(), PROFILE_ID, 'https://archive.s3.example.com/file-legacy.txt?signature=fixture']);
+    await db.exec('ALTER TABLE presigned_history DROP COLUMN url');
+    await insertLink(db, 'sealed', HOUR);
+    await db.query("UPDATE presigned_history SET target_identity = 'original-target' WHERE link_type = 's3'");
+    const before = await historyRelation(db);
+    const history = () => db.query('SELECT * FROM presigned_history ORDER BY id');
+    const { rows } = await history();
+    expect(before.dropped).toBe(1);
+
+    await runMigrations(db);
+
+    const after = await historyRelation(db);
+    expect(after.oid).not.toBe(before.oid);
+    expect(after.dropped).toBe(0);
+    expect((await history()).rows).toEqual(rows);
+    expect((await db.query("SELECT value FROM _meta WHERE key = 'schema_version'")).rows)
+      .toEqual([{ value: String(SCHEMA_VERSION) }]);
   } finally {
     await db.close();
   }
@@ -75,12 +141,18 @@ test('issues against the selected target and rejects route or credential changes
     expect(await loadTarget(await loadProfile())).toEqual(selected);
 
     rpc.mockResolvedValueOnce({ url: 'https://s3.example.com/item?signature=test' });
+    rpc.mockResolvedValueOnce({ payload: SEALED_LINK });
     const issued = await createLink(appDb, selected, 'item', 'write', 3600, 's3');
     expect(issued.target_identity).toBe(selected.target_identity);
     expect(rpc).toHaveBeenCalledWith('s3.presignPut', expect.objectContaining({
       key: 'item', credentials: { sealed: { iv: 'def', ciphertext: 'abc' } },
       profile: expect.objectContaining({ bucket: selected.bucket }),
     }));
+    expect(rpc).toHaveBeenCalledWith('link.seal', {
+      id: issued.id, url: 'https://s3.example.com/item?signature=test',
+    });
+    expect(issued.encrypted_url).toEqual(SEALED_LINK);
+    expect(JSON.stringify(issued)).not.toContain('signature=test');
     rpc.mockClear();
 
     // Keep updated_at unchanged. Each change affects authority in its own right.
@@ -112,6 +184,7 @@ test('issues against the selected target and rejects route or credential changes
       [JSON.stringify({ 'x-tenant': 'legacy' }), JSON.stringify({ iv: 'legacy', ciphertext: 'sealed' })]);
     const legacy = (await loadTarget(await loadProfile()))!;
     rpc.mockResolvedValueOnce({ url: 'https://s3.example.com/item?signature=test' });
+    rpc.mockResolvedValueOnce({ payload: SEALED_LINK });
     await createLink(appDb, legacy, 'item', 'read', 3600, 's3');
     expect(rpc).toHaveBeenCalledWith('s3.presignGet', expect.objectContaining({
       credentials: { sealed: { iv: 'legacy', ciphertext: 'sealed' } },
@@ -131,21 +204,28 @@ test('keeps a grant in history until the issuer confirms revocation', async () =
   const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
   Object.defineProperty(globalThis, 'window', { configurable: true, value: { location: new URL(origin) } });
   const network = spyOn(globalThis, 'fetch');
+  const rpc = spyOn(vaultService, 'call');
   try {
     expect(isServerLink('https://s3.example.com' + path + '?X-Amz-Signature=test')).toBe(false);
     await insertLink(db, 'grant', HOUR);
-    const { rows } = await db.query<{ id: string }>('UPDATE presigned_history SET url = $1 RETURNING id', ['https://s3.example.com' + path]);
+    const { rows } = await db.query<{ id: string }>(
+      `UPDATE presigned_history SET link_type = 'server' RETURNING id`,
+    );
     const id = rows[0]!.id;
+    rpc.mockResolvedValueOnce({ url: 'https://s3.example.com' + path });
     await expect(deleteLink(appDb, id)).rejects.toThrow('issuing server');
     expect(network).not.toHaveBeenCalled();
-    await db.query('UPDATE presigned_history SET url = $1 WHERE id = $2', [origin + path, id]);
+    rpc.mockResolvedValueOnce({ url: origin + path });
     network.mockResolvedValueOnce(Response.json({ result: { revoked: false } }));
     await expect(deleteLink(appDb, id)).rejects.toThrow('kept in history');
     expect(await remainingKeys(db)).toEqual(['file-grant.txt']);
+    rpc.mockResolvedValueOnce({ url: origin + path });
     network.mockResolvedValueOnce(Response.json({ result: { revoked: true } }));
     await deleteLink(appDb, id);
     expect(await remainingKeys(db)).toEqual([]);
+    expect(rpc.mock.calls.every(([method]) => method === 'link.open')).toBe(true);
   } finally {
+    rpc.mockRestore();
     network.mockRestore();
     if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
     else Reflect.deleteProperty(globalThis, 'window');
@@ -153,7 +233,24 @@ test('keeps a grant in history until the issuer confirms revocation', async () =
   }
 });
 
-test('Markdown share history copies the viewer URL and revokes its underlying read grant', async () => {
+test('forgets a direct S3 link without decrypting its bearer', async () => {
+  const db = await seededDb();
+  const rpc = spyOn(vaultService, 'call');
+  try {
+    await insertLink(db, 'direct', HOUR);
+    const id = (await db.query<{ id: string }>('SELECT id FROM presigned_history')).rows[0]!.id;
+
+    await deleteLink(db as unknown as AppDB, id);
+
+    expect(rpc).not.toHaveBeenCalled();
+    expect(await remainingKeys(db)).toEqual([]);
+  } finally {
+    rpc.mockRestore();
+    await db.close();
+  }
+});
+
+test('Markdown share history seals the viewer URL and revokes its underlying read grant', async () => {
   const db = await seededDb();
   const appDb = db as unknown as AppDB;
   const profile = (await db.query<ConnectionRow>('SELECT * FROM profiles')).rows[0]!;
@@ -163,13 +260,20 @@ test('Markdown share history copies the viewer URL and revokes its underlying re
   Object.defineProperty(globalThis, 'window', { configurable: true, value: { location: new URL(origin) } });
   const token = 'a'.repeat(43);
   const path = '/api/s3/media/' + token;
-  const rpc = spyOn(vaultService, 'call').mockResolvedValueOnce({ url: path, expiresIn: 60 });
+  const viewer = origin + '/?view=markdown#' + token;
+  const rpc = spyOn(vaultService, 'call')
+    .mockResolvedValueOnce({ url: path, expiresIn: 60 })
+    .mockResolvedValueOnce({ payload: SEALED_LINK })
+    .mockResolvedValueOnce({ url: viewer });
   const network = spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({ result: { revoked: true } }));
   try {
     const record = await createLink(appDb, target, 'README.md', 'read', 60, 'markdown');
     expect(rpc).toHaveBeenCalledWith('s3.shareLink', expect.objectContaining({ key: 'README.md', expiresIn: 60 }));
-    expect(record.url).toBe(origin + '/?view=markdown#' + token);
-    expect(isServerLink(record.url)).toBe(true);
+    expect(rpc).toHaveBeenCalledWith('link.seal', { id: record.id, url: viewer });
+    expect(record.encrypted_url).toEqual(SEALED_LINK);
+    expect(record.link_type).toBe('markdown');
+    expect(JSON.stringify(record)).not.toContain(token);
+    expect(isServerLink(viewer)).toBe(true);
     expect(isServerLink(origin + '/?view=markdown#https://s3.example.com')).toBe(false);
     await deleteLink(appDb, record.id);
     expect(network).toHaveBeenCalledWith(path, expect.objectContaining({ method: 'DELETE' }));
@@ -189,9 +293,8 @@ async function remainingKeys(db: PGlite): Promise<string[]> {
 }
 
 describe('purgeExpiredLinks', () => {
-  // This runs on every app boot (src/App.tsx). A presigned URL is a bearer token
-  // stored in cleartext, so an expired one left behind is a stale credential
-  // sitting in IndexedDB/OPFS with no remaining purpose.
+  // This runs on every app boot (src/App.tsx). Expired ciphertext and metadata
+  // have no remaining purpose in IndexedDB/OPFS.
   test('deletes only the links that have actually expired', async () => {
     const db = await seededDb();
     await insertLink(db, 'gone-an-hour-ago', -HOUR);
@@ -248,9 +351,8 @@ describe('EXPIRY_PRESETS', () => {
     const seconds = EXPIRY_PRESETS.map((preset) => preset.seconds);
     expect(Math.max(...seconds)).toBe(604_800);
     expect(seconds).toContain(3_600); // 1 hour is the default
-    // Guard against a silent bump: a longer-lived cleartext bearer token in
-    // presigned_history is a bigger exposure window, so changing this should
-    // force a conscious decision here.
+    // Guard against a silent bump: a longer-lived bearer is more authority to
+    // delegate, so changing this should force a conscious decision here.
     expect(EXPIRY_PRESETS).toHaveLength(3);
   });
 });

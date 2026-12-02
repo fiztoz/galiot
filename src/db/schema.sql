@@ -84,8 +84,13 @@ CREATE TABLE IF NOT EXISTS presigned_history (
     target_identity TEXT,
     bucket TEXT NOT NULL,
     key TEXT NOT NULL,
-    url TEXT NOT NULL,
+    -- Bearer authority is sealed by the vault worker. Legacy rows retain only
+    -- nonsecret metadata because their former plaintext URL cannot be migrated
+    -- safely before the vault has been unlocked.
+    encrypted_url JSONB,
+    link_type TEXT NOT NULL CHECK (link_type IN ('server', 's3', 'markdown', 'legacy')),
     permission TEXT NOT NULL CHECK (permission IN ('read', 'write')),
     expires_at TIMESTAMPTZ NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CHECK ((link_type = 'legacy') = (encrypted_url IS NULL))
 );

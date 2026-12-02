@@ -11,9 +11,10 @@ import type { GaleonImportPrepareResult, GaleonImportPreview } from './galeonImp
  * - Decrypted credentials never reach the main thread. S3 operations are
  *   executed by the self-hosted server. The worker sends credentials to that
  *   same-origin server once per session, and only results come back here.
- * - The only secret-bearing payloads that cross into the main thread are
- *   *plaintext credentials typed into the connection dialog* (sent once for
- *   encryption / connection testing) and *ciphertext* read from PGlite.
+ * - Plaintext bearer links cross into the main thread only during issuance or
+ *   an explicit copy, open, or revocation action. PGlite receives ciphertext.
+ * - Other secret-bearing payloads are plaintext credentials typed into the
+ *   connection dialog (sent once for encryption / testing) and vault ciphertext.
  */
 
 export const VAULT_CHANNEL = 'galiot' as const;
@@ -108,6 +109,8 @@ export type VaultMethod =
   | 'vault.import'
   | 'vault.attachTransferPort'
   | 'creds.encrypt'
+  | 'link.seal'
+  | 'link.open'
   | 's3.test'
   | 's3.probe'
   | 's3.list'
@@ -122,7 +125,6 @@ export type VaultMethod =
   | 's3.head'
   | 's3.createFolder'
   | 's3.copy'
-  | 's3.rename'
   | 's3.shareLink'
   | 's3.shareWrite'
   | 's3.listBuckets'
@@ -160,6 +162,10 @@ export interface VaultParams {
   'vault.import': { file: File; passphrase: string };
   'vault.attachTransferPort': { port: MessagePort };
   'creds.encrypt': { credentials: CredentialPlaintext };
+  /** Seals a generated bearer URL before it enters persistent history. */
+  'link.seal': { id: string; url: string };
+  /** Opens one retained URL for an explicit user action. */
+  'link.open': { id: string; payload: EncryptedPayload };
   's3.test': { profile: S3ProfileConfig; credentials: Credentials };
   /** Reachability probe from the server, so failures can be classified. */
   's3.probe': { profile: S3ProfileConfig };
@@ -217,7 +223,6 @@ export interface VaultParams {
   's3.head': { profile: S3ProfileConfig; credentials: Credentials; key: string };
   's3.createFolder': { profile: S3ProfileConfig; credentials: Credentials; key: string };
   's3.copy': { profile: S3ProfileConfig; credentials: Credentials; sourceKey: string; destKey: string };
-  's3.rename': { profile: S3ProfileConfig; credentials: Credentials; sourceKey: string; destKey: string };
   /** Server-streamed share link. Relative URL; the caller makes it absolute. */
   's3.shareLink': { profile: S3ProfileConfig; credentials: Credentials; key: string; expiresIn: number };
   's3.shareWrite': { profile: S3ProfileConfig; credentials: Credentials; key: string; expiresIn: number; maxBytes: number };
@@ -260,6 +265,8 @@ export type VaultResults = {
   'vault.import': VerifiedBackup;
   'vault.attachTransferPort': { attached: true };
   'creds.encrypt': { payload: EncryptedPayload; generation: string };
+  'link.seal': { payload: EncryptedPayload };
+  'link.open': { url: string };
   's3.test': TestConnectionResult;
   's3.probe': {
     reachable: boolean;
@@ -284,7 +291,6 @@ export type VaultResults = {
   's3.head': ObjectMeta;
   's3.createFolder': { created: boolean };
   's3.copy': { copied: number };
-  's3.rename': { moved: number };
   's3.shareLink': { url: string; expiresIn: number };
   's3.shareWrite': { url: string; expiresIn: number; maxBytes: number };
   's3.listBuckets': { buckets: string[] };
