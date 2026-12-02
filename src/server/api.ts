@@ -292,7 +292,9 @@ async function handleCall(
           typeof key === 'string' && key.length > 0 && new TextEncoder().encode(key).length <= 1024)) {
           throw new BadRequestError('Every delete entry must be a valid object key.');
         }
-        return json({ ok: true, result: await s3.deleteObjects(keys) }, 200);
+        const result = await s3.deleteObjects(keys);
+        session.signal?.throwIfAborted();
+        return json({ ok: true, result }, 200);
       }
       case 'putText': {
         const key = requireString(body.key, 'key', 1024);
@@ -359,6 +361,7 @@ async function handleCall(
         return json({ ok: true, result: await s3.headObject(requireString(body.key, 'key', 1024)) }, 200);
       case 'editorWriteSupport': {
         const check = s3.supportsCondition('put') ? { verified: true } : await verify();
+        session.signal?.throwIfAborted();
         return json({ ok: true, result: { conditionalPut: check?.verified === true, issue: check?.issue } }, 200);
       }
       case 'listVersions':
@@ -415,6 +418,7 @@ async function handleCall(
           try {
             await s3.deleteObject(key, eTag);
           } catch (error) {
+            session.signal?.throwIfAborted();
             const message = (error instanceof Error ? error.message : String(error)).slice(0, 512);
             failures.push(`${key}: ${message}`);
           }
@@ -439,26 +443,35 @@ async function handleCall(
         if (!token) return json({ ok: false, error: 'S3 session expired or unknown.' }, 404);
         return json({ ok: true, result: { url: `/api/s3/upload/${token}`, expiresIn, maxBytes } }, 200);
       }
-      case 'presignGet':
+      case 'presignGet': {
+        session.signal?.throwIfAborted();
+        const url = await presignGetUrl(
+          signer(session),
+          targetOf(session),
+          requireString(body.key, 'key', 1024),
+          presignExpiry(body.expiresIn),
+        );
+        session.signal?.throwIfAborted();
         return json({
           ok: true,
-          result: {
-            url: await presignGetUrl(signer(session), targetOf(session), requireString(body.key, 'key', 1024), presignExpiry(body.expiresIn)),
-          },
+          result: { url },
         }, 200);
-      case 'presignPut':
+      }
+      case 'presignPut': {
+        session.signal?.throwIfAborted();
+        const url = await presignPutUrl(
+          signer(session),
+          targetOf(session),
+          requireString(body.key, 'key', 1024),
+          body.contentType === undefined ? undefined : requireString(body.contentType, 'contentType', 256),
+          presignExpiry(body.expiresIn),
+        );
+        session.signal?.throwIfAborted();
         return json({
           ok: true,
-          result: {
-            url: await presignPutUrl(
-              signer(session),
-              targetOf(session),
-              requireString(body.key, 'key', 1024),
-              body.contentType === undefined ? undefined : requireString(body.contentType, 'contentType', 256),
-              presignExpiry(body.expiresIn),
-            ),
-          },
+          result: { url },
         }, 200);
+      }
       case 'media': {
         const key = grantKey(body.key);
         // Preview grants are session-bound: they die with the session and can
@@ -477,6 +490,7 @@ async function handleCall(
         return json({ ok: false, error: 'Unknown S3 operation.' }, 400);
     }
   } catch (err) {
+    if (session.signal?.aborted) return json({ ok: false, error: 'S3 session expired or unknown.' }, 404);
     const failed = s3Failure(err, op ?? 's3');
     if (failed) return failed;
     throw err;
@@ -827,12 +841,17 @@ export async function handleAppRequest(request: Request, options: AppApiOptions)
       sessions.destroy(sessionId);
       return json({ ok: true, result: { closed: true } }, 200);
     }
+    if (rest === '/call' && request.method === 'POST') {
+      // Preserve the early unknown-session response without decoding a
+      // credential view until the attacker-controlled body is complete.
+      if (!sessions.touch(sessionId)) return json({ ok: false, error: 'S3 session expired or unknown.' }, 404);
+      const body = await readJson(request);
+      const session = sessions.use(sessionId);
+      if (!session) return json({ ok: false, error: 'S3 session expired or unknown.' }, 404);
+      return await handleCall(session, body, options, sessions, sessionId);
+    }
     const session = sessions.use(sessionId);
     if (!session) return json({ ok: false, error: 'S3 session expired or unknown.' }, 404);
-
-    if (rest === '/call' && request.method === 'POST') {
-      return await handleCall(session, await readJson(request), options, sessions, sessionId);
-    }
     if (rest === '/object' && (request.method === 'GET' || request.method === 'HEAD' || request.method === 'PUT')) {
       const key = url.searchParams.get('key');
       if (!key) return json({ ok: false, error: 'Object key is required.' }, 400);

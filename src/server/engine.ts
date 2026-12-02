@@ -10,9 +10,12 @@ import { forwardRequest } from './upstream.ts';
  */
 export function pinnedDispatch(lookup?: ProxyLookup, forward = forwardRequest): S3Dispatch {
   return async (signed, signal) => {
+    signal?.throwIfAborted();
     const url = new URL(signed.url);
     const headers = new Headers(signed.headers);
     const addresses = await resolveProxyAddresses(url, lookup);
+    signal?.throwIfAborted();
+    signal?.throwIfAborted();
     const request = new Request(signed, signal ? { signal } : undefined);
     return forward(url, addresses, request, headers);
   };
@@ -36,5 +39,9 @@ export function clientForSession(
     secretAccessKey: session.secretAccessKey,
     sessionToken: session.sessionToken,
   };
-  return s3ClientForProfile(profile, creds, { dispatch: pinnedDispatch(lookup, forward), allowConditionalPut });
+  return s3ClientForProfile(profile, creds, {
+    dispatch: pinnedDispatch(lookup, forward),
+    signal: session.signal,
+    allowConditionalPut,
+  });
 }

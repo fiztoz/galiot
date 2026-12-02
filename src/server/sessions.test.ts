@@ -18,9 +18,12 @@ test('session-bound preview grants die with the session; share grants outlive it
   const share = store.mintMedia(session, 'object');
   expect(preview).not.toBeNull();
   expect(share).not.toBeNull();
-  expect(store.useMedia(preview!)).not.toBeNull();
+  const previewView = store.useMedia(preview!)!.session;
+  const shareView = store.useMedia(share!)!.session;
 
   store.destroy(session);
+  expect(previewView.signal?.aborted).toBe(true);
+  expect(shareView.signal?.aborted).toBe(false);
   expect(store.useMedia(preview!)).toBeNull();
   expect(store.useMedia(share!)).not.toBeNull();
 });
@@ -39,4 +42,15 @@ test('a session can revoke only its own bound grants', () => {
   expect(store.revokeMediaForSession(owner, bound)).toBe(true);
   expect(store.useMedia(bound)).toBeNull();
   expect(store.revokeMediaForSession(owner, bound)).toBe(false);
+});
+
+test('destroy aborts views that were already issued', () => {
+  const store = new SessionStore(() => 1_000_000);
+  const session = store.create(MATERIAL);
+  const view = store.use(session)!;
+
+  expect(view.signal?.aborted).toBe(false);
+  store.destroy(session);
+  expect(view.signal?.aborted).toBe(true);
+  expect(() => view.signal?.throwIfAborted()).toThrow();
 });
