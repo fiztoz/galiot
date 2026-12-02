@@ -270,6 +270,8 @@ bucket.
 
 Galiot streams images to the browser without transcoding. For named objects with generic S3 metadata, the preview recognizes PNG/APNG, JPEG (including JFIF), GIF, WebP, AVIF, BMP, ICO/CUR, SVG, TIFF, HEIC/HEIF, JPEG 2000 (`.jp2`) and JPEG XL (`.jxl`). Only image requests get this filename-based MIME fallback; downloading does not change the stored object or its metadata. Rendering still depends on the [browser's image decoders](https://developer.mozilla.org/en-US/docs/Web/Media/Guides/Formats/Image_types). If decoding fails, use **Download file** to open the original locally.
 
+Use **Previous image** / **Next image** or the left/right arrow keys in the preview to browse recognized images in the current Explorer results. Navigation follows the table order, skips non-images, and stops at either end. Other objects are not fetched in advance.
+
 ### Share a rendered Markdown file
 
 Open a Markdown object and choose **Preview** beside **Edit** and **Diff** to

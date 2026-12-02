@@ -28,7 +28,7 @@ import {
 import { closeBrackets, closeBracketsKeymap } from '@codemirror/autocomplete';
 import { searchKeymap, highlightSelectionMatches } from '@codemirror/search';
 import { MergeView } from '@codemirror/merge';
-import { X, Save, Columns2, PenLine, Eye, Loader2, AlertTriangle, CheckCircle2, FileText, Maximize2, Minimize2 } from 'lucide-react';
+import { X, Save, Columns2, PenLine, Eye, Loader2, AlertTriangle, CheckCircle2, FileText, Maximize2, Minimize2, ChevronLeft, ChevronRight } from 'lucide-react';
 import type { AppDB, ConnectionRow, ObjectRow } from '../db/client';
 import { profileConfig, listingCredentials } from '../db/objects';
 import { vaultService } from '../vault/vaultService';
@@ -47,6 +47,8 @@ interface EditorPanelProps {
   file: ObjectRow;
   onClose: () => void;
   onSaved: () => void;
+  onPreviousImage?: () => void;
+  onNextImage?: () => void;
 }
 
 type Mode = 'edit' | 'diff' | 'preview';
@@ -136,7 +138,7 @@ function baseExtensions(support: Extension | undefined): Extension[] {
   ];
 }
 
-export function EditorPanel({ db, profile, file, onClose, onSaved }: EditorPanelProps) {
+export function EditorPanel({ db, profile, file, onClose, onSaved, onPreviousImage, onNextImage }: EditorPanelProps) {
   const filename = useMemo(() => file.filename || file.key.split('/').pop() || file.key, [file]);
   const [mode, setMode] = useState<Mode>('edit');
   const [loading, setLoading] = useState(true);
@@ -184,6 +186,11 @@ export function EditorPanel({ db, profile, file, onClose, onSaved }: EditorPanel
   const currentTextRef = useRef('');
 
   const trapRef = useFocusTrap<HTMLDivElement>(!docked);
+  useEffect(() => {
+    // Keyboard-opened images should accept arrows immediately, even in the
+    // non-modal dock. Never install global left/right handlers on the table.
+    if (media === 'image') trapRef.current?.focus({ preventScroll: true });
+  }, [file.key, media, docked, trapRef]);
   useLayoutEffect(() => {
     // Measure the shared Explorer/preview workspace, not the viewport: the
     // local-files pane can also occupy space. The dock is a real flex sibling.
@@ -413,6 +420,15 @@ export function EditorPanel({ db, profile, file, onClose, onSaved }: EditorPanel
       role="dialog"
       aria-modal={docked ? undefined : true}
       aria-label={filename}
+      tabIndex={-1}
+      onKeyDown={event => {
+        if (media !== 'image' || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+        const navigate = event.key === 'ArrowLeft' ? onPreviousImage : event.key === 'ArrowRight' ? onNextImage : undefined;
+        if (!navigate) return;
+        event.preventDefault();
+        event.stopPropagation();
+        navigate();
+      }}
       className={
         docked
           ? 'relative flex-none min-h-0 bg-zinc-50 dark:bg-zinc-950 border-l border-zinc-200 dark:border-zinc-800 flex flex-col'
@@ -524,6 +540,20 @@ export function EditorPanel({ db, profile, file, onClose, onSaved }: EditorPanel
           </button>
         )}
 
+        {media === 'image' && (onPreviousImage || onNextImage) && (
+          <div role="group" aria-label="Browse images" className="flex items-center gap-1">
+            {([
+              ['Previous image', '←', ChevronLeft, onPreviousImage],
+              ['Next image', '→', ChevronRight, onNextImage],
+            ] as const).map(([label, shortcut, Icon, navigate]) => (
+              <button key={label} type="button" aria-label={label} title={`${label} (${shortcut})`}
+                disabled={!navigate} onClick={navigate}
+                className="rounded-lg p-1.5 text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40">
+                <Icon size={16} />
+              </button>
+            ))}
+          </div>
+        )}
         {media !== null && canDock && (
           <button
             type="button"
@@ -579,7 +609,7 @@ export function EditorPanel({ db, profile, file, onClose, onSaved }: EditorPanel
             <Loader2 size={20} className="animate-spin text-zinc-500" />
           </div>
         ) : media !== null ? (
-          <FilePreview db={db} profile={profile} file={file} kind={media} />
+          <FilePreview key={file.key} db={db} profile={profile} file={file} kind={media} />
         ) : mode === 'preview' && !error ? (
           <div className="h-full overflow-auto bg-white dark:bg-zinc-950">
             <MarkdownPreview text={currentTextRef.current} />

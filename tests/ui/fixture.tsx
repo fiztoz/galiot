@@ -26,11 +26,14 @@ const PROFILE_ID = '00000000-0000-4000-8000-000000000001';
 // vault service is replaced with canned answers, everything else is genuine.
 (vaultService as unknown as { call: (method: string, params: unknown) => Promise<unknown> }).call =
   async (method: string, params: unknown) => {
-    const p = params as { key?: string };
+    const p = params as { key?: string; token?: string };
     switch (method) {
       case 's3.list':
         return {
           objects: [
+            ...['sample-broken.jpg', 'sample-logo.svg', 'sample-photo.jpg', 'sample-slow.jpg'].map(key => ({
+              key, lastModified: '2026-11-20T10:00:00Z', size: 400, eTag: '"image"', storageClass: 'STANDARD',
+            })),
             { key: 'report.pdf', lastModified: '2026-11-20T10:00:00Z', size: 1580, eTag: '"a"', storageClass: 'STANDARD' },
             { key: 'notes', lastModified: '2026-11-20T11:00:00Z', size: 24, eTag: '"b"', storageClass: 'STANDARD' },
             { key: 'blob.bin', lastModified: '2026-11-20T12:00:00Z', size: 8, eTag: '"c"', storageClass: 'STANDARD' },
@@ -40,6 +43,11 @@ const PROFILE_ID = '00000000-0000-4000-8000-000000000001';
           isTruncated: false,
         };
       case 's3.mediaUrl':
+        if (p.key === 'sample-slow.jpg') {
+          document.body.dataset.imagePending = 'yes';
+          await new Promise<void>(resolve => window.addEventListener('resolve-fixture-image', () => resolve(), { once: true }));
+        }
+        if (p.key?.startsWith('sample-')) return { url: `/fixture-images/${p.key}` };
         if (p.key === 'blob.bin') return { url: new URL('./files/blob.bin?no-inline', import.meta.url).href };
         if (p.key === 'notes') return { url: new URL('./files/notes.txt?no-inline', import.meta.url).href };
         if (p.key === 'photo.png') return { url: new URL('./files/photo.png?no-inline', import.meta.url).href };
@@ -47,6 +55,9 @@ const PROFILE_ID = '00000000-0000-4000-8000-000000000001';
       case 's3.getText':
         return { text: 'hello harness\nsecond line\n', eTag: '"strong"', conditionalPut: true, contentType: 'text/plain' };
       case 's3.revokeMedia':
+        if (p.token === 'sample-slow.jpg') {
+          document.body.dataset.lateRevokes = String(Number(document.body.dataset.lateRevokes ?? 0) + 1);
+        }
         return { revoked: true };
       default:
         throw new Error(`harness: unhandled vault method ${method}`);
