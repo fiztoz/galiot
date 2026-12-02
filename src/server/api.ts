@@ -440,23 +440,9 @@ async function handleCall(
         const sourceKey = requireString(body.sourceKey, 'sourceKey', 1024);
         const destKey = requireString(body.destKey, 'destKey', 1024);
         const copied = await copyTree(s3, sourceKey, destKey, true);
-        if (copied.some(source => source.versioned)) {
-          return json({ ok: false, error: `Copied ${copied.length} objects. All sources were retained. ` +
-            'A versioned source can acquire a newer version with the same ETag. Review its version history before removing it.' }, 200);
-        }
-        const failures: string[] = [];
-        for (const { key, eTag } of copied) {
-          try {
-            await s3.deleteObject(key, eTag);
-          } catch (error) {
-            const message = (error instanceof Error ? error.message : String(error)).slice(0, 512);
-            failures.push(`${key}: ${message}`);
-          }
-        }
-        const moved = copied.length - failures.length;
-        if (failures.length) return json({ ok: false, error:
-          `Copied ${copied.length} objects. Confirmed removal of ${moved} sources. Unconfirmed: ${failures.join('; ')}` }, 200);
-        return json({ ok: true, result: { moved } }, 200);
+        return json({ ok: false, error: `Copied ${copied.length} objects. All sources were retained. ` +
+          'Automatic deletion is unsafe because no immutable precondition identifies the exact source revision. ' +
+          'Review each source before removing it explicitly.' }, 200);
       }
       case 'share': {
         const key = grantKey(body.key);

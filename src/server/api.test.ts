@@ -361,7 +361,7 @@ describe('server-side file operations', () => {
     expect(calls[1]?.url).toBe('https://s3.example.com/archive/b.txt');
   });
 
-  test('rename copies every key before conditionally deleting the observed sources', async () => {
+  test('rename copies every key and reports that all sources were retained', async () => {
     const sessions = new SessionStore();
     const { calls, forward } = scripted([
       { body: LIST_TWO },
@@ -370,19 +370,19 @@ describe('server-side file operations', () => {
       { body: '<CopyObjectResult><ETag>"x"</ETag></CopyObjectResult>' },
       { headers: { 'content-length': '2', etag: '"source-y"' } },
       { body: '<CopyObjectResult><ETag>"y"</ETag></CopyObjectResult>' },
-      {}, {},
     ]);
     const options = { expectedToken: GATE, sessions, lookup: LOOKUP, forward };
     const created = await open(options);
     const sessionId = ((await created.json()) as { result: { sessionId: string } }).result.sessionId;
 
     const response = await handleAppRequest(callRequest(sessionId, { op: 'rename', sourceKey: 'a/', destKey: 'b/' }), options);
-    expect(((await response.json()) as { result: { moved: number } }).result.moved).toBe(2);
-    expect(calls.map((c) => c.method)).toEqual(['GET', 'HEAD', 'HEAD', 'HEAD', 'PUT', 'HEAD', 'PUT', 'DELETE', 'DELETE']);
+    expect(await response.json()).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('Copied 2 objects. All sources were retained'),
+    });
+    expect(calls.map((c) => c.method)).toEqual(['GET', 'HEAD', 'HEAD', 'HEAD', 'PUT', 'HEAD', 'PUT']);
     expect(calls[4]?.headers).toMatchObject({ 'x-amz-copy-source': '/archive/a/x.txt', 'x-amz-copy-source-if-match': '"source-x"', 'if-none-match': '*' });
     expect(calls[6]?.headers['x-amz-copy-source']).toBe('/archive/a/y.txt');
-    expect(calls[7]?.headers['if-match']).toBe('"source-x"');
-    expect(calls[8]?.headers['if-match']).toBe('"source-y"');
   });
 
   test.each(['copy', 'rename'])('%s stops before writing when a later folder member already exists', async op => {
@@ -490,18 +490,17 @@ describe('server-side file operations', () => {
     expect(calls[0]?.headers['content-length']).toBe('0');
   });
 
-  test('a conditional cleanup refusal reports the key without retrying an unconditional deletion', async () => {
+  test('an unversioned source is retained because its ETag cannot identify a concurrent replacement', async () => {
     const { calls, forward } = scripted([
-      { headers: { etag: '"source"', 'content-length': '12' } },
-      { body: '<CopyObjectResult><ETag>"dest"</ETag></CopyObjectResult>' },
-      { status: 412, body: '<Error><Code>PreconditionFailed</Code></Error>' },
+      { headers: { etag: '"same-bytes"', 'content-length': '12' } },
+      { body: '<CopyObjectResult><ETag>"same-bytes"</ETag></CopyObjectResult>' },
     ]);
     const options = { expectedToken: GATE, sessions: new SessionStore(), lookup: LOOKUP, forward };
     const { result } = await (await open(options)).json() as { result: { sessionId: string } };
     const res = await handleAppRequest(callRequest(result.sessionId, { op: 'rename', sourceKey: 'a.txt', destKey: 'b.txt' }), options);
-    expect(await res.json()).toMatchObject({ ok: false, error: expect.stringContaining('a.txt') });
-    expect(calls.map(call => call.method)).toEqual(['HEAD', 'PUT', 'DELETE']);
-    expect(calls[2]?.headers['if-match']).toBe('"source"');
+    expect(await res.json()).toMatchObject({ ok: false, error: expect.stringContaining('All sources were retained') });
+    expect(calls.map(call => call.method)).toEqual(['HEAD', 'PUT']);
+    expect(calls[1]?.headers['x-amz-copy-source-if-match']).toBe('"same-bytes"');
   });
 
   test('a version-pinned copy retains the source, including the null version on suspended buckets', async () => {
