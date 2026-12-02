@@ -9,6 +9,7 @@ import {
   injectPresets,
   presetsFromEnv,
 } from './presets';
+import { S3_PRIVATE_ORIGINS_ENV } from './target';
 import { PRESETS_META_NAME } from './protocol';
 
 const ROOT = new URL('../..', import.meta.url).pathname;
@@ -46,9 +47,16 @@ describe('presetsFromEnv', () => {
     expect(presetsFromEnv({ [PRESET_PATH_STYLE_ENV]: 'yes' }).pathStyle).toBe(false);
   });
 
-  test('private LAN and loopback endpoints are allowed', () => {
-    expect(presetsFromEnv({ [PRESET_ENDPOINT_ENV]: 'http://10.0.0.5:9000' }).endpoint).toBe('http://10.0.0.5:9000');
-    expect(presetsFromEnv({ [PRESET_ENDPOINT_ENV]: 'http://127.0.0.1:9000' }).endpoint).toBe('http://127.0.0.1:9000');
+  test('private presets require the same exact operator origin policy', () => {
+    expect(() => presetsFromEnv({ [PRESET_ENDPOINT_ENV]: 'http://10.0.0.5:9000' })).toThrow(/server policy/);
+    expect(presetsFromEnv({
+      [PRESET_ENDPOINT_ENV]: 'http://10.0.0.5:9000',
+      [S3_PRIVATE_ORIGINS_ENV]: 'http://10.0.0.5:9000',
+    }).endpoint).toBe('http://10.0.0.5:9000');
+    expect(presetsFromEnv({
+      [PRESET_ENDPOINT_ENV]: 'http://127.0.0.1:9000',
+      [S3_PRIVATE_ORIGINS_ENV]: 'http://127.0.0.1:9000',
+    }).endpoint).toBe('http://127.0.0.1:9000');
   });
 
   test('endpoints are screened like live connection targets', () => {

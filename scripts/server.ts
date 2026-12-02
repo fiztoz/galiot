@@ -24,17 +24,19 @@ import { injectPresets, presetsFromEnv } from '../src/server/presets';
 import { proxyListenConfig, publicOrigins } from '../src/server/proxy';
 import { headersForPath } from '../src/server/securityHeaders';
 import { CompressedAssets, contentTypeFor, isCompressible, pickEncoding, resolveStaticPath } from '../src/server/static';
+import { proxyTargetPolicyFromEnv } from '../src/server/target';
 import { s3UpstreamFromEnv } from '../src/server/upstream';
 
 const { hostname, port, gate, open } = proxyListenConfig();
 const origins = publicOrigins(process.env);
+const targetPolicy = proxyTargetPolicyFromEnv();
 const forward = s3UpstreamFromEnv();
 const root = resolve(import.meta.dir, '../dist');
 
 // Branding is read once at startup; a bad logo path fails fast, like a missing
 // gate. The shell and manifest are pre-rendered so requests stay cheap.
 const branding = brandingFromEnv();
-const presets = presetsFromEnv();
+const presets = presetsFromEnv(process.env, targetPolicy);
 const indexFile = Bun.file(resolve(root, 'index.html'));
 const shellHtml = (await indexFile.exists())
   ? injectPresets(injectBranding(await indexFile.text(), branding), presets)
@@ -52,7 +54,9 @@ const server = Bun.serve({
   async fetch(request) {
     const url = new URL(request.url);
     if (isAppApiPath(url.pathname)) {
-      return handleAppRequest(request, { expectedToken: gate, open, listenerPort: port, listenerHost: hostname, publicOrigins: origins, forward });
+      return handleAppRequest(request, {
+        expectedToken: gate, open, listenerPort: port, listenerHost: hostname, publicOrigins: origins, targetPolicy, forward,
+      });
     }
 
     // Deployment logo: same-origin bytes read at startup, sandboxed so an

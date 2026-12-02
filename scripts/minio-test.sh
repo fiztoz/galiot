@@ -68,6 +68,7 @@ done
 echo "Buckets ready: ${BUCKETS[*]}"
 
 export GALIOT_S3_ENDPOINT="${ENDPOINT}"
+export GALIOT_S3_PRIVATE_ORIGINS="${ENDPOINT}"
 export GALIOT_S3_KEY="${ROOT_USER}"
 export GALIOT_S3_SECRET="${ROOT_PASSWORD}"
 export GALIOT_S3_REGION=us-east-1

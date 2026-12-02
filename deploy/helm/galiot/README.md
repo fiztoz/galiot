@@ -171,6 +171,20 @@ gateway:
   Uploads stream through the server — give the route/Gateway generous request
   timeouts if your implementation's defaults are short.
 
+## Private network S3 origins
+
+When an S3 endpoint resolves to loopback, RFC1918, carrier-grade NAT, or IPv6
+ULA addresses, authorize its exact origin through the chart's `extraEnv`:
+
+```yaml
+extraEnv:
+  - name: GALIOT_S3_PRIVATE_ORIGINS
+    value: "https://s3.example.com:9021"
+```
+
+The scheme, hostname, and port must match. Metadata and non-routable ranges
+remain blocked; paths, credentials, and wildcards are rejected at startup.
+
 ## Private CAs
 
 TLS to S3 is verified by default, including the endpoint hostname. A container does

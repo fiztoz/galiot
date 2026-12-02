@@ -1,11 +1,19 @@
 import { describe, expect, test } from 'bun:test';
 import { assertBindAllowed, checkProxyTarget, isBlockedProxyHost } from './proxy';
+import { proxyTargetPolicyFromEnv, S3_PRIVATE_ORIGINS_ENV } from './target';
 
 describe('proxy target policy', () => {
-  test('allows an https endpoint and a private LAN address', () => {
+  test('allows public endpoints and defaults private addresses to denied', () => {
     expect(checkProxyTarget('https://s3.example.com/bucket').ok).toBe(true);
-    expect(checkProxyTarget('http://10.0.0.5:9000/bucket').ok).toBe(true);
-    expect(checkProxyTarget('http://127.0.0.1:9000/bucket').ok).toBe(true);
+    expect(checkProxyTarget('http://10.0.0.5:9000/bucket').ok).toBe(false);
+    expect(checkProxyTarget('http://127.0.0.1:9000/bucket').ok).toBe(false);
+  });
+
+  test('allows private addresses only for exact operator origins', () => {
+    const policy = proxyTargetPolicyFromEnv({ [S3_PRIVATE_ORIGINS_ENV]: 'http://10.0.0.5:9000' });
+    expect(checkProxyTarget('http://10.0.0.5:9000/bucket', policy).ok).toBe(true);
+    expect(checkProxyTarget('https://10.0.0.5:9000/bucket', policy).ok).toBe(false);
+    expect(checkProxyTarget('http://10.0.0.5:9001/bucket', policy).ok).toBe(false);
   });
 
   test('rejects a non-http scheme', () => {

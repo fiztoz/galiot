@@ -19,7 +19,13 @@ import {
   S3_PROXY_TOKEN_HEADER,
 } from './protocol.ts';
 import { SessionStore, SessionStoreCapacityError, type SessionView } from './sessions.ts';
-import { BlockedProxyTargetError, resolveProxyAddresses, type ProxyLookup } from './target.ts';
+import {
+  BlockedProxyTargetError,
+  DEFAULT_PROXY_TARGET_POLICY,
+  resolveProxyAddresses,
+  type ProxyLookup,
+  type ProxyTargetPolicy,
+} from './target.ts';
 import { checkProxyTarget, isLoopbackHost } from './proxy.ts';
 import { forwardRequest } from './upstream.ts';
 
@@ -41,12 +47,17 @@ export interface AppApiOptions {
   listenerHost?: string;
   publicOrigins?: readonly string[];
   lookup?: ProxyLookup;
+  targetPolicy?: ProxyTargetPolicy;
   forward?: typeof forwardRequest;
   sessions?: SessionStore;
 }
 
 function storeOf(options: AppApiOptions): SessionStore {
   return options.sessions ?? defaultStore;
+}
+
+function policyOf(options: AppApiOptions): ProxyTargetPolicy {
+  return options.targetPolicy ?? DEFAULT_PROXY_TARGET_POLICY;
 }
 
 const defaultStore = new SessionStore();
@@ -198,7 +209,7 @@ function uploadLength(request: Request): { ok: true; length: string } | { ok: fa
 }
 
 function client(session: SessionView, options: AppApiOptions, allowConditionalPut = false) {
-  return clientForSession(session, options.lookup, options.forward ?? forwardRequest, allowConditionalPut);
+  return clientForSession(session, options.lookup, options.forward ?? forwardRequest, allowConditionalPut, policyOf(options));
 }
 
 function signer(session: SessionView): AwsClient {
@@ -223,7 +234,7 @@ async function reach(
 ): Promise<{ reachable: boolean; url: string; error?: string }> {
   const url = buildS3Url({ endpoint, bucket, pathStyle });
   try {
-    const addresses = await resolveProxyAddresses(url, options.lookup);
+    const addresses = await resolveProxyAddresses(url, options.lookup, policyOf(options), new URL(endpoint));
     const request = new Request(url, { method: 'GET' });
     const response = await (options.forward ?? forwardRequest)(url, addresses, request, request.headers);
     await response.body?.cancel().catch(() => undefined);
@@ -616,7 +627,10 @@ async function copyTree(
   return copied;
 }
 
-function sessionMaterial(body: Record<string, unknown>): { ok: true; material: Parameters<SessionStore['create']>[0] } | { ok: false; detail: string } {
+function sessionMaterial(
+  body: Record<string, unknown>,
+  policy: ProxyTargetPolicy = DEFAULT_PROXY_TARGET_POLICY,
+): { ok: true; material: Parameters<SessionStore['create']>[0] } | { ok: false; detail: string } {
   const endpoint = asString(body.endpoint, 2048);
   if (!endpoint) return { ok: false, detail: 'Endpoint is required.' };
   try {
@@ -624,7 +638,7 @@ function sessionMaterial(body: Record<string, unknown>): { ok: true; material: P
   } catch (error) {
     return { ok: false, detail: error instanceof Error ? error.message : 'Invalid endpoint.' };
   }
-  const checked = checkProxyTarget(endpoint.endsWith('/') ? endpoint : `${endpoint}/`);
+  const checked = checkProxyTarget(endpoint.endsWith('/') ? endpoint : `${endpoint}/`, policy);
   if (!checked.ok) return checked;
   const bucket = asString(body.bucket, 255);
   const region = asString(body.region, 64);
@@ -782,7 +796,7 @@ export async function handleAppRequest(request: Request, options: AppApiOptions)
       } catch {
         return json({ ok: false, error: 'Invalid S3 endpoint.', reason: 'bad-target' }, 400);
       }
-      const checked = checkProxyTarget(endpoint.endsWith('/') ? endpoint : `${endpoint}/`);
+      const checked = checkProxyTarget(endpoint.endsWith('/') ? endpoint : `${endpoint}/`, policyOf(options));
       if (!checked.ok) return json({ ok: false, error: checked.detail, reason: 'bad-target' }, 400);
       const view: SessionView = {
         endpoint: endpoint.replace(/\/+$/, ''),
@@ -806,15 +820,18 @@ export async function handleAppRequest(request: Request, options: AppApiOptions)
 
     if (url.pathname === '/api/s3/probe' && request.method === 'POST') {
       const body = await readJson(request);
-      const built = sessionMaterial({ ...body, region: 'us-east-1', accessKeyId: 'probe', secretAccessKey: 'probe' });
+      const built = sessionMaterial(
+        { ...body, region: 'us-east-1', accessKeyId: 'probe', secretAccessKey: 'probe' },
+        policyOf(options),
+      );
       if (!built.ok) return json({ ok: false, error: built.detail, reason: 'bad-target' }, 400);
       return json({ ok: true, result: await probe(built.material.endpoint, built.material.bucket, built.material.pathStyle, options) }, 200);
     }
 
     if (url.pathname === `${S3_API_PREFIX}/sessions` && request.method === 'POST') {
-      const built = sessionMaterial(await readJson(request));
+      const built = sessionMaterial(await readJson(request), policyOf(options));
       if (!built.ok) return json({ ok: false, error: built.detail, reason: 'bad-target' }, 400);
-      await resolveProxyAddresses(new URL(built.material.endpoint), options.lookup);
+      await resolveProxyAddresses(new URL(built.material.endpoint), options.lookup, policyOf(options));
       const id = sessions.create(built.material);
       return json({ ok: true, result: { sessionId: id } }, 200);
     }

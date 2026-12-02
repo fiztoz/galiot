@@ -5,7 +5,7 @@ import { Readable } from 'node:stream';
 import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
 import { pipeline } from 'node:stream/promises';
 import { checkProxyTarget } from './proxy.ts';
-import { unbracketHost, type ProxyAddress } from './target.ts';
+import { proxyTargetPolicyFromEnv, unbracketHost, type ProxyAddress } from './target.ts';
 
 /** An endpoint that accepts the connection and then goes silent is dropped after this. */
 export const UPSTREAM_IDLE_MS = 120_000;
@@ -14,10 +14,11 @@ export const UPSTREAM_IDLE_MS = 120_000;
 export function s3UpstreamFromEnv(env: NodeJS.ProcessEnv = process.env): typeof forwardRequest {
   const raw = env.GALIOT_INSECURE_S3_ORIGINS?.trim();
   if (!raw) return forwardRequest;
+  const targetPolicy = proxyTargetPolicyFromEnv(env);
 
   const insecureOrigins = new Set(raw.split(',').map(value => {
     const entry = value.trim();
-    const target = checkProxyTarget(entry);
+    const target = checkProxyTarget(entry, targetPolicy);
     if (!/^https:\/\/[^/?#\s\\*@%]+\/?$/i.test(entry) || !target.ok) {
       throw new Error('GALIOT_INSECURE_S3_ORIGINS must contain comma-separated HTTPS origins without wildcards, paths, or credentials.');
     }

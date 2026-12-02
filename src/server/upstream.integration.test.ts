@@ -7,7 +7,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { PreviewServer, ViteDevServer } from 'vite';
 import { AwsClient } from '../lib/aws4fetch';
-import { BlockedProxyTargetError, resolveProxyAddresses, type ProxyLookup } from './target';
+import {
+  BlockedProxyTargetError,
+  proxyTargetPolicyFromEnv,
+  resolveProxyAddresses,
+  S3_PRIVATE_ORIGINS_ENV,
+  type ProxyLookup,
+} from './target';
 import { forwardRequest, s3UpstreamFromEnv } from './upstream';
 import { s3ProxyPlugin } from './vite';
 
@@ -52,7 +58,8 @@ async function send(
   const headers = new Headers(signed.headers);
   if (body !== undefined) headers.set('content-length', String(Buffer.byteLength(body)));
   const url = new URL(target);
-  const addresses = await resolveProxyAddresses(url, lookup);
+  const policy = proxyTargetPolicyFromEnv({ [S3_PRIVATE_ORIGINS_ENV]: url.origin });
+  const addresses = await resolveProxyAddresses(url, lookup, policy);
   const request = new Request(target, { method, headers, ...(body !== undefined ? { body } : {}) });
   return forward(url, addresses, request, headers);
 }
@@ -193,7 +200,8 @@ describe('Vite streaming middleware', () => {
   for (const preview of [false, true]) {
     test(`${preview ? 'preview' : 'dev'} forwards uploads, empty POSTs and gzip responses`, async () => {
       let server: HttpServer | undefined;
-      const hook = preview ? s3ProxyPlugin({}).configurePreviewServer : s3ProxyPlugin({}).configureServer;
+      const plugin = s3ProxyPlugin({ GALIOT_S3_PRIVATE_ORIGINS: `http://127.0.0.1:${upstream.port}` });
+      const hook = preview ? plugin.configurePreviewServer : plugin.configureServer;
       if (typeof hook !== 'function') throw new Error('Missing middleware');
       hook.call({} as never, {
         config: { server: { host: '127.0.0.1' }, preview: { host: '127.0.0.1' } },
