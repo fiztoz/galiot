@@ -32,37 +32,35 @@ export function FilePreview({ db, profile, file, kind }: FilePreviewProps) {
   const [zoom, setZoom] = useState(1);
   const [panning, setPanning] = useState({ x: 0, y: 0 });
   const dragRef = useRef<{ x: number; y: number; originX: number; originY: number } | null>(null);
-  const urlRef = useRef<string | null>(null);
+
 
   useEffect(() => {
     let cancelled = false;
+    let owned: string | null = null;
+    // A grant belongs to the effect that requested it, including when the
+    // request completes after that effect's cleanup (close or rapid switch).
+    const revoke = async (url: string) => {
+      const sealed = await listingCredentials(db, profile);
+      await vaultService.call('s3.revokeMedia', {
+        profile: profileConfig(profile), credentials: { sealed }, token: url.split('/').pop() ?? '',
+      });
+    };
     void (async () => {
       try {
         const signed = await previewUrl(db, profile, file.key);
-        if (!cancelled) {
-          urlRef.current = signed;
-          setUrl(signed);
+        if (cancelled) {
+          await revoke(signed);
+          return;
         }
+        owned = signed;
+        setUrl(signed);
       } catch (err) {
         if (!cancelled) setError(err instanceof Error ? err.message : String(err));
       }
     })();
     return () => {
       cancelled = true;
-      // The preview grant is session-bound; hand it back when the pane closes
-      // so its credential snapshot does not linger for the full TTL.
-      const owned = urlRef.current;
-      urlRef.current = null;
-      if (owned) {
-        void (async () => {
-          const sealed = await listingCredentials(db, profile);
-          await vaultService.call('s3.revokeMedia', {
-            profile: profileConfig(profile),
-            credentials: { sealed },
-            token: owned.split('/').pop() ?? '',
-          });
-        })().catch(() => {});
-      }
+      if (owned) void revoke(owned).catch(() => {});
     };
   }, [db, profile, file.key]);
 

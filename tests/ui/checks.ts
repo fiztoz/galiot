@@ -36,7 +36,7 @@ start.onclick = async () => {
     const pdfPage = (n: number) => by(`report.pdf, page ${n} of 2`) && !by('Rendering page');
 
     await check('Desktop header and density', async () => {
-      await until('fixture did not render its five rows', () => doc.querySelectorAll('[role="option"]').length === 5);
+      await until('fixture did not render its nine rows', () => doc.querySelectorAll('[role="option"]').length === 9);
       const toggle = by('Toggle compact rows')!; assert(hit(toggle), 'density toggle is obscured');
       const h = box(row('report.pdf')).height; toggle.click();
       await until('density did not change row height', () => box(row('report.pdf')).height !== h);
@@ -51,7 +51,7 @@ start.onclick = async () => {
       const all = by<HTMLInputElement>('Select all objects in view')!, first = by<HTMLInputElement>('Select report.pdf')!;
       assert(box(first).width >= 16 && hit(first) && hit(all), 'checkbox is not its own visible hit target');
       first.click(); await until('single or mixed state', () => first.checked && all.indeterminate && selected().length === 1);
-      all.click(); await until('select-all', () => all.checked && !all.indeterminate && selected().length === 5);
+      all.click(); await until('select-all', () => all.checked && !all.indeterminate && selected().length === 9);
       all.click(); await until('clear-all', () => !all.checked && !all.indeterminate && selected().length === 0);
     });
     await check('Shift range, selection-aware palette, shortcuts and Escape', async () => {
@@ -64,6 +64,48 @@ start.onclick = async () => {
       press(input,'Escape'); await until('palette not dismissed', () => !by('Command palette'));
       press(row('blob.bin'),'?'); const sheet = await until('shortcuts sheet not open', () => Array.from(doc.querySelectorAll('[role="dialog"]')).find(e=>e.textContent?.includes('Keyboard shortcuts')));
       press(sheet,'Escape'); await until('sheet not dismissed', () => !sheet.isConnected);
+    });
+    const openRow = (name: string) => row(name).dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+    const decoded = (name: string) => {
+      const img = q<HTMLImageElement>(`[role="dialog"][aria-label="${name}"] img[alt="${name}"]`);
+      return img && img.complete && img.naturalWidth > 0 && new URL(img.src).pathname.endsWith('/' + name);
+    };
+    await check('JPEG and SVG decode through the preview; corrupt images offer the original download', async () => {
+      openRow('sample-broken.jpg');
+      await until('corrupt image fallback missing', () => q('a[download="sample-broken.jpg"]')?.textContent?.includes('Download file'));
+      for (const name of ['sample-photo.jpg', 'sample-logo.svg']) {
+        openRow(name);
+        await until(`viewer did not decode ${name}`, () => decoded(name));
+      }
+      by('Close editor')!.click(); await until('image pane not closed', () => !by('Close editor'));
+    });
+    await check('Closing a pending preview revokes its late grant exactly once', async () => {
+      openRow('sample-slow.jpg'); await until('image request did not start', () => doc.body.dataset.imagePending === 'yes');
+      by('Close editor')!.click(); await until('slow image pane not closed', () => !by('Close editor'));
+      openRow('sample-photo.jpg'); await until('replacement image missing', () => decoded('sample-photo.jpg'));
+      win.dispatchEvent(new Event('resolve-fixture-image'));
+      await until('late grant not revoked', () => doc.body.dataset.lateRevokes === '1');
+      assert(decoded('sample-photo.jpg'), 'late request replaced the active image');
+      by('Close editor')!.click(); await until('replacement pane not closed', () => !by('Close editor'));
+    });
+    await check('Browse filtered images by button and arrow key without leaving the panel', async () => {
+      const search = q<HTMLInputElement>('input[placeholder="Search objects…"]')!;
+      // React tracks the input's instance value; use the native setter to simulate typing.
+      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(search), 'value')!.set!.call(search, 'sample-');
+      search.dispatchEvent(new Event('input', { bubbles: true }));
+      await until('image filter not applied', () => !row('photo.png') && row('sample-logo.svg'));
+      openRow('sample-broken.jpg');
+      await until('first filtered image fallback missing', () => q('a[download="sample-broken.jpg"]'));
+      assert(doc.activeElement?.getAttribute('aria-label') === 'sample-broken.jpg', 'opened image did not receive keyboard focus');
+      assert(by<HTMLButtonElement>('Previous image')?.disabled, 'navigation includes an image hidden by the filter');
+      by('Next image')!.click(); await until('next did not show SVG', () => decoded('sample-logo.svg'));
+      const panel = q('[role="dialog"][aria-label="sample-logo.svg"]')!;
+      assert(doc.activeElement === panel, 'navigation lost keyboard focus');
+      press(panel, 'ArrowRight'); await until('right arrow did not show JPEG', () => decoded('sample-photo.jpg'));
+      press(doc.activeElement!, 'ArrowLeft'); await until('left arrow did not return to SVG', () => decoded('sample-logo.svg'));
+      assert(selected().join(',') === 'sample-logo.svg', 'table selection and preview diverged');
+      by('Close editor')!.click(); by('Clear search')!.click();
+      await until('full list not restored', () => row('photo.png') && !by('Close editor'));
     });
     await check('Binary fallback and close', async () => {
       row('blob.bin').click();
