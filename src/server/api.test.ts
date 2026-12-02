@@ -330,6 +330,58 @@ describe('server-side file operations', () => {
     else process.env.GALIOT_S3_CONDITIONS = previousConditions;
   });
 
+  test('a call whose body finishes after session destruction never reaches S3', async () => {
+    const sessions = new SessionStore();
+    const { calls, forward } = scripted([]);
+    const options = { expectedToken: GATE, sessions, lookup: LOOKUP, forward };
+    const { result: { sessionId } } = await (await open(options)).json() as { result: { sessionId: string } };
+    const release = Promise.withResolvers<void>();
+    const request = new Request(`http://127.0.0.1/api/s3/sessions/${sessionId}/call`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-galiot-access-token': GATE },
+      body: new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          await release.promise;
+          controller.enqueue(new TextEncoder().encode(JSON.stringify({ op: 'putText', key: 'late.txt', body: 'late' })));
+          controller.close();
+        },
+      }),
+      duplex: 'half',
+    } as RequestInit);
+
+    const pending = handleAppRequest(request, options);
+    await Promise.resolve();
+    sessions.destroy(sessionId);
+    release.resolve();
+
+    expect((await pending).status).toBe(404);
+    expect(calls).toHaveLength(0);
+  });
+
+  test('destroying a session during rename prevents the later source delete', async () => {
+    const sessions = new SessionStore();
+    const scriptedUpstream = scripted([
+      { headers: { 'content-length': '1', etag: '"source"' } },
+      { body: '<CopyObjectResult><ETag>"copy"</ETag></CopyObjectResult>' },
+    ]);
+    let sessionId = '';
+    const forward: typeof scriptedUpstream.forward = async (...args) => {
+      const response = await scriptedUpstream.forward(...args);
+      if (scriptedUpstream.calls.length === 2) sessions.destroy(sessionId);
+      return response;
+    };
+    const options = { expectedToken: GATE, sessions, lookup: LOOKUP, forward };
+    const opened = await open(options);
+    sessionId = ((await opened.json()) as { result: { sessionId: string } }).result.sessionId;
+
+    const response = await handleAppRequest(callRequest(sessionId, {
+      op: 'rename', sourceKey: 'source.txt', destKey: 'destination.txt',
+    }), options);
+
+    expect(response.status).toBe(404);
+    expect(scriptedUpstream.calls.map(call => call.method)).toEqual(['HEAD', 'PUT']);
+  });
+
   test('uncertified buckets offer read-only editing and retain move sources without an upstream operation', async () => {
     process.env.GALIOT_S3_CONDITIONS = JSON.stringify({ 'https://s3.example.com/other/': ['put', 'move'] });
     const { calls, forward } = scripted([]);
