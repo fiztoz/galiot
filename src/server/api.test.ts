@@ -113,6 +113,52 @@ describe('browser control and share boundaries', () => {
     expect(media.headers.get('x-amz-version-id')).toBe('video-version');
   });
 
+  test('SVG objects render as images without exposing an inline SVG document', async () => {
+    const svg = await Bun.file(new URL('../../public/favicon.svg', import.meta.url)).text();
+    const types = ['application/octet-stream', 'image/svg+xml', 'text/xml', 'image/svg+xml', 'application/octet-stream'];
+    const { forward } = scripted(types.map(type => ({
+      body: svg, headers: { 'content-type': type, 'content-disposition': 'attachment' },
+    })));
+    const options = { expectedToken: GATE, sessions: new SessionStore(), lookup: LOOKUP, forward };
+    const { result: { sessionId } } = await (await open(options)).json() as { result: { sessionId: string } };
+    const token = options.sessions.mintMedia(sessionId, 'icons/logo.SVG')!;
+    const url = `http://127.0.0.1/api/s3/media/${token}`;
+    for (const type of types.slice(0, 3)) {
+      const image = await handleAppRequest(new Request(url, { headers: { 'sec-fetch-dest': 'image' } }), options);
+      expect(image.headers.get('content-type')).toBe('image/svg+xml');
+      expect(image.headers.get('content-disposition')).toBeNull();
+      expect(image.headers.get('x-galiot-object-type')).toBe(type);
+      expect(image.headers.get('content-security-policy')).toContain('sandbox');
+      expect(await image.text()).toBe(svg);
+    }
+    for (const headers of [new Headers({ 'sec-fetch-dest': 'document' }), new Headers()]) {
+      const download = await handleAppRequest(new Request(url, { headers }), options);
+      expect(download.headers.get('content-type')).toBe('application/octet-stream');
+      expect(download.headers.get('content-disposition')).toStartWith('attachment');
+    }
+  });
+
+  test('raster image MIME and attachment overrides apply only to successful image preview requests', async () => {
+    const headers = { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment' };
+    const { forward } = scripted([200, 200, 200, 404].map(status => ({ status, headers })));
+    const options = { expectedToken: GATE, sessions: new SessionStore(), lookup: LOOKUP, forward };
+    const { result: { sessionId } } = await (await open(options)).json() as { result: { sessionId: string } };
+    const path = `http://localhost/api/s3/sessions/${sessionId}/object?key=photo.PNG`;
+    const get = (dest: string, query = '') => handleAppRequest(new Request(path + query, {
+      headers: { 'x-galiot-access-token': GATE, 'sec-fetch-dest': dest },
+    }), options);
+    const image = await get('image');
+    expect(image.headers.get('content-type')).toBe('image/png');
+    expect(image.headers.has('content-disposition')).toBe(false);
+    for (const response of [await get('document'), await get('image', '&raw=1')]) {
+      expect(response.headers.get('content-type')).toBe('application/octet-stream');
+      expect(response.headers.get('content-disposition')).toStartWith('attachment');
+    }
+    const missing = await get('image');
+    expect(missing.status).toBe(404);
+    expect(missing.headers.get('content-type')).not.toBe('image/png');
+  });
+
   test('transfer reads transmit the stored bytes of encoded S3 objects', async () => {
     const metadata = { 'content-type': 'text/plain', 'content-encoding': 'gzip', 'etag': '"stored"' };
     const { forward } = scripted([{ headers: metadata, body: 'stored bytes' }]);

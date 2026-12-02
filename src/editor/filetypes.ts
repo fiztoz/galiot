@@ -6,6 +6,8 @@
  * The heavy language wiring lives in `languages.ts`.
  */
 
+import { imageTypeFromFilename } from '../lib/imageTypes';
+
 /** Media the preview pane can render natively (images, PDF, audio, video). */
 export type MediaKind = 'image' | 'pdf' | 'audio' | 'video';
 
@@ -133,10 +135,7 @@ export function mediaKind(
   const type = (contentType ?? '').toLowerCase();
   const ext = filename.toLowerCase().split('.').pop() ?? '';
 
-  if (
-    type.startsWith('image/') ||
-    ['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'bmp', 'svg', 'ico'].includes(ext)
-  ) {
+  if (type.startsWith('image/') || imageTypeFromFilename(filename)) {
     return 'image';
   }
   if (type === 'application/pdf' || ext === 'pdf') return 'pdf';

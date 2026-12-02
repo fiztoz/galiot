@@ -100,9 +100,11 @@ function Shell({ db }: { db: AppDB }) {
             <h1 className="text-xl font-bold tracking-tight text-zinc-900 dark:text-zinc-50 leading-tight">
               {BRAND.name}
             </h1>
-            <p className="text-[11px] text-zinc-500 dark:text-zinc-400 leading-tight hidden sm:block">
-              S3 file browser
-            </p>
+            {BRAND.tagline && (
+              <p className="text-[11px] text-zinc-500 dark:text-zinc-400 leading-tight hidden sm:block">
+                {BRAND.tagline}
+              </p>
+            )}
           </div>
         </div>
         {isUnlocked ? (

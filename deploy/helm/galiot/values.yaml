@@ -60,7 +60,7 @@ gate:
 branding:
   # -- Display name (GALIOT_BRAND_NAME), max 64 chars. Empty keeps "Galiot".
   name: ""
-  # -- Tagline (GALIOT_BRAND_TAGLINE) after the em dash in the browser title,
+  # -- Tagline (GALIOT_BRAND_TAGLINE) in the app header and browser title,
   # max 96 chars. Empty keeps "The Agile Cloud Explorer". To remove the
   # tagline entirely, use extraEnv with an empty GALIOT_BRAND_TAGLINE value.
   tagline: ""

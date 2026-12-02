@@ -28,6 +28,7 @@ async function previewUrl(db: AppDB, profile: ConnectionRow, key: string): Promi
 export function FilePreview({ db, profile, file, kind }: FilePreviewProps) {
   const [url, setUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [failedImageUrl, setFailedImageUrl] = useState<string | null>(null);
   const [zoom, setZoom] = useState(1);
   const [panning, setPanning] = useState({ x: 0, y: 0 });
   const dragRef = useRef<{ x: number; y: number; originX: number; originY: number } | null>(null);
@@ -92,14 +93,18 @@ export function FilePreview({ db, profile, file, kind }: FilePreviewProps) {
     return <PdfPreview url={url} filename={file.filename} />;
   }
 
-  if (kind === 'binary') {
+  const imageFailed = kind === 'image' && failedImageUrl === url;
+  if (kind === 'binary' || imageFailed) {
     return (
       <div className="h-full flex flex-col items-center justify-center gap-3 p-8 text-center">
         <FileQuestion size={32} className="text-zinc-400 dark:text-zinc-500" />
-        <p className="text-sm font-medium text-zinc-700 dark:text-zinc-200">No preview for this file type</p>
+        <p className="text-sm font-medium text-zinc-700 dark:text-zinc-200">
+          {imageFailed ? 'Image preview unavailable' : 'No preview for this file type'}
+        </p>
         <p className="text-xs text-zinc-500 dark:text-zinc-400 max-w-sm break-words">
-          {file.filename} · {formatBytes(Number(file.size))} — the content is neither text nor a
-          previewable media format. Download it to open with a local application.
+          {file.filename} · {formatBytes(Number(file.size))} — {imageFailed
+            ? 'The image could not be loaded or decoded by this browser.'
+            : 'The content is neither text nor a previewable media format.'} Download it to open with a local application.
         </p>
         <a
           href={url}
@@ -190,6 +195,7 @@ export function FilePreview({ db, profile, file, kind }: FilePreviewProps) {
         <img
           src={url}
           alt={file.filename}
+          onError={() => setFailedImageUrl(url)}
           draggable={false}
           className="block select-none"
           style={{

@@ -44,7 +44,7 @@ browser vault; server sessions are memory-only.
 | `GALIOT_PUBLIC_ORIGINS` | Comma-separated browser origins for gate-free controls behind a reverse proxy, e.g. `https://galiot.example.com`. Preserve the public Host header. Direct connections to loopback, or to an IP address on an explicitly open listener, work without this setting. |
 | `GALIOT_INSECURE_S3_ORIGINS` | Optional comma-separated list of exact HTTPS S3 origins for which the server skips certificate verification, e.g. `https://s3.example.com:9021`. Unset by default; prefer `NODE_EXTRA_CA_CERTS`. |
 | `GALIOT_BRAND_NAME` | White-label display name, max 64 characters. Default `Galiot`. |
-| `GALIOT_BRAND_TAGLINE` | Browser-title tagline, max 96 characters. Unset keeps `The Agile Cloud Explorer`; an empty string removes it. |
+| `GALIOT_BRAND_TAGLINE` | Tagline beneath the brand name in the header and after the name in the browser title, max 96 characters. Unset keeps `The Agile Cloud Explorer`; an empty string removes it. |
 | `GALIOT_BRAND_LOGO` | Path to a logo image file (svg, png, jpg, jpeg, webp, gif, ico; ≤1 MiB), served same-origin at `/branding/logo`. |
 | `GALIOT_PRESET_ENDPOINT` | Pre-fills the endpoint field for new connections, e.g. `https://s3.example.com`. Screened at startup like a live target. |
 | `GALIOT_PRESET_REGION` | Pre-fills the region field. Empty keeps `us-east-1`. |
@@ -265,6 +265,10 @@ memory, so it survives the operator locking the vault; it dies at its expiry,
 at revocation, or at server restart. A presigned S3 link cannot be revoked; it
 stays valid until it expires, and the recipient must be able to reach the
 bucket.
+
+### Image previews
+
+Galiot streams images to the browser without transcoding. For named objects with generic S3 metadata, the preview recognizes PNG/APNG, JPEG (including JFIF), GIF, WebP, AVIF, BMP, ICO/CUR, SVG, TIFF, HEIC/HEIF, JPEG 2000 (`.jp2`) and JPEG XL (`.jxl`). Only image requests get this filename-based MIME fallback; downloading does not change the stored object or its metadata. Rendering still depends on the [browser's image decoders](https://developer.mozilla.org/en-US/docs/Web/Media/Guides/Formats/Image_types). If decoding fails, use **Download file** to open the original locally.
 
 ### Share a rendered Markdown file
 

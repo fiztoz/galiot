@@ -1,5 +1,6 @@
 import { timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
+import { imagePreviewType } from '../lib/imageTypes.ts';
 import { readBoundedText } from '../lib/boundedBody.ts';
 import { assertConnectionEndpoint } from '../s3/endpoint.ts';
 import { AwsClient } from '../lib/aws4fetch.ts';
@@ -209,11 +210,12 @@ function relay(upstream: Response, method: string, key?: string, destination?: s
   }
   const originalType = upstream.headers.get('content-type') || 'application/octet-stream';
   const mime = originalType.split(';')[0]?.trim().toLowerCase() ?? '';
-  const inline = !raw && (INLINE_TYPES.has(mime) || (mime === 'image/svg+xml' && destination === 'image'));
+  const previewType = !raw && upstream.ok && destination === 'image' ? imagePreviewType(key ?? '', mime) : undefined;
+  const inline = !raw && INLINE_TYPES.has(mime);
   if (raw) headers.delete('content-encoding');
   headers.set('x-galiot-object-type', originalType);
-  headers.set('content-type', inline ? mime : 'application/octet-stream');
-  if (!inline || upstream.headers.get('content-disposition')?.toLowerCase().startsWith('attachment')) {
+  headers.set('content-type', previewType ?? (inline ? mime : 'application/octet-stream'));
+  if (!previewType && (!inline || upstream.headers.get('content-disposition')?.toLowerCase().startsWith('attachment'))) {
     const filename = key?.split('/').pop();
     const encoded = filename && encodeURIComponent(filename).replace(/['()*]/g, ch => '%' + ch.charCodeAt(0).toString(16));
     headers.set('content-disposition', encoded ? "attachment; filename*=UTF-8''" + encoded : 'attachment');

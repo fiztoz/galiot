@@ -302,7 +302,7 @@ if the mirror requires credentials. [Bun Docker images](https://bun.com/docs/ins
 | `gate.value` | `""` | Chart-managed gate Secret |
 | `gate.existingSecret` / `gate.existingSecretKey` | `""` / `gate` | Bring-your-own gate Secret |
 | `gate.open` | `false` | DANGER: unauthenticated bind |
-| `branding.name` / `branding.tagline` | `""` | White-label name and title tagline |
+| `branding.name` / `branding.tagline` | `""` | White-label name and tagline for the app header and browser title |
 | `branding.logo.svg` / `branding.logo.existingConfigMap` / `branding.logo.key` | `""` / `""` / `logo.svg` | Custom logo: inline SVG or mounted ConfigMap |
 | `preset.endpoint` / `preset.region` / `preset.pathStyle` | `""` / `""` / `false` | Pre-fill new connection forms |
 | `service.port` | `8788` | Service + container listen port (≥1024) |
