@@ -352,10 +352,6 @@ export class RemoteS3 {
     return this.call('copy', { sourceKey, destKey });
   }
 
-  rename(sourceKey: string, destKey: string): Promise<{ moved: number }> {
-    return this.call('rename', { sourceKey, destKey });
-  }
-
   /** Short-lived link that streams from this server, not from S3. */
   shareLink(key: string, expiresIn: number): Promise<{ url: string; expiresIn: number }> {
     return this.call('share', { key, expiresIn });
