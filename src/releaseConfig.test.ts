@@ -94,6 +94,22 @@ describe('release configuration', () => {
     expect(checkout?.with?.['persist-credentials']).toBe(false);
   });
 
+  test('the Compose deployment requires an immutable reviewed image digest', () => {
+    const compose = read('deploy', 'compose.example.yml');
+    const imageLines = compose.split(/\r?\n/)
+      .filter(line => /^\s+image:/.test(line))
+      .map(line => line.trim());
+    expect(imageLines).toEqual([
+      'image: ghcr.io/fiztoz/galiot@${GALIOT_IMAGE_DIGEST:?set GALIOT_IMAGE_DIGEST to the reviewed sha256 manifest digest}',
+    ]);
+
+    const operations = read('docs', 'OPERATIONS.md');
+    expect(operations).toContain('docker buildx imagetools inspect');
+    expect(operations).toContain("export GALIOT_IMAGE_DIGEST='sha256:");
+    expect(operations).toContain('config --images');
+    expect(operations).not.toContain('ghcr.io/fiztoz/galiot:latest');
+  });
+
   test('chart publishing accepts single-image OCI manifests as well as image indexes', () => {
     const release = Bun.YAML.parse(read('.github', 'workflows', 'chart-release.yml')) as {
       jobs: { chart: { steps: { name?: string; run?: string }[] } };

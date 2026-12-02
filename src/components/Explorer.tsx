@@ -275,6 +275,27 @@ export function Explorer({ db, profile, onBack }: ExplorerProps) {
   );
   const liveRows = useLiveQuery<ObjectRow>(listSql.query, listSql.params);
   const rows = liveRows?.rows ?? [];
+  // Follow the same filtered SQL result and order as the table, not just
+  // mounted virtual rows. Do not fetch or sniff other objects for navigation.
+  const adjacentImages = useMemo(() => {
+    if (!editing) return null;
+    const index = rows.findIndex(row => row.key === editing.key);
+    if (index < 0) return null;
+    const find = (step: -1 | 1) => {
+      for (let i = index + step; i >= 0 && i < rows.length; i += step) {
+        const row = rows[i];
+        if (row && !row.is_dir && mediaKind(row.filename, row.content_type) === 'image') {
+          return () => {
+            setEditing(row);
+            setSelected(new Set([row.key]));
+            anchorKeyRef.current = row.key;
+          };
+        }
+      }
+      return undefined;
+    };
+    return { previous: find(-1), next: find(1) };
+  }, [rows, editing]);
 
   // Recursive CTE roll-up for the single selected folder (roadmap 2.4).
   // Resolved from the cache, not the filtered view, so hiding a folder with a
@@ -1658,6 +1679,8 @@ export function Explorer({ db, profile, onBack }: ExplorerProps) {
               db={db}
               profile={profile}
               file={editing}
+              onPreviousImage={adjacentImages?.previous}
+              onNextImage={adjacentImages?.next}
               onClose={() => setEditing(null)}
               onSaved={handleRefresh}
             />
