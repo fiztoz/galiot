@@ -15,6 +15,15 @@ const MEDIA_TTL_MS = 60 * 60 * 1000;
 const MAX_SESSIONS = 200;
 const MAX_MEDIA = 500;
 
+export class SessionStoreCapacityError extends Error {
+  constructor(readonly resource: 'sessions' | 'media') {
+    super(resource === 'sessions'
+      ? 'The server has reached its active session limit. Close a session and try again.'
+      : 'The server has reached its active link limit. Revoke a link or close a preview and try again.');
+    this.name = 'SessionStoreCapacityError';
+  }
+}
+
 export interface SessionMaterial {
   verifyEditorWrites?: boolean;
   endpoint: string;
@@ -113,11 +122,7 @@ export class SessionStore {
 
   create(material: SessionMaterial, ttlMs = SESSION_TTL_MS): string {
     this.sweep();
-    while (this.sessions.size >= MAX_SESSIONS) {
-      const oldest = this.sessions.keys().next().value;
-      if (!oldest) break;
-      this.destroy(oldest);
-    }
+    if (this.sessions.size >= MAX_SESSIONS) throw new SessionStoreCapacityError('sessions');
     const id = newCapabilityId();
     const expiresAt = this.now() + ttlMs;
     this.sessions.set(id, {
@@ -217,23 +222,11 @@ export class SessionStore {
     key: string,
     opts: { ttlMs?: number; versionId?: string; kind?: 'read' | 'write'; maxBytes?: number; bound?: boolean } = {},
   ): string | null {
+    this.sweep();
     const session = this.use(sessionId);
     if (!session) return null;
     const ttlMs = opts.ttlMs ?? MEDIA_TTL_MS;
-    // Evict the grant closest to expiry, not the oldest: previews mint
-    // hour-long grants constantly, and must not push out a week-long share.
-    while (this.media.size >= MAX_MEDIA) {
-      let soonest: string | undefined;
-      let soonestAt = Infinity;
-      for (const [token, grant] of this.media) {
-        if (grant.expiresAt < soonestAt) {
-          soonest = token;
-          soonestAt = grant.expiresAt;
-        }
-      }
-      if (!soonest) break;
-      this.revokeMedia(soonest);
-    }
+    if (this.media.size >= MAX_MEDIA) throw new SessionStoreCapacityError('media');
     const token = this.issuer + '_' + newCapabilityId();
     const expiresAt = this.now() + ttlMs;
     this.media.set(token, {
