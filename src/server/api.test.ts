@@ -984,7 +984,7 @@ describe('server-side S3 API', () => {
       });
       expect(response.status).toBe(200);
     }
-    expect(calls).toEqual(methods);
+    expect(calls).toEqual([...methods]);
   });
 
   test('signs and connects only to the session endpoint', async () => {

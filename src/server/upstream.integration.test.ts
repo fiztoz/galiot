@@ -200,7 +200,8 @@ describe('Vite streaming middleware', () => {
   for (const preview of [false, true]) {
     test(`${preview ? 'preview' : 'dev'} forwards uploads, empty POSTs and gzip responses`, async () => {
       let server: HttpServer | undefined;
-      const hook = preview ? s3ProxyPlugin({}).configurePreviewServer : s3ProxyPlugin({}).configureServer;
+      const plugin = s3ProxyPlugin({ GALIOT_S3_PRIVATE_ORIGINS: `http://127.0.0.1:${upstream.port}` });
+      const hook = preview ? plugin.configurePreviewServer : plugin.configureServer;
       if (typeof hook !== 'function') throw new Error('Missing middleware');
       hook.call({} as never, {
         config: { server: { host: '127.0.0.1' }, preview: { host: '127.0.0.1' } },

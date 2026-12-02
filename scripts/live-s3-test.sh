@@ -79,6 +79,8 @@ sigv4 -fsS -X PUT "${ENDPOINT}/${BUCKET}" >/dev/null
 echo "Bucket ready: ${BUCKET}"
 
 export GALIOT_S3_ENDPOINT="${ENDPOINT}"
+# Override any inherited approvals: this fixture needs only its own origin.
+export GALIOT_S3_PRIVATE_ORIGINS="${ENDPOINT}"
 export GALIOT_S3_REGION=us-east-1
 export GALIOT_S3_PATH_STYLE=1
 export GALIOT_S3_BUCKET="${BUCKET}"

@@ -5,6 +5,37 @@
 
 ---
 
+## Before upgrading: private S3 origins
+
+Private S3 endpoints now require explicit operator approval. Before upgrading,
+set `GALIOT_S3_PRIVATE_ORIGINS` to the comma-separated **exact origins**
+(scheme, hostname, and port) of the private endpoints in use, for example
+`https://s3.example.com:9021`. Unlisted private endpoints are denied. Do not
+include paths, credentials, or wildcards. This approval does not permit
+metadata or link-local addresses. Review the endpoint policy below before
+restarting the server.
+
+A private `GALIOT_PRESET_ENDPOINT` must also be approved. Presets are checked
+at startup; an invalid endpoint or an unapproved private IP literal prevents
+startup. Hostname DNS is checked when connecting, so an unapproved hostname
+that resolves privately fails then. Presets only pre-fill new forms; they do not
+change saved connections or drafts.
+
+For Helm, configure the same environment variable using `extraEnv` and, if
+needed, `preset.endpoint`, `preset.region`, and `preset.pathStyle`:
+
+```yaml
+extraEnv:
+  - name: GALIOT_S3_PRIVATE_ORIGINS
+    value: https://s3.example.com:9021
+preset:
+  endpoint: https://s3.example.com:9021
+  region: us-east-1
+  pathStyle: true
+```
+
+---
+
 ## 1. What you are running
 
 One Bun process serves the web app and the S3 API on the same origin. There is
@@ -150,7 +181,8 @@ With Helm: `--set preset.endpoint=https://s3.example.com`
 - The endpoint is screened at startup with the same rules as a live
   connection target (absolute http/https URL, no embedded credentials, and the
   outbound address policy). A private preset must also be listed in
-  `GALIOT_S3_PRIVATE_ORIGINS`; a bad value refuses startup.
+  `GALIOT_S3_PRIVATE_ORIGINS`. Invalid presets and unapproved private IP
+  literals refuse startup; hostname addresses are checked on connection.
 - Existing connections and user drafts are never overwritten; presets apply
   to new connection forms only.
 
