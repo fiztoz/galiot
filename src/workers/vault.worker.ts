@@ -2,6 +2,7 @@
 import { openManifest, sealManifest } from '../vault/exportFormat';
 import { VaultManager } from '../vault/vault';
 import { zeroBuffer } from '../vault/crypto';
+import { ServerCapacityError, type AdmissionFailureReason } from '../s3/admission';
 import { MAX_EDITOR_BYTES, RemoteS3, closeServerSession, listBucketsFromServer, openServerSession, probeFromServer, readEditorText } from '../s3/remote';
 import {
   MAX_IMPORT_FILE_BYTES,
@@ -140,7 +141,10 @@ async function cachedSession(profile: S3ProfileConfig, creds: SessionCredentials
     Object.entries(profile.headers ?? {}).sort(), profile.verifyEditorWrites === true, profile.proxyToken ?? null, creds.identity]);
   const hit = sessionCache.get(key);
   if (hit && hit.owner === creds.owner) {
-    const id = await hit.id.catch(() => undefined);
+    const id = await hit.id.catch(err => {
+      if (err instanceof ServerCapacityError) throw err;
+      return undefined;
+    });
     if (id !== undefined && id !== stale) return id;
     if (sessionCache.get(key) !== hit) return cachedSession(profile, creds, stale);
   }
@@ -431,7 +435,7 @@ async function dispatch<M extends VaultMethod>(
           commonPrefixes: listing.prefixes,
         };
       } catch (err) {
-        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        return { ok: false, ...describeFailure(err) };
       }
     }
 
@@ -615,6 +619,13 @@ async function dispatch<M extends VaultMethod>(
   }
 }
 
+function describeFailure(err: unknown): { error: string; reason?: AdmissionFailureReason } {
+  return {
+    error: err instanceof Error ? err.message : String(err),
+    ...(err instanceof ServerCapacityError ? { reason: err.reason } : {}),
+  };
+}
+
 addEventListener('message', (event: MessageEvent<VaultRequest>) => {
   const msg = event.data;
   // Ignore PGlite/other protocol traffic; only handle our channel.
@@ -637,7 +648,7 @@ addEventListener('message', (event: MessageEvent<VaultRequest>) => {
         channel: VAULT_RESPONSE_CHANNEL,
         id: msg.id,
         ok: false,
-        error: err instanceof Error ? err.message : String(err),
+        ...describeFailure(err),
       };
       postMessage(response);
     }

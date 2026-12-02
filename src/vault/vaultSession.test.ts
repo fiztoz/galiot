@@ -13,17 +13,47 @@ function nextMessage<T>(port: Worker | MessagePort, matches: (value: T) => boole
   });
 }
 
-test('a peer replacement locks the worker and revokes a late session without publishing it', async () => {
-  const worker = new Worker(new URL('./vaultSession.fixture.ts', import.meta.url));
-  const peer = new BroadcastChannel('galiot-vault-changes');
-  const { port1, port2 } = new MessageChannel();
+function workerRpc(worker: Worker) {
   let id = 0;
-  function rpc<M extends VaultMethod>(method: M, params: VaultParams[M], transfer: Transferable[] = []) {
+  return function rpc<M extends VaultMethod>(method: M, params: VaultParams[M], transfer: Transferable[] = []) {
     const requestId = ++id;
     const result = nextMessage<VaultResponse<M>>(worker, msg => msg.id === requestId);
     worker.postMessage({ channel: VAULT_CHANNEL, method, params, id: requestId }, transfer);
     return result;
+  };
+}
+
+test('both listing and Test Connection retain the session admission reason', async () => {
+  const worker = new Worker(new URL('./vaultSession.fixture.ts', import.meta.url));
+  const rpc = workerRpc(worker);
+  const profile = { endpoint: 'https://s3.example.com', region: 'region', bucket: 'archive', pathStyle: true };
+  try {
+    expect((await rpc('vault.create', { generation: crypto.randomUUID(), passphrase: 'fixture passphrase' })).ok).toBe(true);
+    const encrypted = await rpc('creds.encrypt', { credentials: { accessKeyId: 'fixture', secretAccessKey: 'fixture' } });
+    if (!encrypted.ok) throw new Error(encrypted.error);
+    const credentials = { sealed: encrypted.result.payload };
+    const listOpening = nextMessage<{ fixture?: string }>(worker, msg => msg.fixture === 'opening');
+    const listing = rpc('s3.list', { profile, credentials, prefix: '' });
+    await listOpening;
+    worker.postMessage({ fixture: 'capacity' });
+    const failure = { ok: false, reason: 'capacity', error: 'Fixture server busy' };
+    expect(await listing).toMatchObject(failure);
+
+    const testOpening = nextMessage<{ fixture?: string }>(worker, msg => msg.fixture === 'opening');
+    const connection = rpc('s3.test', { profile, credentials });
+    await testOpening;
+    worker.postMessage({ fixture: 'capacity' });
+    expect(await connection).toMatchObject({ ok: true, result: failure });
+  } finally {
+    worker.terminate();
   }
+});
+
+test('a peer replacement locks the worker and revokes a late session without publishing it', async () => {
+  const worker = new Worker(new URL('./vaultSession.fixture.ts', import.meta.url));
+  const peer = new BroadcastChannel('galiot-vault-changes');
+  const { port1, port2 } = new MessageChannel();
+  const rpc = workerRpc(worker);
   try {
     const generation = crypto.randomUUID();
     expect((await rpc('vault.create', { generation, passphrase: 'fixture passphrase' })).ok).toBe(true);

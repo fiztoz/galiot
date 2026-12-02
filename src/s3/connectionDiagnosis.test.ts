@@ -4,6 +4,20 @@ import { diagnoseConnection, isNetworkFailure } from './connectionDiagnosis';
 const dns = { endpoint: 'https://s3.example.com', pathStyle: false };
 
 describe('diagnoseConnection', () => {
+  test('explicit server capacity takes precedence over network text and path-style advice', () => {
+    for (const profile of [dns, { endpoint: 'http://127.0.0.1:9000', pathStyle: false }]) {
+      const result = diagnoseConnection({
+        ...profile, requestSucceeded: false, requestFailureReason: 'capacity',
+        requestError: 'Failed to fetch',
+      });
+      expect(result).toMatchObject({
+        reason: 'capacity',
+        detail: expect.stringContaining('server has reached its active session limit'),
+        hint: expect.stringContaining('wait for one to expire'),
+      });
+    }
+  });
+
   test('a rejection from the endpoint quotes its error', () => {
     for (const requestError of ['ListObjects failed: AccessDenied (403)', 'NoSuchBucket (404)', 'Missing or incorrect server access token.']) {
       const result = diagnoseConnection({ ...dns, requestSucceeded: false, requestError });
