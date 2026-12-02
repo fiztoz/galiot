@@ -16,6 +16,11 @@ import type { CredentialPlaintext, VaultLockReason } from './protocol.js';
 /** Idle time after which the vault self-locks and wipes the DEK reference. */
 const INACTIVITY_TIMEOUT_MS = 15 * 60 * 1000;
 
+/** Domain-separates history URLs from every other payload sealed by the DEK. */
+function linkUrlHeader(id: string): Uint8Array<ArrayBuffer> {
+  return new TextEncoder().encode(JSON.stringify(['galiot.presigned-history.url', 1, id]));
+}
+
 export interface SealedVault {
   /** base64 salt */
   salt: string;
@@ -227,6 +232,16 @@ export class VaultManager {
 
   async openBackup(payload: EncryptedPayload, header: Uint8Array<ArrayBuffer>): Promise<string> {
     return decrypt(this.ensureUnlocked(), payload, header);
+  }
+
+  /** Seals one bearer URL for storage, binding it to its history row. */
+  async encryptLinkUrl(id: string, url: string): Promise<EncryptedPayload> {
+    return encrypt(this.ensureUnlocked(), url, linkUrlHeader(id));
+  }
+
+  /** Opens a history URL only while this worker still owns an unlocked DEK. */
+  async decryptLinkUrl(id: string, payload: EncryptedPayload): Promise<string> {
+    return decrypt(this.ensureUnlocked(), payload, linkUrlHeader(id));
   }
 
   /** Encrypts credentials for storage in the `profiles` table. */

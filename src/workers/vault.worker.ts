@@ -389,6 +389,22 @@ async function dispatch<M extends VaultMethod>(
       return { payload, generation };
     }
 
+    case 'link.seal': {
+      const p = params as NonNullable<VaultRequest<'link.seal'>['params']>;
+      const owner = requireUnlocked();
+      const payload = await owner.encryptLinkUrl(p.id, p.url);
+      assertOwner(owner);
+      return { payload };
+    }
+
+    case 'link.open': {
+      const p = params as NonNullable<VaultRequest<'link.open'>['params']>;
+      const owner = requireUnlocked();
+      const url = await owner.decryptLinkUrl(p.id, p.payload);
+      assertOwner(owner);
+      return { url };
+    }
+
     case 'galeon.preview': {
       const { file } = params as NonNullable<VaultRequest<'galeon.preview'>['params']>;
       return buildGaleonPreview(await readGaleon(file));

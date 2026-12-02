@@ -18,15 +18,15 @@ import { useFocusTrap } from '../lib/useFocusTrap';
 import { Select } from './Select';
 import { Checkbox } from './Checkbox';
 import { isMarkdownFile } from '../editor/filetypes';
-import { MARKDOWN_VIEW } from '../s3/markdownShare';
 import { MAX_EDITOR_BYTES } from '../s3/remote';
 import {
   EXPIRY_PRESETS,
   createLink,
   deleteLink,
   isExpired,
-  isServerLink,
+  isServerRecord,
   purgeExpiredLinks,
+  revealLink,
   revocationHint,
   serverLinkHint,
   serverWriteHint,
@@ -56,6 +56,12 @@ export function ShareDialog({ db, target, currentIdentity, file, onClose }: Shar
   const [error, setError] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const trapRef = useFocusTrap<HTMLDivElement>();
+
+  useEffect(() => {
+    if (!copiedId) return;
+    const timer = setTimeout(() => setCopiedId(null), 1500);
+    return () => clearTimeout(timer);
+  }, [copiedId]);
 
   const links = useLiveQuery<PresignedRecord>(
     file
@@ -87,12 +93,44 @@ export function ShareDialog({ db, target, currentIdentity, file, onClose }: Shar
   }, [db, target, currentIdentity, file, permission, expirySeconds, via, maxBytes, sharePreview]);
 
   const handleCopy = useCallback(async (link: PresignedRecord) => {
+    setError(null);
+    setCopiedId(null);
     try {
-      await navigator.clipboard.writeText(link.url);
+      const clipboard = navigator.clipboard;
+      if (typeof ClipboardItem === 'function' && typeof clipboard?.write === 'function') {
+        // Invoke write during the click; decrypt only the promised item data.
+        const content = revealLink(link).then(url => new Blob([url], { type: 'text/plain' }));
+        // The browser can reject the write before it consumes the promise.
+        void content.catch(() => {});
+        await clipboard.write([new ClipboardItem({ 'text/plain': content })]);
+      } else if (typeof clipboard?.writeText === 'function') {
+        await clipboard.writeText(await revealLink(link));
+      } else {
+        throw new Error('Clipboard API unavailable');
+      }
       setCopiedId(link.id);
-      setTimeout(() => setCopiedId(null), 1500);
     } catch {
-      setError('Clipboard unavailable in this context.');
+      // Do not display a browser error that could contain the bearer URL.
+      setError('Could not copy the link. Check clipboard permissions and try again, or use Open link.');
+    }
+  }, []);
+
+  const handleOpen = useCallback(async (link: PresignedRecord) => {
+    const opened = window.open('about:blank', '_blank');
+    if (!opened) {
+      setError('Pop-up blocked. Copy the URL instead.');
+      return;
+    }
+    try {
+      opened.opener = null;
+      const referrer = opened.document.createElement('meta');
+      referrer.name = 'referrer';
+      referrer.content = 'no-referrer';
+      opened.document.head.append(referrer);
+      opened.location.replace(await revealLink(link));
+    } catch (err) {
+      opened.close();
+      setError(err instanceof Error ? err.message : String(err));
     }
   }, []);
 
@@ -266,7 +304,7 @@ export function ShareDialog({ db, target, currentIdentity, file, onClose }: Shar
           )}
 
           {error && (
-            <div className="flex items-start gap-2 p-2.5 text-xs rounded-lg border border-red-200 dark:border-red-900/50 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-400">
+            <div role="alert" className="flex items-start gap-2 p-2.5 text-xs rounded-lg border border-red-200 dark:border-red-900/50 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-400">
               <AlertTriangle size={14} className="flex-none mt-0.5" />
               <span className="break-words">{error}</span>
             </div>
@@ -299,6 +337,11 @@ export function ShareDialog({ db, target, currentIdentity, file, onClose }: Shar
                 </button>
               </div>
 
+              {rows.some(link => link.link_type === 'legacy') && (
+                <p className="mb-2 text-xs text-zinc-500 dark:text-zinc-400">
+                  Legacy entries no longer contain a URL. Forgetting them does not revoke the original links.
+                </p>
+              )}
               <ul className="space-y-1.5 max-h-56 overflow-y-auto">
                 {rows.map((link) => {
                   const expired = isExpired(link);
@@ -326,9 +369,11 @@ export function ShareDialog({ db, target, currentIdentity, file, onClose }: Shar
                         {expired ? ' (expired)' : ''}
                       </span>
                       <span className="flex-none text-[10px] px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 text-zinc-500 dark:text-zinc-400">
-                        {isServerLink(link.url) ? (link.url.includes(MARKDOWN_VIEW + '#') ? 'Markdown preview' : 'server') : 'S3'}
+                        {link.link_type === 'markdown' ? 'Markdown preview'
+                          : link.link_type === 'server' ? 'server'
+                          : link.link_type === 's3' ? 'S3' : 'legacy metadata'}
                       </span>
-                      {file && <>
+                      {file && link.link_type !== 'legacy' && <>
                       <button
                         type="button"
                         onClick={() => void handleCopy(link)}
@@ -342,16 +387,15 @@ export function ShareDialog({ db, target, currentIdentity, file, onClose }: Shar
                           <Copy size={12} />
                         )}
                       </button>
-                      <a
-                        href={link.url}
-                        target="_blank"
-                        rel="noreferrer noopener"
+                      <button
+                        type="button"
+                        onClick={() => void handleOpen(link)}
                         className="p-1.5 rounded text-zinc-500 hover:text-teal-600 dark:hover:text-teal-400"
                         title="Open link"
                         aria-label="Open link"
                       >
                         <Link2 size={12} />
-                      </a>
+                      </button>
                       </>}
                       <DeleteLinkButton db={db} link={link} />
                     </li>
@@ -363,7 +407,7 @@ export function ShareDialog({ db, target, currentIdentity, file, onClose }: Shar
 
           {file && !stale && <p className="flex items-start gap-2 text-[11px] text-zinc-500 dark:text-zinc-400 leading-relaxed">
             <Clock size={13} className="flex-none mt-0.5" />
-            {rows.some((link) => isServerLink(link.url))
+            {rows.some(isServerRecord)
               ? permission === 'write' && via === 'server'
                 ? serverWriteHint
                 : serverLinkHint
@@ -378,7 +422,7 @@ export function ShareDialog({ db, target, currentIdentity, file, onClose }: Shar
 function DeleteLinkButton({ db, link }: { db: AppDB; link: PresignedRecord }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const server = isServerLink(link.url);
+  const server = isServerRecord(link);
   return (
     <span className="relative flex-none">
     <button
