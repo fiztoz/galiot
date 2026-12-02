@@ -1,4 +1,5 @@
 import type { BackupEnvelope, BackupManifest, VerifiedBackup } from './exportFormat.ts';
+import type { AdmissionFailureReason } from '../s3/admission.ts';
 import type { EncryptedPayload } from './crypto.ts';
 import type { BucketSearchResult, ListObjectsResult, ObjectMeta, VersionListResult } from '../s3/client.ts';
 import type { GaleonImportPrepareResult, GaleonImportPreview } from './galeonImport.ts';
@@ -69,6 +70,7 @@ export interface CreateVaultResult {
 export interface TestConnectionResult {
   ok: boolean;
   error?: string;
+  reason?: AdmissionFailureReason;
   /** number of keys visible in the first page of the listing */
   objectCount?: number;
   commonPrefixes?: string[];
@@ -308,7 +310,7 @@ export type VaultResults = {
 
 export type VaultResponse<M extends VaultMethod = VaultMethod> =
   | { channel: typeof VAULT_RESPONSE_CHANNEL; id: number; ok: true; result: VaultResults[M] }
-  | { channel: typeof VAULT_RESPONSE_CHANNEL; id: number; ok: false; error: string };
+  | { channel: typeof VAULT_RESPONSE_CHANNEL; id: number; ok: false; error: string; reason?: AdmissionFailureReason };
 
 export type VaultLockReason = 'manual' | 'inactivity';
 

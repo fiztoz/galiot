@@ -11,6 +11,7 @@ import {
   parseStoredHeaders,
   type HeaderDraft,
 } from '../s3/customHeaders';
+import { ServerCapacityError, type AdmissionFailureReason } from '../s3/admission';
 import { diagnoseConnection } from '../s3/connectionDiagnosis';
 import { normalizeEndpoint } from '../s3/url';
 import { assertConnectionEndpoint } from '../s3/endpoint';
@@ -310,6 +311,7 @@ export function ConnectionDialog({ db, open, onClose, editing, draft, onSaved }:
     // Test the server route directly; this browser may have no route to S3.
     let requestSucceeded: boolean | undefined;
     let failureMessage: string | null = null;
+    let requestFailureReason: AdmissionFailureReason | undefined;
     try {
       const result = await vaultService.call('s3.test', { profile, credentials });
       if (result.ok) {
@@ -321,11 +323,13 @@ export function ConnectionDialog({ db, open, onClose, editing, draft, onSaved }:
       } else {
         requestSucceeded = false;
         failureMessage = result.error ?? null;
+        requestFailureReason = result.reason;
         setTest({ status: 'fail', message: failureMessage ?? 'The bucket rejected the request.' });
       }
     } catch (err) {
       requestSucceeded = false;
       failureMessage = err instanceof Error ? err.message : String(err);
+      if (err instanceof ServerCapacityError) requestFailureReason = err.reason;
       setTest({ status: 'fail', message: failureMessage });
     }
 
@@ -333,10 +337,14 @@ export function ConnectionDialog({ db, open, onClose, editing, draft, onSaved }:
     const verdict = diagnoseConnection({
       requestSucceeded,
       requestError: failureMessage ?? undefined,
+      requestFailureReason,
       endpoint: profile.endpoint,
       pathStyle: form.pathStyle,
     });
-    if (verdict.reason === 'addressing-unsupported') {
+    if (verdict.reason === 'capacity') {
+      setTest({ status: 'fail', message: `${verdict.detail} ${verdict.hint}` });
+      setDiagnosis({ status: 'idle' });
+    } else if (verdict.reason === 'addressing-unsupported') {
       // An IP endpoint simply cannot use virtual-hosted addressing: repair it.
       setField('pathStyle', true);
       setAdvancedOpen(true);

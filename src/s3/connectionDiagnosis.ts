@@ -8,9 +8,11 @@
 
 import { canUseVirtualHosting } from './url';
 import { BRAND } from '../branding';
+import type { AdmissionFailureReason } from './admission';
 
 export type ConnectionVerdictReason =
   | 'ok'
+  | 'capacity'
   | 'host-unreachable'
   | 'request-rejected'
   | 'addressing-unsupported'
@@ -33,6 +35,7 @@ export interface DiagnoseInput {
    * permission).
    */
   requestError?: string;
+  requestFailureReason?: AdmissionFailureReason;
   /** Endpoint, used to check whether virtual-hosting is even possible. */
   endpoint?: string;
   pathStyle?: boolean;
@@ -51,7 +54,17 @@ export function isNetworkFailure(error?: string | null): boolean {
 
 /** Turns a connection attempt into an actionable verdict. Pure, so directly testable. */
 export function diagnoseConnection(input: DiagnoseInput): ConnectionDiagnosis {
-  const { requestSucceeded, requestError, endpoint, pathStyle } = input;
+  const { requestSucceeded, requestError, requestFailureReason, endpoint, pathStyle } = input;
+
+  // A rejected session admission never reached S3; do not infer an endpoint
+  // failure or change the connection's addressing settings in this case.
+  if (requestFailureReason === 'capacity') {
+    return {
+      reason: 'capacity',
+      detail: `The ${BRAND.name} server has reached its active session limit. No request was sent to S3.`,
+      hint: 'Close another session or wait for one to expire, then try again.',
+    };
+  }
 
   // An IP endpoint cannot carry the bucket as a subdomain: a provable
   // misconfiguration, so it is reported before anything that merely failed.

@@ -8,6 +8,8 @@ import {
   type VaultParams,
   type VaultResults,
 } from './protocol';
+import { ServerCapacityError } from '../s3/admission';
+
 type EventListener = (reason: VaultLockReason) => void;
 
 /**
@@ -40,7 +42,7 @@ class VaultService {
         if (data.ok) {
           entry.resolve(data.result);
         } else {
-          entry.reject(new Error(data.error));
+          entry.reject(data.reason === 'capacity' ? new ServerCapacityError(data.error) : new Error(data.error));
         }
         return;
       }

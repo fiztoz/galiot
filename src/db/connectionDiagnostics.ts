@@ -1,3 +1,4 @@
+import { ServerCapacityError } from '../s3/admission';
 import type { ConnectionRow } from '../db/client';
 import { diagnoseConnection, type ConnectionDiagnosis } from '../s3/connectionDiagnosis';
 
@@ -11,6 +12,7 @@ export async function classifyConnectionFailure(
     // The real error separates "never arrived" from a bucket that answered and
     // said no (403 AccessDenied, 404 NoSuchBucket, …).
     requestError: error instanceof Error ? error.message : String(error ?? ''),
+    requestFailureReason: error instanceof ServerCapacityError ? error.reason : undefined,
     endpoint: profile.endpoint,
     pathStyle: profile.path_style,
   });

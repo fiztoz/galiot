@@ -1011,12 +1011,30 @@ describe('multipart bookkeeping', () => {
   });
 });
 
-describe('media grant eviction', () => {
-  test('a full grant table evicts the grant closest to expiry, not a long share', () => {
+describe('allocation capacity', () => {
+  test('a full session table rejects a new session without evicting an active session', async () => {
     const store = new SessionStore();
-    const id = store.create(JSON.parse(sessionBody()));
-    const share = store.mintMedia(id, 'shared.txt', { ttlMs: 7 * 24 * 3600 * 1000 })!;
-    for (let i = 0; i < 600; i++) store.mintMedia(id, `preview-${i}.png`);
+    const retained = store.create(JSON.parse(sessionBody()));
+    for (let i = 1; i < 200; i++) store.create(JSON.parse(sessionBody()));
+    const response = await open({ expectedToken: GATE, sessions: store, lookup: LOOKUP });
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({ ok: false, reason: 'capacity' });
+    expect(store.use(retained)?.bucket).toBe('archive');
+  });
+
+  test('a full grant table rejects a new grant without revoking another session’s link', async () => {
+    const store = new SessionStore();
+    const victim = store.create(JSON.parse(sessionBody()));
+    const attacker = store.create(JSON.parse(sessionBody()));
+    const share = store.mintMedia(victim, 'shared.txt', { ttlMs: 60_000 })!;
+    for (let i = 0; i < 499; i++) {
+      store.mintMedia(attacker, `attacker-${i}.txt`, { ttlMs: 7 * 24 * 3600 * 1000 });
+    }
+    const response = await handleAppRequest(callRequest(attacker, {
+      op: 'share', key: 'overflow.txt', expiresIn: 7 * 24 * 3600,
+    }), { expectedToken: GATE, sessions: store });
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({ ok: false, reason: 'capacity' });
     expect(store.useMedia(share)?.key).toBe('shared.txt');
   });
 });
