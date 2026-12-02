@@ -1,7 +1,7 @@
 import { describe, expect, spyOn, test } from 'bun:test';
 import { PGlite } from '@electric-sql/pglite';
 import { pg_trgm } from '@electric-sql/pglite/contrib/pg_trgm';
-import { runMigrations } from '../db/migrations';
+import { runMigrations, SCHEMA_VERSION } from '../db/migrations';
 import type { AppDB, ConnectionRow } from '../db/client';
 import { vaultService } from '../vault/vaultService';
 import { createLink, deleteLink, EXPIRY_PRESETS, isExpired, isServerLink, purgeExpiredLinks,
@@ -17,7 +17,7 @@ async function seededDb(): Promise<PGlite> {
   await db.query(
     `INSERT INTO profiles
        (id, name, protocol, endpoint, region, bucket, path_style, encrypted_credentials, created_at, updated_at)
-     VALUES ($1, 'test', 's3', 'https://s3.example.com', 'us-east-1', 'bucket.example.com', false, $2, $3, $4)`,
+     VALUES ($1, 'test', 's3', 'https://s3.example.com', 'us-east-1', 'archive', false, $2, $3, $4)`,
     [PROFILE_ID, JSON.stringify({ ciphertext: 'abc', iv: 'def' }), now, now],
   );
   return db;
@@ -33,7 +33,7 @@ async function insertLink(db: PGlite, label: string, offsetMs: number): Promise<
   await db.query(
     `INSERT INTO presigned_history
        (id, profile_id, bucket, key, encrypted_url, link_type, permission, expires_at, created_at)
-     VALUES ($1, $2, 'bucket.example.com', $3, $4, 's3', 'read', $5, $6)`,
+     VALUES ($1, $2, 'archive', $3, $4, 's3', 'read', $5, $6)`,
     [
       crypto.randomUUID(),
       PROFILE_ID,
@@ -47,7 +47,13 @@ async function insertLink(db: PGlite, label: string, offsetMs: number): Promise<
 
 const HOUR = 3_600_000;
 
-test('v5 history drops its plaintext bearer while retaining nonsecret metadata', async () => {
+async function historyRelation(db: PGlite) {
+  return (await db.query<{ oid: string; dropped: number }>(`SELECT attrelid::text AS oid,
+    COUNT(*) FILTER (WHERE attisdropped)::int AS dropped FROM pg_attribute
+    WHERE attrelid = 'public.presigned_history'::regclass GROUP BY attrelid`)).rows[0]!;
+}
+
+test('v5 history is replaced with a clean relation containing only legacy metadata', async () => {
   const db = await seededDb();
   try {
     await db.exec(`DROP TABLE presigned_history;
@@ -63,21 +69,58 @@ test('v5 history drops its plaintext bearer while retaining nonsecret metadata',
       );
       UPDATE _meta SET value = '5' WHERE key = 'schema_version'`);
     const id = crypto.randomUUID();
-    const bearer = 'https://bucket.example.com/file-legacy.txt?X-Amz-Signature=legacy-secret';
+    const bearer = 'https://archive.s3.example.com/file-legacy.txt?X-Amz-Signature=legacy-fixture';
     await db.query(`INSERT INTO presigned_history (id, profile_id, bucket, key, url, permission, expires_at)
-      VALUES ($1, $2, 'bucket.example.com', 'file-legacy.txt', $3, 'read', NOW() + INTERVAL '1 hour')`,
+      VALUES ($1, $2, 'archive', 'file-legacy.txt', $3, 'read', NOW() + INTERVAL '1 hour')`,
     [id, PROFILE_ID, bearer]);
+    const before = await historyRelation(db);
     await runMigrations(db);
+    const after = await historyRelation(db);
+    expect(after.oid).not.toBe(before.oid);
+    expect(after.dropped).toBe(0);
     await runMigrations(db);
+    expect(await historyRelation(db)).toEqual(after);
     const rows = (await db.query<Record<string, unknown>>('SELECT * FROM presigned_history')).rows;
     expect(rows).toEqual([expect.objectContaining({
-      id, target_identity: null, bucket: 'bucket.example.com', key: 'file-legacy.txt',
+      id, profile_id: PROFILE_ID, target_identity: null, bucket: 'archive', key: 'file-legacy.txt',
       encrypted_url: null, link_type: 'legacy', permission: 'read',
     })]);
     expect(JSON.stringify(rows)).not.toContain(bearer);
     const columns = await db.query<{ column_name: string }>(`SELECT column_name FROM information_schema.columns
       WHERE table_schema = 'public' AND table_name = 'presigned_history'`);
     expect(columns.rows.map(row => row.column_name)).not.toContain('url');
+    await db.query('DELETE FROM profiles WHERE id = $1', [PROFILE_ID]);
+    expect((await db.query('SELECT id FROM presigned_history')).rows).toEqual([]);
+  } finally {
+    await db.close();
+  }
+});
+
+test('replaces v8 history with a dropped URL column without changing encrypted rows', async () => {
+  const db = await seededDb();
+  try {
+    await db.exec(`ALTER TABLE presigned_history ADD COLUMN url TEXT;
+      UPDATE _meta SET value = '8' WHERE key = 'schema_version'`);
+    await db.query(`INSERT INTO presigned_history
+      (id, profile_id, bucket, key, link_type, permission, expires_at, url)
+      VALUES ($1, $2, 'archive', 'file-legacy.txt', 'legacy', 'read', NOW() + INTERVAL '1 hour', $3)`,
+    [crypto.randomUUID(), PROFILE_ID, 'https://archive.s3.example.com/file-legacy.txt?signature=fixture']);
+    await db.exec('ALTER TABLE presigned_history DROP COLUMN url');
+    await insertLink(db, 'sealed', HOUR);
+    await db.query("UPDATE presigned_history SET target_identity = 'original-target' WHERE link_type = 's3'");
+    const before = await historyRelation(db);
+    const history = () => db.query('SELECT * FROM presigned_history ORDER BY id');
+    const { rows } = await history();
+    expect(before.dropped).toBe(1);
+
+    await runMigrations(db);
+
+    const after = await historyRelation(db);
+    expect(after.oid).not.toBe(before.oid);
+    expect(after.dropped).toBe(0);
+    expect((await history()).rows).toEqual(rows);
+    expect((await db.query("SELECT value FROM _meta WHERE key = 'schema_version'")).rows)
+      .toEqual([{ value: String(SCHEMA_VERSION) }]);
   } finally {
     await db.close();
   }

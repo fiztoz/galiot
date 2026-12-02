@@ -8,7 +8,7 @@ import schemaSql from './schema.sql?raw';
  * OPFS or IndexedDB and outlives every deploy, so an existing database has to be
  * upgraded in place — a fresh `schema.sql` only ever runs for a new vault.
  */
-export const SCHEMA_VERSION = 8;
+export const SCHEMA_VERSION = 9;
 
 /** The transaction handle PGlite hands the callback. */
 type Tx = Parameters<Parameters<PGlite['transaction']>[0]>[0];
@@ -63,6 +63,46 @@ async function migrateToV4(tx: Tx): Promise<void> {
   if (await columnExists(tx, 'profiles', 'network')) {
     await tx.exec(`UPDATE profiles SET network = 'server' WHERE network IS DISTINCT FROM 'server'`);
   }
+}
+
+/**
+ * Replace history instead of dropping its URL column in place: PostgreSQL can
+ * leave dropped-column bytes in existing tuples. A v8 review build may already
+ * have dropped the column, so retain its encrypted rows in the replacement.
+ * This replaces the live relation, not residual data in storage or backups.
+ */
+async function migrateHistory(tx: Tx): Promise<void> {
+  const hasUrl = await columnExists(tx, 'presigned_history', 'url');
+  if (!hasUrl) {
+    const dropped = await tx.query<{ exists: boolean }>(`SELECT EXISTS (
+      SELECT FROM pg_attribute
+      WHERE attrelid = 'public.presigned_history'::regclass AND attisdropped
+    )`);
+    if (!dropped.rows[0]?.exists) return;
+  }
+
+  // Match the fresh definition in schema.sql. None of the old plaintext URL
+  // values are selected or passed to JS; the vault is still locked here.
+  await tx.exec(`CREATE TABLE presigned_history_v9 (
+    id UUID PRIMARY KEY,
+    profile_id UUID NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+    target_identity TEXT,
+    bucket TEXT NOT NULL,
+    key TEXT NOT NULL,
+    encrypted_url JSONB,
+    link_type TEXT NOT NULL CHECK (link_type IN ('server', 's3', 'markdown', 'legacy')),
+    permission TEXT NOT NULL CHECK (permission IN ('read', 'write')),
+    expires_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CHECK ((link_type = 'legacy') = (encrypted_url IS NULL))
+  );
+  INSERT INTO presigned_history_v9
+    (id, profile_id, target_identity, bucket, key, encrypted_url, link_type, permission, expires_at, created_at)
+    SELECT id, profile_id, target_identity, bucket, key,
+      ${hasUrl ? "NULL, 'legacy'" : 'encrypted_url, link_type'}, permission, expires_at, created_at
+    FROM presigned_history;
+  DROP TABLE presigned_history;
+  ALTER TABLE presigned_history_v9 RENAME TO presigned_history;`);
 }
 
 /**
@@ -125,26 +165,11 @@ export async function runMigrations(db: PGlite): Promise<void> {
       await tx.exec('ALTER TABLE profiles ADD COLUMN IF NOT EXISTS verify_editor_writes BOOLEAN NOT NULL DEFAULT FALSE');
     }
 
-    if (current < 8 && await columnExists(tx, 'presigned_history', 'url')) {
-      await tx.exec(`ALTER TABLE presigned_history
-        ADD COLUMN IF NOT EXISTS encrypted_url JSONB,
-        ADD COLUMN IF NOT EXISTS link_type TEXT`);
-      // Migrations run before the vault is unlocked, so old bearer URLs cannot
-      // be re-encrypted here. Preserve their nonsecret context and remove the
-      // usable capability instead.
-      await tx.exec(`UPDATE presigned_history SET encrypted_url = NULL, link_type = 'legacy';
-        ALTER TABLE presigned_history DROP COLUMN url;
-        ALTER TABLE presigned_history ALTER COLUMN link_type SET NOT NULL;
-        ALTER TABLE presigned_history ADD CONSTRAINT presigned_history_link_type_check
-          CHECK (link_type IN ('server', 's3', 'markdown', 'legacy'));
-        ALTER TABLE presigned_history ADD CONSTRAINT presigned_history_encrypted_url_check
-          CHECK ((link_type = 'legacy') = (encrypted_url IS NULL))`);
-    }
+    if (current < 9) await migrateHistory(tx);
 
     if (current !== SCHEMA_VERSION) {
-      await tx.query(`UPDATE _meta SET value = $1 WHERE key = 'schema_version'`, [
-        String(SCHEMA_VERSION),
-      ]);
+      await tx.query(`INSERT INTO _meta (key, value) VALUES ('schema_version', $1)
+                      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`, [String(SCHEMA_VERSION)]);
     }
   });
 }

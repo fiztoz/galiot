@@ -286,6 +286,28 @@ at revocation, or at server restart. A presigned S3 link cannot be revoked; it
 stays valid until it expires, and the recipient must be able to reach the
 bucket.
 
+### Upgrading to encrypted link history
+
+**Before upgrading, close other Galiot tabs and revoke any outstanding server
+links you no longer want active from the old share dialog, or wait for them to
+expire.** This includes download, upload, and Markdown preview links. If you
+already upgraded, restarting the issuing Galiot server clears its in-memory
+shares. Direct S3 links are not revoked by Galiot or a server restart; let them
+expire, or invalidate the signing credentials at the storage provider if
+immediate cutoff is needed.
+
+The upgrade replaces the live history table. Old entries keep metadata such as
+object key and expiry, but no URL: they cannot be copied, opened, or used to
+revoke a grant. Forgetting an entry is not revocation, and the migration does
+not invalidate URLs that were already issued. Newly issued links are stored
+encrypted in the vault's local database.
+
+Replacing the table is **not secure erasure**. Older browser profiles, database
+backups or exports, storage snapshots, and residual database or browser storage
+may still contain the original URLs. Treat those copies as sensitive; protect
+or dispose of them under your retention policy. The migration cannot scrub
+those copies, and the URLs can remain usable until expiry or invalidation.
+
 ### Image previews
 
 Galiot streams images to the browser without transcoding. For named objects with generic S3 metadata, the preview recognizes PNG/APNG, JPEG (including JFIF), GIF, WebP, AVIF, BMP, ICO/CUR, SVG, TIFF, HEIC/HEIF, JPEG 2000 (`.jp2`) and JPEG XL (`.jxl`). Only image requests get this filename-based MIME fallback; downloading does not change the stored object or its metadata. Rendering still depends on the [browser's image decoders](https://developer.mozilla.org/en-US/docs/Web/Media/Guides/Formats/Image_types). If decoding fails, use **Download file** to open the original locally.

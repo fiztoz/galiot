@@ -57,6 +57,12 @@ export function ShareDialog({ db, target, currentIdentity, file, onClose }: Shar
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const trapRef = useFocusTrap<HTMLDivElement>();
 
+  useEffect(() => {
+    if (!copiedId) return;
+    const timer = setTimeout(() => setCopiedId(null), 1500);
+    return () => clearTimeout(timer);
+  }, [copiedId]);
+
   const links = useLiveQuery<PresignedRecord>(
     file
       ? `SELECT * FROM presigned_history WHERE profile_id = $1 AND target_identity = $2 AND key = $3
@@ -87,17 +93,25 @@ export function ShareDialog({ db, target, currentIdentity, file, onClose }: Shar
   }, [db, target, currentIdentity, file, permission, expirySeconds, via, maxBytes, sharePreview]);
 
   const handleCopy = useCallback(async (link: PresignedRecord) => {
+    setError(null);
+    setCopiedId(null);
     try {
-      const url = await revealLink(link);
-      try {
-        await navigator.clipboard.writeText(url);
-      } catch {
-        throw new Error('Clipboard unavailable in this context.');
+      const clipboard = navigator.clipboard;
+      if (typeof ClipboardItem === 'function' && typeof clipboard?.write === 'function') {
+        // Invoke write during the click; decrypt only the promised item data.
+        const content = revealLink(link).then(url => new Blob([url], { type: 'text/plain' }));
+        // The browser can reject the write before it consumes the promise.
+        void content.catch(() => {});
+        await clipboard.write([new ClipboardItem({ 'text/plain': content })]);
+      } else if (typeof clipboard?.writeText === 'function') {
+        await clipboard.writeText(await revealLink(link));
+      } else {
+        throw new Error('Clipboard API unavailable');
       }
       setCopiedId(link.id);
-      setTimeout(() => setCopiedId(null), 1500);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+    } catch {
+      // Do not display a browser error that could contain the bearer URL.
+      setError('Could not copy the link. Check clipboard permissions and try again, or use Open link.');
     }
   }, []);
 
@@ -290,7 +304,7 @@ export function ShareDialog({ db, target, currentIdentity, file, onClose }: Shar
           )}
 
           {error && (
-            <div className="flex items-start gap-2 p-2.5 text-xs rounded-lg border border-red-200 dark:border-red-900/50 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-400">
+            <div role="alert" className="flex items-start gap-2 p-2.5 text-xs rounded-lg border border-red-200 dark:border-red-900/50 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-400">
               <AlertTriangle size={14} className="flex-none mt-0.5" />
               <span className="break-words">{error}</span>
             </div>
@@ -323,6 +337,11 @@ export function ShareDialog({ db, target, currentIdentity, file, onClose }: Shar
                 </button>
               </div>
 
+              {rows.some(link => link.link_type === 'legacy') && (
+                <p className="mb-2 text-xs text-zinc-500 dark:text-zinc-400">
+                  Legacy entries no longer contain a URL. Forgetting them does not revoke the original links.
+                </p>
+              )}
               <ul className="space-y-1.5 max-h-56 overflow-y-auto">
                 {rows.map((link) => {
                   const expired = isExpired(link);

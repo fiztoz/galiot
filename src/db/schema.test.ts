@@ -70,7 +70,7 @@ describe('schema migrations', () => {
     expect(version.rows[0]?.value).toBe(String(SCHEMA_VERSION));
     // Pinned so bumping the schema is a deliberate, reviewed edit: a new version
     // needs a migration step for every vault already in the field.
-    expect(SCHEMA_VERSION).toBe(8);
+    expect(SCHEMA_VERSION).toBe(9);
 
     const tables = await db.query<{ table_name: string }>(
       `SELECT table_name FROM information_schema.tables
@@ -150,7 +150,7 @@ describe('schema migrations', () => {
     await db.close();
   });
 
-  test('the migration is safe to re-run and against a corrupt marker', async () => {
+  test('the migration is safe to re-run and repairs corrupt or missing markers', async () => {
     const db = await freshDb();
     await runMigrations(db);
     await runMigrations(db);
@@ -158,15 +158,19 @@ describe('schema migrations', () => {
     expect(await columnNames(db, 'profiles')).toContain('custom_headers');
 
     // A garbage marker must mean "oldest shape we know", not "skip everything".
-    await db.query(`UPDATE _meta SET value = 'not-a-number' WHERE key = 'schema_version'`);
-    await db.exec(`ALTER TABLE profiles DROP COLUMN custom_headers`);
-    await runMigrations(db);
-    expect(await columnNames(db, 'profiles')).toContain('custom_headers');
-
-    const version = await db.query<{ value: string }>(
-      `SELECT value FROM _meta WHERE key = 'schema_version'`,
-    );
-    expect(version.rows[0]?.value).toBe(String(SCHEMA_VERSION));
+    for (const markerChange of [
+      `UPDATE _meta SET value = 'not-a-number' WHERE key = 'schema_version'`,
+      `DELETE FROM _meta WHERE key = 'schema_version'`,
+    ]) {
+      await db.exec(markerChange);
+      await db.exec(`ALTER TABLE profiles DROP COLUMN custom_headers`);
+      await runMigrations(db);
+      expect(await columnNames(db, 'profiles')).toContain('custom_headers');
+      const version = await db.query<{ value: string }>(
+        `SELECT value FROM _meta WHERE key = 'schema_version'`,
+      );
+      expect(version.rows[0]?.value).toBe(String(SCHEMA_VERSION));
+    }
 
     await db.close();
   });
