@@ -1,5 +1,10 @@
 import { afterEach, expect, spyOn, test } from 'bun:test';
-import { RemoteS3 } from './remote';
+import { ServerCapacityError } from './admission';
+import { openServerSession, RemoteS3, RemoteS3Error } from './remote';
+
+const profile = { endpoint: 'https://s3.example.com', region: 'region', bucket: 'archive', pathStyle: true };
+const fixtureKeys = { accessKeyId: 'fixture', secretAccessKey: 'fixture' };
+const atCapacity = () => Response.json({ ok: false, reason: 'capacity', error: 'Server busy' }, { status: 503 });
 
 const fetchFixture = () => spyOn(globalThis, 'fetch');
 let transport: ReturnType<typeof fetchFixture> | undefined;
@@ -43,6 +48,18 @@ test('an S3 NoSuchKey 404 is not mistaken for an expired session', async () => {
   expect(await response.text()).toContain('NoSuchKey');
   expect(reopened).toBe(0);
   expect(urls).toHaveLength(1);
+});
+
+test('a capacity response survives reopening an expired session without replaying the S3 call', async () => {
+  const urls = stub(url => url === '/api/s3/sessions' ? atCapacity() : expired());
+  const s3 = new RemoteS3('old', undefined, () => openServerSession(profile, fixtureKeys, undefined));
+  await expect(s3.listObjects()).rejects.toBeInstanceOf(ServerCapacityError);
+  expect(urls).toEqual(['/api/s3/sessions/old/call', '/api/s3/sessions']);
+});
+
+test('an upstream 503 remains an S3 error, not local admission failure', async () => {
+  stub(() => Response.json({ ok: false, status: 503, code: 'SlowDown', error: 'Server busy' }, { status: 503 }));
+  await expect(new RemoteS3('live', undefined).listObjects()).rejects.toBeInstanceOf(RemoteS3Error);
 });
 
 test('a second expiry is reported instead of looping', async () => {

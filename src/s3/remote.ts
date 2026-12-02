@@ -3,6 +3,7 @@ import type { BucketSearchResult, DeleteResult, ListObjectsResult, ObjectMeta, P
 import { isStrongETag } from './clientHeaders';
 import { S3_ACCESS_TOKEN_HEADER, S3_PROXY_TOKEN_HEADER } from '../server/protocol';
 import { BRAND } from '../branding';
+import { ServerCapacityError } from './admission';
 
 /**
  * Browser-side client for the self-hosted S3 API.
@@ -83,7 +84,7 @@ export async function readEditorText(response: Response, maxBytes: number) {
 }
 
 async function readCall<T>(response: Response, operation: string): Promise<T> {
-  let body: { ok?: boolean; result?: T; error?: string; status?: number; code?: string } = {};
+  let body: { ok?: boolean; result?: T; error?: string; status?: number; code?: string; reason?: unknown } = {};
   try {
     body = (await response.json()) as typeof body;
   } catch {
@@ -91,6 +92,7 @@ async function readCall<T>(response: Response, operation: string): Promise<T> {
   }
   if (!response.ok || body.ok === false) {
     const message = body.error || response.statusText || `The ${BRAND.name} server rejected the request.`;
+    if (response.status === 503 && body.reason === 'capacity') throw new ServerCapacityError(message);
     if (typeof body.status === 'number') {
       throw new RemoteS3Error(operation, body.status, body.code || `HTTP ${body.status}`, message);
     }

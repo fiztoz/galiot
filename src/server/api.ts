@@ -18,7 +18,7 @@ import {
   S3_HEALTH_PATH,
   S3_PROXY_TOKEN_HEADER,
 } from './protocol.ts';
-import { SessionStore, type SessionView } from './sessions.ts';
+import { SessionStore, SessionStoreCapacityError, type SessionView } from './sessions.ts';
 import {
   BlockedProxyTargetError,
   DEFAULT_PROXY_TARGET_POLICY,
@@ -917,6 +917,7 @@ export async function handleAppRequest(request: Request, options: AppApiOptions)
     return json({ ok: false, error: 'not found' }, 404);
   } catch (err) {
     if (err instanceof BlockedProxyTargetError) return json({ ok: false, error: err.message, reason: 'bad-target' }, 400);
+    if (err instanceof SessionStoreCapacityError) return json({ ok: false, error: err.message, reason: 'capacity' }, 503);
     if (err instanceof SyntaxError) return json({ ok: false, error: 'Request body is not JSON.' }, 400);
     if (err instanceof BadRequestError) return json({ ok: false, error: err.message }, 400);
     const message = err instanceof Error ? err.message : String(err);
