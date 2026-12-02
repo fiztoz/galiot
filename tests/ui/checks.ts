@@ -98,10 +98,11 @@ start.onclick = async () => {
       await until('first filtered image fallback missing', () => q('a[download="sample-broken.jpg"]'));
       assert(doc.activeElement?.getAttribute('aria-label') === 'sample-broken.jpg', 'opened image did not receive keyboard focus');
       assert(by<HTMLButtonElement>('Previous image')?.disabled, 'navigation includes an image hidden by the filter');
-      by('Next image')!.click(); await until('next did not show SVG', () => decoded('sample-logo.svg'));
+      press(doc.activeElement!, 'ArrowRight');
+      await until('first right arrow did not open SVG without a focus click', () => decoded('sample-logo.svg'));
       const panel = q('[role="dialog"][aria-label="sample-logo.svg"]')!;
       assert(doc.activeElement === panel, 'navigation lost keyboard focus');
-      press(panel, 'ArrowRight'); await until('right arrow did not show JPEG', () => decoded('sample-photo.jpg'));
+      by('Next image')!.click(); await until('next button did not show JPEG', () => decoded('sample-photo.jpg'));
       press(doc.activeElement!, 'ArrowLeft'); await until('left arrow did not return to SVG', () => decoded('sample-logo.svg'));
       assert(selected().join(',') === 'sample-logo.svg', 'table selection and preview diverged');
       by('Close editor')!.click(); by('Clear search')!.click();
