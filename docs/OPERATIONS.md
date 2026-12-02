@@ -25,12 +25,32 @@ server and license. [Docker build contexts](https://docs.docker.com/build/concep
 · [Multi-stage builds](https://docs.docker.com/build/building/multi-stage/)
 
 Prebuilt images are published to GHCR on version tags
-(`ghcr.io/fiztoz/galiot`). An example compose file lives at
-`deploy/compose.example.yml`:
+(`ghcr.io/fiztoz/galiot`). Select a release version, inspect its manifest, and
+compare the displayed digest with the digest for that package version in GHCR:
 
 ```bash
-GALIOT_GATE=$(openssl rand -hex 24) docker compose -f deploy/compose.example.yml up -d
+export GALIOT_VERSION='0.5.0' # replace with the release you selected
+docker buildx imagetools inspect "ghcr.io/fiztoz/galiot:${GALIOT_VERSION}"
 ```
+
+Record the reviewed `sha256:...` manifest digest in deployment configuration;
+do not resolve `latest` during startup. The example Compose file requires the
+digest and has no mutable fallback:
+
+```bash
+export GALIOT_IMAGE_DIGEST='sha256:replace-with-the-reviewed-64-hex-digest'
+export GALIOT_GATE="$(openssl rand -hex 24)"
+docker compose -f deploy/compose.example.yml config --images
+docker compose -f deploy/compose.example.yml up -d
+```
+
+Keep the reviewed digest with the deployment configuration and review each
+digest change with its release update. Docker documents both
+[manifest inspection](https://docs.docker.com/reference/cli/docker/buildx/imagetools/inspect/)
+and [digest-pinned image references](https://docs.docker.com/dhi/core-concepts/digests/);
+Compose's [required-value interpolation](https://docs.docker.com/compose/how-tos/environment-variables/variable-interpolation/#required-value)
+stops before pulling when `GALIOT_IMAGE_DIGEST` is absent. To build reviewed
+source locally instead, replace the Compose `image` entry with `build: ..`.
 
 There is no server-side state and no volume: credentials live in each user's
 browser vault; server sessions are memory-only.
@@ -269,6 +289,8 @@ bucket.
 ### Image previews
 
 Galiot streams images to the browser without transcoding. For named objects with generic S3 metadata, the preview recognizes PNG/APNG, JPEG (including JFIF), GIF, WebP, AVIF, BMP, ICO/CUR, SVG, TIFF, HEIC/HEIF, JPEG 2000 (`.jp2`) and JPEG XL (`.jxl`). Only image requests get this filename-based MIME fallback; downloading does not change the stored object or its metadata. Rendering still depends on the [browser's image decoders](https://developer.mozilla.org/en-US/docs/Web/Media/Guides/Formats/Image_types). If decoding fails, use **Download file** to open the original locally.
+
+Use **Previous image** / **Next image** or the left/right arrow keys in the preview to browse recognized images in the current Explorer results. Navigation follows the table order, skips non-images, and stops at either end. Other objects are not fetched in advance.
 
 ### Share a rendered Markdown file
 
