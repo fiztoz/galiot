@@ -1,12 +1,12 @@
 import type { AppDB, ConnectionRow } from './client';
 import { upsertListingRows } from './listingRows';
+import { isValidListingToken } from '../s3/listingToken';
 import type { EncryptedPayload } from '../vault/crypto';
 import type { S3ProfileConfig } from '../vault/protocol';
 import { vaultService } from '../vault/vaultService';
 import { parseStoredHeaders } from '../s3/customHeaders';
 import type { ListObjectsResult } from '../s3/client';
 import { parseNetwork } from '../server/network';
-import { upsertListingRows } from './listingRows';
 import { getProxyToken } from '../server/session';
 
 /** Safety cap: 20 pages × 1000 keys = 20 000 entries per folder view. */
@@ -43,8 +43,9 @@ export async function listingCredentials(db: Pick<AppDB, 'query'>, profile: Conn
   const { rows } = await db.query<{ encrypted_credentials: EncryptedPayload | string; custom_headers: unknown; verify_editor_writes?: boolean }>(
     `SELECT encrypted_credentials, custom_headers, verify_editor_writes FROM profiles
       WHERE id = $1 AND bucket = $2 AND endpoint = $3 AND region = $4 AND path_style = $5
-        AND date_trunc('milliseconds', updated_at) = $6`,
-    [profile.id, profile.bucket, profile.endpoint, profile.region, profile.path_style, new Date(profile.updated_at).toISOString()],
+        AND date_trunc('milliseconds', updated_at) = $6
+        AND ($7::text IS NULL OR xmin::text = $7)`,
+    [profile.id, profile.bucket, profile.endpoint, profile.region, profile.path_style, new Date(profile.updated_at).toISOString(), profile.profile_revision ?? null],
   );
   const row = rows[0];
   if (!row || (row.verify_editor_writes === true) !== (profile.verify_editor_writes === true) ||
@@ -142,6 +143,9 @@ async function fetchListingPage(db: AppDB, profile: ConnectionRow, prefix: strin
   if (start.done) return start.done;
   const { previous, generation, sealed, revision } = start;
   const history = previous?.cursors ?? [];
+  if (previous && !isValidListingToken(history.at(-1))) {
+    throw new Error('Invalid listing continuation token. Refresh the listing.');
+  }
   let page: ListObjectsResult;
   try {
     page = await vaultService.call('s3.list', {
@@ -157,7 +161,7 @@ async function fetchListingPage(db: AppDB, profile: ConnectionRow, prefix: strin
   signal?.throwIfAborted();
   const count = (previous?.page_count ?? 0) + 1;
   const next = page.nextContinuationToken;
-  const malformed = page.isTruncated && (!next || next.includes('\u0000') || history.includes(next));
+  const malformed = page.isTruncated && (!isValidListingToken(next) || history.includes(next));
   const capped = page.isTruncated && (malformed || count === MAX_LIST_PAGES);
   const more = page.isTruncated && !capped;
   const cursors = more && next ? [...history, next] : [];
@@ -183,7 +187,15 @@ async function fetchListingPage(db: AppDB, profile: ConnectionRow, prefix: strin
            WHERE listing_pages.generation < EXCLUDED.generation RETURNING 1`,
           [...scope, generation, count, cursors, more, capped, malformed, revision],
         );
-    if (!claimed.rows.length) throw new Error('Another request updated this listing. Use the current listing.');
+    if (!claimed.rows.length) {
+      if (!previous) throw new Error('Another request updated this listing. Use the current listing.');
+      const { rows } = await tx.query<PageState>(
+        `SELECT generation::text, profile_revision, page_count, cursors, has_more, capped FROM listing_pages WHERE ${scopeSQL}`, scope,
+      );
+      const current = rows[0];
+      if (!current || current.profile_revision !== revision) throw new Error('Listing changed. Refresh before loading more.');
+      return { total: await listingTotal(tx, scope), truncated: current.has_more || current.capped };
+    }
     if (!previous) await tx.query(`DELETE FROM objects_cache WHERE ${scopeSQL}`, scope);
     await upsertListingRows(tx, profile.id, profile.bucket, prefix, page, signal);
     const total = await listingTotal(tx, scope);

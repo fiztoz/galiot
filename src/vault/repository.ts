@@ -441,10 +441,10 @@ export async function insertSealedConnections(
 }
 
 /** Loads the sealed credentials blob for a connection (worker-only decryption). */
-export async function getSealedCredentials(db: AppDB, id: string): Promise<EncryptedPayload> {
+export async function getSealedCredentials(db: AppDB, id: string, profileRevision?: string): Promise<EncryptedPayload> {
   const res = await db.query<{ encrypted_credentials: unknown }>(
-    `SELECT encrypted_credentials FROM profiles WHERE id = $1`,
-    [id],
+    `SELECT encrypted_credentials FROM profiles WHERE id = $1 AND ($2::text IS NULL OR xmin::text = $2)`,
+    [id, profileRevision ?? null],
   );
 
   const raw = res.rows[0]?.encrypted_credentials;

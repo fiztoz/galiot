@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useLiveQuery } from '@electric-sql/pglite-react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
@@ -118,6 +118,26 @@ interface ExplorerProps {
 type ViewMode = 'list' | 'grid';
 type BusyAction = 'delete' | 'download' | 'stats' | null;
 
+type ProfileSnapshot = ConnectionRow & { profile_revision: string };
+type DraftSnapshot = { profile: ProfileSnapshot; prefix: string };
+interface DeleteSnapshot {
+  profile: ProfileSnapshot;
+  keys: string[];
+  sizes: ReadonlyMap<string, number>;
+}
+interface ListingPosition {
+  generation: string;
+  page_count: number;
+}
+interface ListingPage extends ListingPosition {
+  has_more: boolean;
+  capped: boolean;
+  malformed: boolean;
+}
+const samePage = (a: ListingPosition | null, b: ListingPosition | null) =>
+  a !== null && b !== null && a.generation === b.generation && a.page_count === b.page_count;
+const CONNECTION_CHANGED = 'This connection changed. Select the objects again using the current settings.';
+
 function lastSegment(key: string): string {
   const trimmed = key.endsWith('/') ? key.slice(0, -1) : key;
   const slash = trimmed.lastIndexOf('/');
@@ -143,19 +163,37 @@ export function Explorer(props: ExplorerProps) {
   const [filters, setFilters] = useState<FilterPanelState>(EMPTY_FILTER_PANEL);
   const [viewMode, setViewMode] = useState<ViewMode>('list');
   const [showLocal, setShowLocal] = useState(false);
-  // Replace the folder-scoped state before rendering a new listing.
-  return <FolderWorkspace key={JSON.stringify([props.profile.id, props.profile.bucket, prefix])}
-    {...props} prefix={prefix} navigateTo={props.onNavigate ?? setPrefix}
+  const [guardedDraft, setGuardedDraft] = useState<DraftSnapshot | null>(null);
+  // The parent's profile projection omits credentials. Observe the database row
+  // version here as well, so even a same-millisecond credential edit invalidates
+  // this workspace. Read the visible settings in that same snapshot.
+  const profile = useLiveQuery<ProfileSnapshot>(
+    `SELECT xmin::text AS profile_revision, id, name, protocol, endpoint, region, bucket, path_style,
+            network, storage_class, custom_headers, verify_editor_writes, created_at, updated_at
+       FROM profiles WHERE id = $1`, [props.profile.id],
+  )?.rows[0];
+  // Keep the same editor mounted through peer edits while it has a draft or
+  // an upload in flight. Its pinned profile revision also binds credential lookup.
+  const pinned = guardedDraft?.profile.id === props.profile.id && guardedDraft.prefix === prefix
+    ? guardedDraft.profile : null;
+  const workspaceProfile = pinned ?? profile;
+  if (!workspaceProfile || workspaceProfile.id !== props.profile.id) return null;
+  return <FolderWorkspace key={JSON.stringify([workspaceProfile.id, workspaceProfile.profile_revision, prefix])}
+    {...props} profile={workspaceProfile} prefix={prefix} navigateTo={props.onNavigate ?? setPrefix}
+    staleProfile={workspaceProfile.profile_revision !== profile?.profile_revision} setGuardedDraft={setGuardedDraft}
     filters={filters} setFilters={setFilters} viewMode={viewMode} setViewMode={setViewMode}
     showLocal={showLocal} setShowLocal={setShowLocal} />;
 }
 
 function FolderWorkspace({
-  db, profile, onBack, prefix, pathname, navigateTo, onEditorDirtyChange, navigationPending,
-  filters, setFilters, viewMode, setViewMode, showLocal, setShowLocal,
-}: ExplorerProps & {
+  db, profile: profileSnapshot, onBack, prefix, pathname, navigateTo, onEditorDirtyChange, navigationPending,
+  staleProfile, setGuardedDraft, filters, setFilters, viewMode, setViewMode, showLocal, setShowLocal,
+}: Omit<ExplorerProps, 'profile'> & {
+  profile: ProfileSnapshot;
   prefix: string;
   navigateTo: (prefix: string) => void;
+  staleProfile: boolean;
+  setGuardedDraft: (value: DraftSnapshot | null) => void;
   filters: FilterPanelState;
   setFilters: (value: FilterPanelState) => void;
   viewMode: ViewMode;
@@ -163,16 +201,20 @@ function FolderWorkspace({
   showLocal: boolean;
   setShowLocal: React.Dispatch<React.SetStateAction<boolean>>;
 }) {
+  // This workspace is keyed by profile revision. Keep the reference stable
+  // as well: reloading the EditorPanel's profile would reset its document.
+  const [profile] = useState(profileSnapshot);
   const [search, setSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [loading, setLoading] = useState(true);
-  const [loadingNext, setLoadingNext] = useState(false);
-  const [nextError, setNextError] = useState<string | null>(null);
-  const nextRequestRef = useRef<AbortController | null>(null);
+  const [loadingPage, setLoadingPage] = useState<ListingPosition | null>(null);
+  const [failedPage, setFailedPage] = useState<(ListingPosition & { message: string }) | null>(null);
+  const nextRequestRef = useRef<{ page: ListingPosition; controller: AbortController } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set());
-  /** Keys snapshotted when Delete was pressed; the dialog confirms exactly these. */
-  const [deleteSelection, setDeleteSelection] = useState<string[] | null>(null);
+  /** The dialog plans and confirms only this selection, with its original profile. */
+  const [deleteSelection, setDeleteSelection] = useState<DeleteSnapshot | null>(null);
+  const deletionRef = useRef<{ snapshot: DeleteSnapshot; plan?: DeletionPlan } | null>(null);
   const [busyAction, setBusyAction] = useState<BusyAction>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
@@ -209,14 +251,43 @@ function FolderWorkspace({
   const folderInputRef = useRef<HTMLInputElement>(null);
   const breadcrumbNavRef = useRef<HTMLElement>(null);
 
-  // Primitive profile values — `profile` identity changes with every live
-  // query refresh; depending on primitives avoids reload loops.
   const { id: profileId, bucket, endpoint, region, path_style: pathStyle } = profile;
-  const profileRevision = new Date(profile.updated_at).getTime();
-  const listingPage = useLiveQuery<{ has_more: boolean; capped: boolean }>(
-    'SELECT has_more, capped FROM listing_pages WHERE profile_id = $1 AND bucket = $2 AND prefix = $3',
-    [profileId, bucket, prefix],
-  )?.rows[0];
+  const profileRevision = profile.profile_revision;
+  const activeWorkspace = useRef(false);
+  useLayoutEffect(() => {
+    activeWorkspace.current = !staleProfile;
+    return () => { activeWorkspace.current = false; };
+  }, [staleProfile]);
+  const draftSnapshot = useMemo(() => ({ profile, prefix }), [profile, prefix]);
+  const handleEditorDirtyChange = useCallback((guarded: boolean) => {
+    setGuardedDraft(guarded ? draftSnapshot : null);
+    onEditorDirtyChange?.(guarded);
+  }, [draftSnapshot, setGuardedDraft, onEditorDirtyChange]);
+
+  const assertCurrentProfile = useCallback(async () => {
+    if (!activeWorkspace.current) throw new Error(CONNECTION_CHANGED);
+    const result = await db.query('SELECT 1 FROM profiles WHERE id = $1 AND xmin::text = $2', [profileId, profileRevision]);
+    if (!activeWorkspace.current || !result.rows.length) throw new Error(CONNECTION_CHANGED);
+  }, [db, profileId, profileRevision]);
+
+  const listingPage = useLiveQuery<ListingPage>(
+    `SELECT generation::text, page_count, has_more, capped, malformed FROM listing_pages
+      WHERE profile_id = $1 AND bucket = $2 AND prefix = $3 AND profile_revision = $4`,
+    [profileId, bucket, prefix, profileRevision],
+  )?.rows[0] ?? null;
+  const appendPage = listingPage?.has_more && !listingPage.capped && !listingPage.malformed ? listingPage : null;
+  const loadingNext = samePage(appendPage, loadingPage);
+  const nextError = failedPage && samePage(appendPage, failedPage) ? failedPage.message : null;
+
+  useEffect(() => {
+    const pending = nextRequestRef.current;
+    if (pending && !samePage(appendPage, pending.page)) {
+      pending.controller.abort();
+      nextRequestRef.current = null;
+      setLoadingPage(null);
+    }
+    if (failedPage && !samePage(appendPage, failedPage)) setFailedPage(null);
+  }, [appendPage, failedPage]);
 
   useEffect(() => {
     const nav = breadcrumbNavRef.current;
@@ -230,12 +301,13 @@ function FolderWorkspace({
 
   // Network refresh of the current folder (also runs on first mount).
   useEffect(() => {
+    if (staleProfile) return;
     const controller = new AbortController();
     let cancelled = false;
-    nextRequestRef.current?.abort();
+    nextRequestRef.current?.controller.abort();
     nextRequestRef.current = null;
-    setLoadingNext(false);
-    setNextError(null);
+    setLoadingPage(null);
+    setFailedPage(null);
     setLoading(true);
     setError(null);
 
@@ -262,11 +334,11 @@ function FolderWorkspace({
     return () => {
       cancelled = true;
       controller.abort();
-      nextRequestRef.current?.abort();
+      nextRequestRef.current?.controller.abort();
       nextRequestRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [db, profileId, bucket, endpoint, region, pathStyle, prefix, profileRevision, reloadNonce]);
+  }, [db, profileId, bucket, endpoint, region, pathStyle, prefix, profileRevision, reloadNonce, staleProfile]);
 
   // Track list width for the responsive grid layout.
   useEffect(() => {
@@ -295,10 +367,19 @@ function FolderWorkspace({
     [debouncedSearch, filters],
   );
 
-  const listSql = useMemo(
-    () => buildObjectQuery({ profileId, bucket, prefix, filters: objectFilters }),
-    [profileId, bucket, prefix, objectFilters],
-  );
+  const listSql = useMemo(() => {
+    const { query, params } = buildObjectQuery({ profileId, bucket, prefix, filters: objectFilters });
+    // Sensitive profile edits purge the cache atomically. Keep rows from
+    // legacy caches and folder stats, even without listing page metadata.
+    return {
+      query: `WITH objects_cache AS (
+        SELECT o.* FROM public.objects_cache o WHERE EXISTS (
+          SELECT 1 FROM profiles WHERE id = $1 AND xmin::text = $${params.length + 1}
+        )
+      ) ${query}`,
+      params: [...params, profileRevision],
+    };
+  }, [profileId, bucket, prefix, objectFilters, profileRevision]);
   const liveRows = useLiveQuery<ObjectRow>(listSql.query, listSql.params);
   const rows = liveRows?.rows ?? [];
   // Follow the same filtered SQL result and order as the table, not just
@@ -366,15 +447,29 @@ function FolderWorkspace({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [viewMode, gridColumns, rows.length]);
 
+  const closeDelete = useCallback(() => {
+    deletionRef.current = null;
+    setDeleteSelection(null);
+  }, []);
+
   // A changed search invalidates selection even within the same folder.
   useEffect(() => {
     setSelected(current => current.size ? new Set() : current);
     anchorKeyRef.current = null;
     lassoOriginRef.current = null;
     setLasso(null);
-    setDeleteSelection(null);
+    closeDelete();
     setNotice(null);
-  }, [debouncedSearch]);
+  }, [debouncedSearch, closeDelete]);
+
+  // A refresh replaces the loaded pages, including a refresh from another tab.
+  // Drop implicit selection, but leave an already reviewed delete plan alone.
+  useLayoutEffect(() => {
+    setSelected(current => current.size ? new Set() : current);
+    anchorKeyRef.current = null;
+    lassoOriginRef.current = null;
+    setLasso(null);
+  }, [listingPage?.generation]);
 
   const handleRowClick = useCallback(
     (event: React.MouseEvent, row: ObjectRow, index: number) => {
@@ -428,6 +523,7 @@ function FolderWorkspace({
           return;
         }
         for (const file of files) {
+          await assertCurrentProfile();
           await transferManager.enqueueDownload(profile, file.key, file.size, { kind: 'staged' }, file.name);
         }
         setNotice(
@@ -467,29 +563,34 @@ function FolderWorkspace({
   );
 
   const handleRefresh = useCallback(() => {
-    nextRequestRef.current?.abort();
+    nextRequestRef.current?.controller.abort();
     nextRequestRef.current = null;
-    setLoadingNext(false);
+    setLoadingPage(null);
+    setFailedPage(null);
     setReloadNonce((n) => n + 1);
   }, []);
 
   const handleLoadMore = useCallback(() => {
-    if (loading || nextRequestRef.current || !listingPage?.has_more || listingPage.capped) return;
+    if (loading || !appendPage || samePage(nextRequestRef.current?.page ?? null, appendPage)) return;
+    nextRequestRef.current?.controller.abort();
     const controller = new AbortController();
-    nextRequestRef.current = controller;
-    setLoadingNext(true);
-    setNextError(null);
+    const request = { page: appendPage, controller };
+    nextRequestRef.current = request;
+    setLoadingPage(appendPage);
+    setFailedPage(null);
     void loadNextListingPage(db, profile, prefix, controller.signal)
       .catch((err: unknown) => {
-        if (!controller.signal.aborted) setNextError(err instanceof Error ? err.message : String(err));
+        if (!controller.signal.aborted) {
+          setFailedPage({ ...appendPage, message: err instanceof Error ? err.message : String(err) });
+        }
       })
       .finally(() => {
-        if (nextRequestRef.current === controller) {
+        if (nextRequestRef.current === request) {
           nextRequestRef.current = null;
-          setLoadingNext(false);
+          setLoadingPage(null);
         }
       });
-  }, [db, profile, prefix, loading, listingPage]);
+  }, [db, profile, prefix, loading, appendPage]);
 
   /** Arrow-key selection over the visible rows; shift extends from the anchor. */
   const moveSelection = useCallback(
@@ -568,12 +669,14 @@ function FolderWorkspace({
   const runObjectAction = useCallback(
     async (value: string) => {
       if (!action) return;
+      await assertCurrentProfile();
       const sealed = await listingCredentials(db, profile);
       const config = profileConfig(profile);
       const credentials = { sealed };
       if (action.kind === 'folder') {
         const name = value.trim().replace(/\/+$/, '');
         if (!name || name.includes('/')) throw new Error('A folder name cannot contain /.');
+        await assertCurrentProfile();
         await vaultService.call('s3.createFolder', { profile: config, credentials, key: `${prefix}${name}/` });
       } else if (action.row) {
         if (!action.row.is_dir) await assertNotLocked(action.row.key);
@@ -581,6 +684,7 @@ function FolderWorkspace({
         if (!dest) throw new Error('Enter a destination key.');
         if (action.row.is_dir && !dest.endsWith('/')) dest += '/';
         if (dest === action.row.key) throw new Error('Destination is the same as the source.');
+        await assertCurrentProfile();
         await vaultService.call('s3.copy', { profile: config, credentials, sourceKey: action.row.key, destKey: dest });
         setNotice('Copy complete. Originals were retained. Review the copy and each original before deleting anything; automatic deletion is not available.');
       }
@@ -597,6 +701,7 @@ function FolderWorkspace({
     async (files: File[], relativePaths?: string[]) => {
       if (files.length === 0) return;
       try {
+        await assertCurrentProfile();
         const ids = await transferManager.enqueueUploads(profile, prefix, files, {
           relativePaths: relativePaths?.map((path) => uploadKey('', path)),
         });
@@ -648,21 +753,32 @@ function FolderWorkspace({
     [profileId, bucket, prefix, handleRefresh],
   );
 
-  const planSelectedDeletion = useCallback(() => {
-    const keys = deleteSelection ?? [];
-    const sizes = new Map(rows.filter(row => !row.is_dir).map(row => [row.key, Number(row.size)]));
-    return planDeletion(db, profile, keys, sizes);
-    // The snapshot, not the live rows, decides what is planned.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [db, profile, deleteSelection]);
+  const planSelectedDeletion = useCallback(async () => {
+    const pending = deletionRef.current;
+    if (!deleteSelection || pending?.snapshot !== deleteSelection) throw new Error(CONNECTION_CHANGED);
+    await assertCurrentProfile();
+    const plan = await planDeletion(db, deleteSelection.profile, deleteSelection.keys, deleteSelection.sizes);
+    await assertCurrentProfile();
+    if (deletionRef.current !== pending) throw new Error(CONNECTION_CHANGED);
+    pending.plan = plan;
+    return plan;
+  }, [db, deleteSelection, assertCurrentProfile]);
 
   const handleDelete = useCallback(async (plan: DeletionPlan) => {
+    const pending = deletionRef.current;
+    if (!deleteSelection || pending?.snapshot !== deleteSelection || pending.plan !== plan) {
+      throw new Error(CONNECTION_CHANGED);
+    }
     setBusyAction('delete');
     setError(null);
     try {
+      await assertCurrentProfile();
       const files = plan.keys.filter(key => !key.endsWith('/'));
-      if (plan.folders.length === 0 && files.length === 1) await assertNotLocked(files[0] ?? '');
-      const result = await deleteKeys(db, profile, plan.keys);
+      if (plan.folders.length === 0 && files[0] && files.length === 1) await assertNotLocked(files[0]);
+      await assertCurrentProfile();
+      if (deletionRef.current !== pending) throw new Error(CONNECTION_CHANGED);
+      const result = await deleteKeys(db, deleteSelection.profile, plan.keys);
+      if (!activeWorkspace.current) return;
       // Cached subfolder rows only go once nothing under that folder failed.
       for (const folder of plan.folders) {
         if (!result.errors.some(e => e.key.startsWith(folder))) await forgetCachedFolder(db, profile, folder);
@@ -677,12 +793,11 @@ function FolderWorkspace({
       }
       setSelected(new Set());
       anchorKeyRef.current = null;
-      setDeleteSelection(null);
+      if (deletionRef.current === pending) closeDelete();
     } finally {
       setBusyAction(null);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [db, profile]);
+  }, [db, deleteSelection, assertCurrentProfile, assertNotLocked, closeDelete]);
 
   const handleCopyUri = useCallback(async () => {
     const uriList = [...selected].map((key) => `s3://${bucket}/${key}`).join('\n');
@@ -872,10 +987,11 @@ function FolderWorkspace({
           size: r.size,
           is_dir: r.is_dir,
           storage_class: r.storage_class,
+          source: [profileId, profileRevision],
         })),
       );
     },
-    [selected, selectedRows],
+    [selected, selectedRows, profileId, profileRevision],
   );
 
   /** Queues the expanded download set once any overwrite prompt is settled. */
@@ -887,6 +1003,7 @@ function FolderWorkspace({
       archived: number,
     ) => {
       for (const file of files) {
+        await assertCurrentProfile();
         await transferManager.enqueueDownload(
           profile,
           file.key,
@@ -908,7 +1025,11 @@ function FolderWorkspace({
 
   /** Saves dropped remote objects into the mounted local folder. */
   const handleDownloadToLocal = useCallback(
-    async (items: RemoteDropItem[], handle: FileSystemDirectoryHandle | null) => {
+    async (items: (RemoteDropItem & { source?: string[] })[], handle: FileSystemDirectoryHandle | null) => {
+      if (items.some(({ source }) => source?.[0] !== profileId || source?.[1] !== profileRevision)) {
+        setError(CONNECTION_CHANGED);
+        return;
+      }
       if (!handle) {
         setError('Mount a folder with write access before saving files locally.');
         return;
@@ -928,6 +1049,7 @@ function FolderWorkspace({
             storageClass: item.storage_class ?? null,
           })),
         );
+        await assertCurrentProfile();
         for (const directory of directories) await localFolder(handle, directory, true);
         const collisions = new Set<string>();
         const names = new Set<string>();
@@ -957,7 +1079,7 @@ function FolderWorkspace({
   return (
     <>
     <div className="flex-1 min-h-0 min-w-0 flex" inert={navigationPending}>
-      {showLocal && (
+      {showLocal && !staleProfile && (
         <LocalPane
           onDownloadToLocal={(items, handle) => void handleDownloadToLocal(items, handle)}
           onError={(message) => setError(message)}
@@ -965,7 +1087,7 @@ function FolderWorkspace({
       )}
 
       <div className="flex flex-1 min-w-0 min-h-0">
-      <div className="@container/explorer flex-1 min-w-0 flex flex-col">
+      <div className="@container/explorer flex-1 min-w-0 flex flex-col" inert={staleProfile}>
       {/* Toolbar */}
       <div className="flex-none border-b border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">
         <div className="px-3 py-1.5 flex items-center gap-1 @min-[40rem]/explorer:gap-2 border-b border-zinc-100 dark:border-zinc-800/70">
@@ -1070,7 +1192,7 @@ function FolderWorkspace({
           </button>
         </div>
 
-        <div className="px-3 py-2 flex flex-wrap items-center gap-2">
+        <div className="relative px-3 py-2 flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
@@ -1234,6 +1356,21 @@ function FolderWorkspace({
           >
             <X size={12} />
           </button>
+        </div>
+      )}
+
+      {(appendPage || listingPage?.capped || listingPage?.malformed) && (
+        <div className="flex flex-none min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-zinc-200 dark:border-zinc-800 px-3 py-2 text-xs text-zinc-600 dark:text-zinc-300" aria-live="polite">
+          <span>{listingPage?.malformed ? 'Listing incomplete: the provider returned an invalid continuation token.'
+            : listingPage?.capped ? 'Listing incomplete: listing limit reached.' : 'Folder listing is incomplete.'}</span>
+          {appendPage && (
+            <button type="button" aria-label="Load more objects" onClick={handleLoadMore}
+              disabled={loading || loadingNext}
+              className="shrink-0 rounded-lg px-3 py-1.5 font-medium text-teal-700 dark:text-teal-400 border border-teal-600 disabled:opacity-50">
+              {loadingNext ? 'Loading more…' : nextError ? 'Retry loading more' : 'Load more'}
+            </button>
+          )}
+          {nextError && <span className="w-full break-words" role="alert">Could not load more: {nextError}</span>}
         </div>
       )}
 
@@ -1680,8 +1817,15 @@ function FolderWorkspace({
 
           <button
             type="button"
-            onClick={() => setDeleteSelection([...selected])}
-            disabled={busyAction !== null}
+            onClick={() => {
+              if (!selectedRows.length) return;
+              const snapshot = { profile, keys: selectedRows.map(row => row.key), sizes: new Map(
+                selectedRows.filter(row => !row.is_dir).map(row => [row.key, Number(row.size)]),
+              ) };
+              deletionRef.current = { snapshot };
+              setDeleteSelection(snapshot);
+            }}
+            disabled={busyAction !== null || selectedRows.length === 0}
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md font-medium transition-colors disabled:opacity-50 bg-white dark:bg-zinc-900 border border-red-200 dark:border-red-900 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40"
           >
             {busyAction === 'delete' ? (
@@ -1700,20 +1844,6 @@ function FolderWorkspace({
           >
             <X size={13} />
           </button>
-        </div>
-      )}
-
-      {(listingPage?.has_more || listingPage?.capped || nextError) && (
-        <div className="flex-none border-t border-zinc-200 dark:border-zinc-800 px-4 py-2 text-xs text-zinc-600 dark:text-zinc-300 flex flex-wrap items-center gap-2" aria-live="polite">
-          <span>{listingPage?.capped ? 'Listing incomplete: listing limit reached.' : 'Folder listing is incomplete.'}</span>
-          {nextError && <span role="alert">Could not load more: {nextError}</span>}
-          {listingPage?.has_more && !listingPage.capped && (
-            <button type="button" aria-label="Load more objects" onClick={handleLoadMore}
-              disabled={loading || loadingNext}
-              className="rounded-lg px-3 py-1.5 font-medium text-teal-700 dark:text-teal-400 border border-teal-600 disabled:opacity-50">
-              {loadingNext ? 'Loading more…' : nextError ? 'Retry loading more' : 'Load more'}
-            </button>
-          )}
         </div>
       )}
 
@@ -1766,7 +1896,7 @@ function FolderWorkspace({
               onNextImage={adjacentImages?.next}
               onClose={() => setEditing(null)}
               onSaved={handleRefresh}
-              onDirtyChange={onEditorDirtyChange}
+              onDirtyChange={handleEditorDirtyChange}
               navigationPending={navigationPending}
             />
           </Suspense>
@@ -1774,6 +1904,7 @@ function FolderWorkspace({
       </div>
     </div>
 
+    {!staleProfile && <>
     {sharing && (
       <ShareDialog db={db} target={sharing.target} file={sharing.file}
         currentIdentity={shareTarget?.target_identity} onClose={() => setSharing(null)} />
@@ -1819,7 +1950,7 @@ function FolderWorkspace({
       <DeleteDialog
         plan={planSelectedDeletion}
         onConfirm={handleDelete}
-        onClose={() => setDeleteSelection(null)}
+        onClose={closeDelete}
       />
     )}
 
@@ -1842,6 +1973,7 @@ function FolderWorkspace({
         }}
       />
     )}
+    </>}
 
     </>
   );

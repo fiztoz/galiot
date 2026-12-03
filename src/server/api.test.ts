@@ -264,6 +264,22 @@ describe('automatic editor verification', () => {
     }), options);
   }
 
+  test('listing validates supplied continuation tokens without replaying page one', async () => {
+    const fake = gateway('enforce');
+    let calls = 0;
+    const options = { expectedToken: GATE, sessions: new SessionStore(), lookup: LOOKUP,
+      forward: ((...args: Parameters<typeof fake.forward>) => { calls++; return fake.forward(...args); }) };
+    const id = await editorSession(options, { verifyEditorWrites: false });
+    for (const token of ['', 'x'.repeat(4097), 'bad\u0000token', null, 123]) {
+      const response = await handleAppRequest(callRequest(id, { op: 'list', continuationToken: token }), options);
+      expect(response.status).toBe(400);
+      expect((await response.json()).error).toMatch(/continuation token/i);
+    }
+    expect(calls).toBe(0);
+    expect((await handleAppRequest(callRequest(id, { op: 'list', continuationToken: 'x'.repeat(4096) }), options)).status).toBe(200);
+    expect(calls).toBe(1);
+  });
+
   test('starts after listing without blocking it; one server-side proof enables only that session’s saves', async () => {
     const resume = Promise.withResolvers<void>();
     const fake = gateway('enforce', resume.promise);

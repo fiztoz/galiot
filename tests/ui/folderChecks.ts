@@ -116,9 +116,68 @@ async function scenario() {
   assert(!doc(f).querySelector('input[type=password]') && !calls(f), 'Markdown went through vault shell');
   line('PASS production Markdown share dispatcher and renderer; canned same-origin Markdown response');
 }
+async function pagingScenario() {
+  const pagedUrl = `/?paging${route('paged/').slice(1)}`;
+  const f = frame(pagedUrl); f.style.width = '390px';
+  await unlock(f);
+  const body = () => doc(f).body;
+  const row = (name: string) => doc(f).querySelector<HTMLElement>(`[aria-selected][aria-label="${name}"]`);
+  const more = () => doc(f).querySelector<HTMLButtonElement>('button[aria-label="Load more objects"]');
+  const fixture = () => (win(f) as unknown as { pagingFixture: { resolve(names: string[]): void; reject(): void; cached(key: string): Promise<number> } }).pagingFixture;
+  const setInput = (input: HTMLInputElement, value: string) => {
+    Object.getOwnPropertyDescriptor(win(f).HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  await until(() => row('alpha.txt') && more() && !more()!.disabled, 'first partial page');
+  assert(body().innerText.includes('Folder listing is incomplete.') && body().innerText.includes('2 loaded items'), 'Partial listing status missing');
+  row('alpha.txt')!.click();
+  await until(() => row('alpha.txt')?.getAttribute('aria-selected') === 'true', 'partial selection');
+  assert(body().innerText.includes('1 selected'), 'Selection count missing');
+  const filter = [...doc(f).querySelectorAll('button')].find(b => b.textContent?.trim() === 'Filters')!;
+  filter.click();
+  await until(() => doc(f).querySelector('#filter-min-size'), 'filter inputs mounted');
+  const sizeInput = doc(f).querySelector<HTMLInputElement>('#filter-min-size')!;
+  const bounds = sizeInput.getBoundingClientRect();
+  assert(bounds.left >= 0 && bounds.right <= win(f).innerWidth, 'Filter input clipped on mobile');
+  setInput(sizeInput, '1');
+  await until(() => body().innerText.includes('No loaded objects match the current filters'), 'empty filtered partial listing');
+  assert(!!more() && body().innerText.includes('Folder listing is incomplete.'), 'Filter hid partial-listing controls');
+  doc(f).querySelector<HTMLButtonElement>('button[aria-label="Close filters"]')!.click();
+  const clear = [...doc(f).querySelectorAll('button')].find(b => b.textContent?.trim() === 'Clear filters')!;
+  clear.click(); await until(() => !!row('alpha.txt'), 'clear filter');
+  const search = doc(f).querySelector<HTMLInputElement>('input[placeholder="Search objects…"]')!;
+  setInput(search, 'absent');
+  await until(() => body().innerText.includes('No cached objects match “absent”'), 'empty cached search');
+  assert(body().innerText.includes('not the whole bucket') && !!more(), 'Empty search omitted cache scope or paging');
+  setInput(search, ''); await until(() => !!row('alpha.txt'), 'clear search');
+  assert(!body().innerText.includes('1 selected'), 'Search did not clear selection');
+  const button = more()!; button.click(); button.click();
+  await until(() => Number(body().dataset.nextCalls) === 1 && !!more()?.disabled, 'one pending page and disabled button');
+  fixture().reject();
+  await until(() => body().innerText.includes('Could not load more:') && more()?.textContent?.includes('Retry'), 'page failure retry');
+  assert(!!row('alpha.txt') && !more()!.disabled, 'Failure lost page or blocked retry');
+  more()!.click(); await until(() => Number(body().dataset.nextCalls) === 2 && !!more()?.disabled, 'retry pending');
+  fixture().resolve(['gamma.txt']);
+  await until(() => !!row('gamma.txt') && !more(), 'successful retry appended page');
+  assert(!!row('alpha.txt') && body().innerText.includes('3 loaded items'), 'Append did not preserve first page');
+  line('PASS partial selection, filter, empty cached search, disabled/deduplicated load and retry');
+  f.remove();
+
+  const g = frame(pagedUrl); await unlock(g);
+  const gb = () => doc(g).querySelector<HTMLButtonElement>('button[aria-label="Load more objects"]');
+  await until(() => gb() && !gb()!.disabled, 'second partial listing'); gb()!.click();
+  await until(() => Number(doc(g).body.dataset.nextCalls) === 1, 'late page pending');
+  win(g).location.hash = route('other/').slice(1);
+  await until(() => doc(g).body.dataset.prefix === 'other/' && !!doc(g).querySelector('[aria-label="elsewhere.txt"]'), 'local navigation');
+  const control = (win(g) as unknown as { pagingFixture: { resolve(names: string[]): void; cached(key: string): Promise<number> } }).pagingFixture;
+  control.resolve(['late.txt']); await sleep(300);
+  assert(!(await control.cached('paged/late.txt')) && !doc(g).body.innerText.includes('late.txt'), 'Cancelled page committed after navigation');
+  line('PASS local navigation cancels a pending page and ignores its late response');
+  g.remove();
+}
 run.onclick = async () => {
   run.disabled = true; main.replaceChildren(); report.textContent = ''; title.textContent = 'Folder URL checks — running';
-  try { await scenario(); title.textContent = 'PASS — folder URL checks'; }
+  try { await scenario(); await pagingScenario(); title.textContent = 'PASS — folder URL checks'; }
   catch (error) { title.textContent = 'FAIL — folder URL checks'; line(String(error)); }
   finally { run.disabled = false; }
 };

@@ -2,7 +2,8 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } fr
 import { PGlite } from '@electric-sql/pglite';
 import { pg_trgm } from '@electric-sql/pglite/contrib/pg_trgm';
 import { runMigrations } from './migrations';
-import { loadListing, loadNextListingPage } from './objects';
+import { listingCredentials, loadListing, loadNextListingPage } from './objects';
+import { getSealedCredentials } from '../vault/repository';
 import type { AppDB, ConnectionRow } from './client';
 import type { ListObjectsResult } from '../s3/client';
 import { vaultService } from '../vault/vaultService';
@@ -41,6 +42,24 @@ describe('durable one-page listing', () => {
     }) as typeof vaultService.call;
   }
 
+  test('stale profile revision cannot read replacement credentials at the same timestamp', async () => {
+    const revision = (await db.query<{ revision: string }>('SELECT xmin::text AS revision FROM profiles WHERE id = $1', [profile.id])).rows[0]!.revision;
+    const snapshot = { ...profile, profile_revision: revision };
+    const replacement = { iv: 'new-iv', ciphertext: 'new-ciphertext' };
+    await db.query('UPDATE profiles SET encrypted_credentials = $1 WHERE id = $2', [JSON.stringify(replacement), profile.id]);
+
+    await expect(listingCredentials(app, snapshot)).rejects.toThrow('connection was changed');
+    mockPages(() => { throw new Error('stale listing must not fetch'); });
+    await expect(loadListing(app, snapshot, '')).rejects.toThrow('connection was changed');
+    await expect(getSealedCredentials(app, profile.id, revision)).rejects.toThrow('Connection not found');
+    await expect(listingCredentials(app, profile)).resolves.toEqual(replacement);
+    await expect(getSealedCredentials(app, profile.id)).resolves.toEqual(replacement);
+    const current = (await db.query<{ revision: string }>('SELECT xmin::text AS revision FROM profiles WHERE id = $1', [profile.id])).rows[0]!.revision;
+    expect(current).not.toBe(revision);
+    await expect(listingCredentials(app, { ...profile, profile_revision: current })).resolves.toEqual(replacement);
+    await expect(getSealedCredentials(app, profile.id, current)).resolves.toEqual(replacement);
+  });
+
   test('refresh fetches once; a second caller resumes, deduplicates, and stops', async () => {
     const tokens: (string | undefined)[] = [];
     mockPages(token => {
@@ -56,7 +75,7 @@ describe('durable one-page listing', () => {
   });
 
   test('stalled, missing and cyclic cursors leave an explicitly incomplete listing', async () => {
-    for (const tokens of [['a', 'a'], ['a', 'b', 'a'], [undefined]]) {
+    for (const tokens of [['a', 'a'], ['a', 'b', 'a'], [undefined], ['bad\u0000token'], ['x'.repeat(4097)]]) {
       let i = 0;
       mockPages(() => ({ ...page(String(i), tokens[i++]), isTruncated: true }));
       await first();
@@ -65,6 +84,21 @@ describe('durable one-page listing', () => {
       await more();
       expect(i).toBe(tokens.length);
     }
+  });
+
+  test('accepts a 4096-character continuation token', async () => {
+    const token = 'x'.repeat(4096);
+    mockPages(cursor => cursor === undefined ? page('first', token) : (expect(cursor).toBe(token), page('second')));
+    await first();
+    expect(await more()).toEqual({ total: 2, truncated: false });
+  });
+
+  test('invalid persisted cursor cannot replay page one', async () => {
+    mockPages(() => page('first', 'valid'));
+    await first();
+    await db.exec("UPDATE listing_pages SET cursors = ARRAY[]::text[]");
+    mockPages(() => { throw new Error('must not fetch'); });
+    await expect(more()).rejects.toThrow('Invalid listing continuation token');
   });
 
   test('a provider offering page 21 stops at 20 with actual distinct row count', async () => {
@@ -82,6 +116,7 @@ describe('durable one-page listing', () => {
     const progress = await state();
     mockPages(() => { throw new Error('opaque-cursor-in-provider-message'); });
     await expect(more()).rejects.toThrow('Failed to fetch the next listing page');
+    await expect(first()).rejects.toThrow('opaque-cursor-in-provider-message');
     const controller = new AbortController();
     mockPages(() => { controller.abort(); return page('aborted'); });
     await expect(first(controller.signal)).rejects.toThrow();
@@ -106,10 +141,27 @@ describe('durable one-page listing', () => {
       await fast();
       const saved = await state();
       finish.resolve(page('loser'));
-      await expect(pending).rejects.toThrow(/updated this listing/);
+      if (slow === first) await expect(pending).rejects.toThrow(/updated this listing/);
+      else await expect(pending).resolves.toEqual({ total: (await rows()).length, truncated: true });
       expect(await rows()).not.toContainEqual({ key: 'loser', is_dir: false });
       expect(await state()).toEqual(saved);
     }
+  });
+
+  test('superseded append returns the latest progress, not its own or the first winner’s', async () => {
+    mockPages(() => page('seed', 'one'));
+    await first();
+    const started = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<ListObjectsResult>();
+    mockPages(() => { started.resolve(); return finish.promise; });
+    const pending = more();
+    await started.promise;
+    mockPages(token => token === 'one' ? page('winner', 'two') : page('latest'));
+    await more();
+    await more();
+    finish.resolve(page('loser', 'stale'));
+    expect(await pending).toEqual({ total: 3, truncated: false });
+    expect(await rows()).not.toContainEqual({ key: 'loser', is_dir: false });
   });
 
   test('a profile edit during append rejects the response before committing it', async () => {

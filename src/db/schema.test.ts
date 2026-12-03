@@ -68,6 +68,10 @@ describe('schema migrations', () => {
     const db = await freshDb();
     try {
       await runMigrations(db);
+      const listingShape = () => db.query(`SELECT column_name, data_type, is_nullable FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'listing_pages' ORDER BY ordinal_position`);
+      const freshShape = (await listingShape()).rows;
+      expect(freshShape.length).toBeGreaterThan(0);
       await seedProfile(db);
       await db.query(`INSERT INTO objects_cache (profile_id,bucket,key,prefix,filename,is_dir,size)
                       VALUES ($1,'bucket','old','','old',false,0)`, [PROFILE_ID]);
@@ -76,6 +80,7 @@ describe('schema migrations', () => {
       await runMigrations(db);
       expect((await db.query('SELECT key FROM objects_cache')).rows).toEqual([{ key: 'old' }]);
       expect((await db.query('SELECT has_more, capped FROM listing_pages')).rows).toEqual([]);
+      expect((await listingShape()).rows).toEqual(freshShape);
     } finally {
       await db.close();
     }
