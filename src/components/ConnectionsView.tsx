@@ -10,10 +10,8 @@ import {
   ChevronRight,
   X,
   Settings,
-  FileDown,
   Pencil,
   Share2,
-  FileUp,
 } from 'lucide-react';
 import { ShareConnectionDialog } from './ShareConnectionDialog';
 import { parseConnectionShare, type ConnectionShare } from '../vault/share';
@@ -23,6 +21,7 @@ import { deleteConnection } from '../vault/repository';
 import { ConnectionDialog } from './ConnectionDialog';
 import { ProxyAccessPanel } from './ProxyAccessPanel';
 import { GaleonImportDialog } from './GaleonImportDialog';
+import { ConnectionImportButton } from './ConnectionImportButton';
 import { VaultSettings } from './VaultSettings';
 import { Explorer } from './Explorer';
 import { ConfirmDialog } from './ConfirmDialog';
@@ -162,7 +161,7 @@ function ConnectionsHome({ db, rows, unavailable, onOpen, onDismiss }: Connectio
   return (
     <div className="flex-1 min-h-0 overflow-y-auto">
       <div className="max-w-5xl w-full mx-auto p-6 md:p-12">
-        <div className="flex flex-wrap items-center justify-between gap-3 mb-6">
+        <div className="relative flex flex-wrap items-center justify-between gap-3 mb-6">
           <div>
             <h2 className="text-xl font-semibold text-zinc-900 dark:text-zinc-50">Buckets</h2>
             <p className="text-sm text-zinc-600 dark:text-zinc-300 mt-1">
@@ -181,27 +180,7 @@ function ConnectionsHome({ db, rows, unavailable, onOpen, onDismiss }: Connectio
             >
               <Settings size={16} />
             </button>
-            <button
-              type="button"
-              onClick={() => connectionFileRef.current?.click()}
-              className="inline-flex items-center gap-2 px-3 py-2.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 text-sm font-medium hover:bg-zinc-50 dark:hover:bg-zinc-800 transition-colors"
-              title={`Import a shared ${BRAND.name} connection file (no keys included)`}
-            >
-              <FileUp size={15} />
-              <span className="hidden sm:inline">Import connection</span>
-            </button>
-            {rows.length > 0 && (
-              <button
-                type="button"
-                onClick={() => setImportOpen(true)}
-                title="Import connections from a Galeon export"
-                aria-label="Import from Galeon"
-                className="inline-flex items-center gap-2 px-3 py-2.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 text-sm font-medium hover:bg-zinc-50 dark:hover:bg-zinc-800 transition-colors"
-              >
-                <FileDown size={15} />
-                <span className="hidden sm:inline">Import from Galeon</span>
-              </button>
-            )}
+            <ConnectionImportButton onSharedFile={() => connectionFileRef.current?.click()} onGaleonExport={() => setImportOpen(true)} />
             <input
               ref={connectionFileRef}
               type="file"
@@ -259,14 +238,6 @@ function ConnectionsHome({ db, rows, unavailable, onOpen, onDismiss }: Connectio
               >
                 <Plus size={18} />
                 Add connection
-              </button>
-              <button
-                type="button"
-                onClick={() => setImportOpen(true)}
-                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg border border-zinc-300 dark:border-zinc-700 text-zinc-700 dark:text-zinc-300 font-medium transition-colors hover:bg-zinc-50 dark:hover:bg-zinc-800"
-              >
-                <FileDown size={16} />
-                Import from Galeon
               </button>
             </div>
           </div>

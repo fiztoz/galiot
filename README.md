@@ -86,7 +86,7 @@ be revoked. See [docs/OPERATIONS.md](docs/OPERATIONS.md).
 On versioned buckets, Details lists every version with download, restore
 (server-side copy onto the key), and permanent purge. Search can walk the whole
 bucket on the server, not just the cached folder. Connections can be shared as
-secret-free JSON ("Share connection" / "Import connection"); moving keys stays
+secret-free JSON ("Share connection" / "Import connection → Shared connection file"); moving keys stays
 with the ciphertext-only vault backup under its passphrase.
 
 Explorer opens a folder one page at a time. In the active tab it waits about
@@ -141,7 +141,7 @@ The complete research and technical specification suite for Galiot:
 
 ## 5. Importing connections from Galeon
 
-**Connections → Import from Galeon** reads a Galeon profile export (`galeon.profiles`,
+**Import connection → Galeon export** reads a Galeon profile export (`galeon.profiles`,
 version 1) and brings its S3 connections across.
 
 In Galeon, export with **include credentials** checked. Galeon strips the keys

@@ -111,6 +111,25 @@ async function scenario() {
   await until(() => doc(f).body.innerText.includes('not available in this browser'), 'missing account explanation');
   assert(calls(f) === last && !child(f), 'Missing account fetched a listing');
   line('PASS missing account fallback, no additional list');
+  const trigger = doc(f).querySelector<HTMLButtonElement>('button[aria-label="Import connection"]')!;
+  const panel = doc(f).getElementById(trigger.getAttribute('aria-controls')!)!;
+  for (const width of [390, 920]) {
+    f.style.width = `${width}px`;
+    await until(() => win(f).innerWidth === width, 'connections toolbar resize');
+    trigger.click(); await until(() => !panel.hidden, 'import source choices');
+    const bounds = panel.getBoundingClientRect();
+    assert(bounds.left >= 0 && bounds.right <= width && bounds.width > 0, `Import choices clipped at ${width}px`);
+    const galeon = panel.querySelectorAll('button')[1]!;
+    galeon.focus();
+    if (width === 390) {
+      galeon.click(); await until(() => !!doc(f).querySelector('[role="dialog"] #galeon-import-title'), 'Galeon import dialog');
+      doc(f).querySelector<HTMLButtonElement>('button[aria-label="Close import dialog"]')!.click();
+    } else {
+      galeon.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    }
+    await until(() => panel.hidden && doc(f).activeElement === trigger, 'return focus to Import connection');
+  }
+  line('PASS import source chooser fits at 390px and 920px, opens Galeon import and restores keyboard focus');
   f.src = '/?view=markdown#' + 'a'.repeat(32);
   await until(() => doc(f).querySelector('h1')?.textContent === 'Synthetic shared document', 'real Markdown dispatch and render');
   assert(!doc(f).querySelector('input[type=password]') && !calls(f), 'Markdown went through vault shell');

@@ -221,6 +221,48 @@ describe('rendered dialog accessibility', () => {
     expect(el.textContent).toContain('Not for secrets');
   });
 
+  for (const profiles of [[], [profile]]) {
+    test(`one import control offers both sources with ${profiles.length} saved connections`, async () => {
+      const rows = { rows: profiles, fields: [], totalCount: profiles.length };
+      const db = { live: { query: async (_sql: string, _params: unknown, notify: (value: typeof rows) => void) => {
+        notify(rows);
+        return { unsubscribe() {} };
+      } } } as unknown as AppDB;
+      const el = render(<PGliteProvider db={db}><ConnectionsView db={db} /></PGliteProvider>);
+      await act(async () => {});
+      const buttons = el.querySelectorAll<HTMLButtonElement>('button[aria-label="Import connection"]');
+      expect(buttons.length).toBe(1);
+      const trigger = buttons[0]!;
+      const panel = document.getElementById(trigger.getAttribute('aria-controls')!)!;
+      const [shared, galeon] = panel.querySelectorAll<HTMLButtonElement>('button');
+      expect(panel.hidden).toBe(true);
+      expect(shared!.textContent).toBe('Shared connection file');
+      expect(galeon!.textContent).toBe('Galeon export');
+      act(() => trigger.click());
+      expect(trigger.getAttribute('aria-expanded')).toBe('true');
+      act(() => { galeon!.focus(); galeon!.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }) as unknown as Event); });
+      expect(panel.hidden).toBe(true);
+      expect(document.activeElement).toBe(trigger);
+
+      let picks = 0;
+      el.querySelector<HTMLInputElement>('input[type="file"]')!.click = () => { picks++; };
+      act(() => trigger.click());
+      act(() => shared!.click());
+      expect(picks).toBe(1);
+      expect(panel.hidden).toBe(true);
+      expect(el.querySelector('[role="dialog"]')).toBeNull();
+      act(() => trigger.click());
+      act(() => galeon!.click());
+      expect(el.querySelector('[role="dialog"] #galeon-import-title')).not.toBeNull();
+      expect(picks).toBe(1);
+      act(() => el.querySelector<HTMLButtonElement>('button[aria-label="Close import dialog"]')!.click());
+      expect(document.activeElement).toBe(trigger);
+      act(() => trigger.click());
+      act(() => document.body.dispatchEvent(new window.PointerEvent('pointerdown', { bubbles: true }) as unknown as Event));
+      expect(panel.hidden).toBe(true);
+    });
+  }
+
   test('a connection card has one focusable open action and separate management actions', async () => {
     const rows = { rows: [profile], fields: [], totalCount: 1 };
     const db = { live: { query: async (_sql: string, _params: unknown, notify: (value: typeof rows) => void) => {

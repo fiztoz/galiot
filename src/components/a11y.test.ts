@@ -101,8 +101,7 @@ describe('responsive layout guards (pixel-pass regressions)', () => {
     const source = read('ConnectionsView.tsx');
     expect(source).toContain('flex flex-wrap items-center justify-between gap-3 mb-6');
     expect(source).toContain('flex flex-wrap items-center gap-2');
-    // Galeon import collapses to an icon with an accessible name on phones.
-    expect(source).toContain('aria-label="Import from Galeon"');
+    expect(source).toContain('<ConnectionImportButton');
   });
 
   test('explorer breadcrumb yields space to action buttons and scrolls long paths', () => {
