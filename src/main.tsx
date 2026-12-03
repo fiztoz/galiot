@@ -2,6 +2,7 @@ import { lazy, StrictMode, Suspense } from 'react';
 import { createRoot } from 'react-dom/client';
 import { isMarkdownView } from './s3/markdownShare';
 import { BRAND } from './branding';
+import { UpdateNotice } from './components/UpdateNotice';
 import './app.css';
 const shared = isMarkdownView(new URL(window.location.href));
 document.title = shared ? `Markdown preview · ${BRAND.name}` : BRAND.title;
@@ -44,6 +45,7 @@ const root = createRoot(rootElement, {
 });
 root.render(
   <StrictMode>
+    {!shared && <UpdateNotice />}
     <Suspense fallback={<p role="status" className="p-6">Loading…</p>}>
       <Page />
     </Suspense>

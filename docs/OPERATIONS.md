@@ -5,6 +5,8 @@
 
 ---
 
+For the browser’s **Refresh to update** prompt, first-rollout limitations, and cache policy, see [Application updates](./APP_UPDATES.md).
+
 ## Before upgrading: private S3 origins
 
 Private S3 endpoints now require explicit operator approval. Before upgrading,

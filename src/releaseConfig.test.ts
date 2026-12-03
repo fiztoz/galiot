@@ -2,7 +2,8 @@ import { describe, expect, test } from 'bun:test';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { CONTENT_SECURITY_POLICY } from './server/securityHeaders';
+import { runInNewContext } from 'node:vm';
+import { CONTENT_SECURITY_POLICY, headersForPath } from './server/securityHeaders';
 
 const ROOT = new URL('..', import.meta.url).pathname;
 const read = (...parts: string[]) => readFileSync(join(ROOT, ...parts), 'utf8');
@@ -73,6 +74,25 @@ describe('release configuration', () => {
     const sw = read('public', 'sw.js');
     expect(sw).toContain("url.pathname.startsWith('/api/')");
     expect(sw).toContain("event.request.method !== 'GET'");
+  });
+
+  test('build marker bypasses HTTP and offline shell caches', async () => {
+    expect(headersForPath('/app-version.json')['Cache-Control']).toBe('no-store');
+    const origin = 'https://example.com';
+    const offline = new Error('offline');
+    let requestCache: string | undefined;
+    type FetchEvent = { request: { url: string; method: string; mode: string }; respondWith: (value: Promise<Response>) => void };
+    let handler!: (event: FetchEvent) => void;
+    runInNewContext(read('public', 'sw.js'), {
+      URL,
+      self: { location: { origin }, addEventListener(name: string, callback: typeof handler) { if (name === 'fetch') handler = callback; } },
+      fetch: (_request: unknown, options?: RequestInit) => { requestCache = options?.cache; return Promise.reject(offline); },
+      // No CacheStorage: a cache lookup instead of a network error fails this test.
+    });
+    let response!: Promise<Response>;
+    handler({ request: { url: origin + '/app-version.json', method: 'GET', mode: 'navigate' }, respondWith(value) { response = value; } });
+    expect(requestCache).toBe('no-store');
+    await expect(response).rejects.toBe(offline);
   });
 
   test('CI pins actions and smokes the self-hosted server, not a platform', () => {
