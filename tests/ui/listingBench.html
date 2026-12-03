@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Explorer listing benchmark</title>
+</head>
+<body>
+  <h1 class="px-4 py-2 text-xl font-bold">Explorer listing benchmark — 1,000 and 5,000 objects</h1>
+  <div id="peer" class="px-4"></div>
+  <div id="explorer" class="h-[340px] min-h-0 flex flex-col border-y"></div>
+  <main class="p-4 space-y-2">
+    <p>One unmeasured warm-up and three measured refreshes per size. Synthetic S3 pages (≤1,000 keys each); real Explorer, cache writes, live queries and PGlite worker + IndexedDB. No S3 or vault network calls.</p>
+    <p>Refresh click → fresh visible DOM row, not compositor paint. Each run validates the full cache from a same-origin peer frame using the same profile and DB. Frames can share a renderer/event loop and timer throttling; this is not independent-tab scheduling or multi-writer concurrency. One listing and at most one peer probe in flight.</p>
+    <div id="results" aria-live="polite" class="space-y-1">
+      <h2 id="status" class="font-semibold">Preparing benchmark…</h2>
+    </div>
+  </main>
+  <script type="module" src="./listingBench.tsx"></script>
+</body>
+</html>
