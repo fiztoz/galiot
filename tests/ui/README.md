@@ -10,6 +10,23 @@ The timed scenario alternates root/child twelve times after both are warm, at 39
 
 Independent browsing contexts are same-origin iframes, not simulated router objects. The runner checks native link semantics without opening popups. For trusted keyboard/new-tab behavior, open [the synthetic root](http://127.0.0.1:5187/#/folder/00000000-0000-4000-8000-000000000001/), enter any nonempty dummy text (never a real password), and unlock. Tab to **Open child folder in new tab** and press Enter. The original should remain at the root and the new tab should unlock into `child/`. Ctrl/Cmd-click a breadcrumb or use the browser's Copy Link command to exercise the browser's own link UI.
 
+## Listing latency and peer responsiveness benchmark
+
+From the repository root, run the fixture locally on a dedicated loopback origin:
+
+```sh
+bun ./node_modules/vite/bin/vite.js build --config tests/ui/vite.config.ts --outDir dist/listing-ui --emptyOutDir=false
+node ./node_modules/vite/bin/vite.js preview --config tests/ui/vite.config.ts --outDir dist/listing-ui --port 5188
+```
+
+Open **http://127.0.0.1:5188/tests/ui/listingBench.html** in a foreground browser viewport (at least 640 × 600) and leave it untouched. It auto-starts, reports its stage in the status heading, then shows sample and summary headings; scroll down after it finishes if needed. Reload to repeat; stop the preview with Ctrl-C. Each verified sample appears immediately. A four-minute watchdog bounds initialization, each warm-up, and each measured refresh separately, so a slow first size does not consume the second size’s budget. The watchdog is not a performance target. No popups, credentials or real S3 requests are involved. Each reload creates a new fixture-only IndexedDB (`galiot-ui-coordination-listing-*`); clear site data for this dedicated origin if desired.
+
+For each size, a full initial listing warms its prefix; then three consecutive refreshes replace that prefix. A real Explorer click handler starts each timed refresh. A DOM observer stops the clock at the first geometrically visible row of the new generation (not at paint or at a cached row). The synthetic vault boundary enforces 1,000-key pages and exact continuation offsets. Each sample checks list-call counts (one/five), that the old generation was mounted before the click and no old rows are mounted afterward, and that a separate peer worker client sees exactly 1,000/5,000 new rows and the final key. The 5,000-object samples measure the full paginated path, not the first page. The normal listing credential snapshot, cache transaction, live query and virtualized UI still run. The fixture excludes real signing, network, cold startup, and compositor latency.
+
+The same-origin peer iframe shares the synthetic profile and persistent PGlite DB with the primary document. It measures a 50 ms timer heartbeat and a small indexed profile query through the shared worker client, with one outstanding probe at most. The idle baseline runs for 600 ms; each concurrent window spans one refresh, and a pending probe is drained and labeled late if necessary. The displayed longest heartbeat gap includes start/end boundaries; busy ticks count skipped probe slots. A short run can have few or zero probes. This measures contention with one reader and one listing, not independent-process responsiveness, background throttling, concurrent listings or separate tabs. Compare samples in the same browser/device and foreground state.
+
+For an **engine-only** baseline, run `bun scripts/benchListingCache.ts`. It times production `replaceListing` inside Bun with in-memory PGlite, one warm-up plus five full replacements per size, and verifies row counts and generation after each commit. It does not measure browser-visible rows, IDB, or peer responsiveness.
+
 ## Existing Explorer suite
 
 From the repository root run `bun run test:ui`, then open **http://127.0.0.1:5187/tests/ui/checks.html** and choose **Run local fixture checks**. Reload that page to run it again. For manual pointer or keyboard checks use **/tests/ui/index.html** on the same origin. Stop the server with Ctrl-C.
