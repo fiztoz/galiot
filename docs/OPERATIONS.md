@@ -415,13 +415,13 @@ Three different tools, three different trust levels:
 - **Share connection** (card action): secret-free JSON — endpoint, bucket,
   region and addressing. The sender may opt in to including screened routing
   headers after checking their values. The recipient imports it
-  ("Import connection") and types their own credentials. A file that contains
+  (**Import connection → Shared connection file**) and types their own credentials. A file that contains
   credential fields is refused on import.
 - **Vault backup / restore** encrypts and authenticates connection settings and
   sealed credentials. Restoring requires the backup's master password. When
   restoring a version 1 backup, review each connection destination before
   confirming. That format stored settings outside the authenticated ciphertext.
-- **Import from Galeon**: reads a Galeon profile export with credentials and
+- **Import connection → Galeon export**: reads a Galeon profile export with credentials and
   seals them into this vault.
 
 There is deliberately no "share connection with keys" button: handing someone
