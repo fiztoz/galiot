@@ -15,6 +15,7 @@ import { sealManifest } from './exportFormat';
 let db: PGlite;
 let app: AppDB;
 let navigatorDescriptor: PropertyDescriptor | undefined;
+let storageDescriptor: PropertyDescriptor | undefined;
 let removedStaging: string[] = [];
 
 // Await the RPC before calling Bun's matcher. Its promise matcher can block
@@ -27,6 +28,8 @@ async function expectFailure(operation: Promise<unknown>, message?: string): Pro
 
 beforeEach(async () => {
   navigatorDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  storageDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { length: 0 } });
   removedStaging = [];
   const held = new Map<string, Promise<unknown>>();
   Object.defineProperty(globalThis, 'navigator', { configurable: true, value: {
@@ -49,6 +52,8 @@ beforeEach(async () => {
 afterEach(async () => {
   await lockVault();
   await db.close();
+  if (storageDescriptor) Object.defineProperty(globalThis, 'localStorage', storageDescriptor);
+  else Reflect.deleteProperty(globalThis, 'localStorage');
   if (navigatorDescriptor) Object.defineProperty(globalThis, 'navigator', navigatorDescriptor);
   else Reflect.deleteProperty(globalThis, 'navigator');
 });

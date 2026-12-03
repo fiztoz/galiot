@@ -1,5 +1,5 @@
 type Row = { status: string; bytes_transferred: number; error_message: string | null } | null;
-type Context = { enqueue(key: string): Promise<string>; resume(id: string): Promise<void>; pause(id: string): void; cancel(id: string): void; row(id: string): Promise<Row> };
+type Context = { enqueue(key: string): Promise<string>; resume(id: string): Promise<void>; pause(id: string): void; cancel(id: string): void; failWipe(): Promise<void>; row(id: string): Promise<Row> };
 type FrameWindow = Window & { coordination?: Context };
 const button = document.querySelector<HTMLButtonElement>('#run')!;
 const heading = document.querySelector<HTMLElement>('#heading')!;
@@ -65,6 +65,15 @@ async function checks() {
   await until('cancel releases owner lock', async () => !(await held(second)));
   if ((await a.api.row(second))?.status !== 'failed') throw new Error('A does not see canceled status');
   say('PASS: B cancels A-owned task and both contexts see persisted failed status');
+  const wipeTask = await b.api.enqueue('failed-wipe');
+  await active(b.api, wipeTask);
+  try { await a.api.failWipe(); throw new Error('Wipe unexpectedly succeeded'); }
+  catch (error) { if (!(error instanceof Error) || error.message !== 'injected wipe failure') throw error; }
+  const parked = await status(b.api, wipeTask, 'paused');
+  await sleep(1200);
+  const parkedLater = await b.api.row(wipeTask);
+  if (parkedLater?.status !== 'paused' || Number(parkedLater.bytes_transferred) !== Number(parked.bytes_transferred) || await held(wipeTask)) throw new Error('Failed wipe task restarted');
+  say('PASS: failed wipe restores peer watcher and parks its stopped task without restart');
   // Closing a non-leader must also recover: there is no database handoff
   // to trigger a fresh scan, so this specifically exercises task notification.
   const peerJob = await b.api.enqueue('peer-orphan');
@@ -75,7 +84,17 @@ async function checks() {
   b = await open(run);
   const third = await a.api.enqueue('orphan');
   await active(a.api, third);
-  a.frame.remove(); // abrupt browsing-context destruction; no manager cleanup
+  const survivor = await b.api.enqueue('leader-handoff-survivor');
+  const survivorBefore = await active(b.api, survivor);
+  a.frame.remove(); // DB leader exits, but B still owns its active transfer
+  await until('peer transfer progresses after DB leader exit', async () => {
+    const row = await b.api.row(survivor);
+    return row?.status === 'transferring' && Number(row.bytes_transferred) > Number(survivorBefore.bytes_transferred) && await held(survivor) ? row : false;
+  });
+  b.api.pause(survivor);
+  await status(b.api, survivor, 'paused');
+  await until('surviving peer releases owner lock', async () => !(await held(survivor)));
+  say('PASS: peer-owned transfer continues and pauses after DB leader closes');
   await until('destroyed A releases owner lock', async () => !(await held(third)));
   const recovered = await status(b.api, third, 'paused');
   await sleep(1200);

@@ -39,6 +39,7 @@ Object.assign(window, { coordination: {
   },
   pause: (id: string) => transferManager.pause(id),
   cancel: (id: string) => transferManager.cancel(id),
+  failWipe: () => transferManager.withVaultDeletion(async () => { throw new Error('injected wipe failure'); }),
   row: async (id: string) => (await db.query<{ status: string; bytes_transferred: number; error_message: string | null }>(
     'SELECT status, bytes_transferred, error_message FROM transfer_tasks WHERE id = $1', [id]).catch(error => {
       // The closing tab can be the database leader. This probe is read-only:
