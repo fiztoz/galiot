@@ -58,7 +58,8 @@ describe('dialog accessibility wiring', () => {
 
   test('the object list exposes selection to assistive tech', () => {
     const source = read('Explorer.tsx');
-    expect(source).toContain('role="listbox"');
+    expect(source).toContain('role="grid"');
+    expect(source).toContain('role="gridcell"');
     expect(source).toContain('aria-multiselectable="true"');
     expect(source).toContain('aria-selected={isSelected}');
   });

@@ -47,11 +47,15 @@ interface EditorPanelProps {
   file: ObjectRow;
   onClose: () => void;
   onSaved: () => void;
+  /** Guard folder navigation for a modified draft or an in-flight upload. */
+  onDirtyChange?: (guarded: boolean) => void;
+  navigationPending?: boolean;
   onPreviousImage?: () => void;
   onNextImage?: () => void;
 }
 
 type Mode = 'edit' | 'diff' | 'preview';
+type EditorOperation = { kind: 'save' | 'compare' };
 
 /** Mirrors @codemirror/theme-one-dark defaults without pulling the package in. */
 const darkTheme = EditorView.theme(
@@ -138,18 +142,56 @@ function baseExtensions(support: Extension | undefined): Extension[] {
   ];
 }
 
-export function EditorPanel({ db, profile, file, onClose, onSaved, onPreviousImage, onNextImage }: EditorPanelProps) {
+export function EditorPanel({
+  db, profile, file, onClose, onSaved, onDirtyChange, navigationPending, onPreviousImage, onNextImage,
+}: EditorPanelProps) {
   const filename = useMemo(() => file.filename || file.key.split('/').pop() || file.key, [file]);
   const [mode, setMode] = useState<Mode>('edit');
   const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
+  const [operationKind, setOperationKind] = useState<EditorOperation['kind'] | null>(null);
+  const saving = operationKind !== null;
   const [error, setError] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [eTag, setETag] = useState<string | null>(null);
   const [contentType, setContentType] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [dirty, setDirty] = useState(false);
-  const [original, setOriginal] = useState('');
+  const [dirty, setDirtyState] = useState(false);
+  const [confirmingClose, setConfirmingClose] = useState(false);
+  const dirtyRef = useRef(false);
+  const operationRef = useRef<EditorOperation | null>(null);
+  // Undo can match the old baseline while an upload may still replace it.
+  const shouldGuardExit = useCallback(() => dirtyRef.current || operationRef.current?.kind === 'save', []);
+  const reportExitGuard = useCallback(() => {
+    // A history event can follow a CodeMirror update before React commits.
+    const guarded = shouldGuardExit();
+    onDirtyChange?.(guarded);
+    if (!guarded) setConfirmingClose(false);
+  }, [onDirtyChange, shouldGuardExit]);
+  const setDirty = useCallback((value: boolean) => {
+    dirtyRef.current = value;
+    setDirtyState(value);
+    reportExitGuard();
+  }, [reportExitGuard]);
+  function beginOperation(kind: EditorOperation['kind']) {
+    if (operationRef.current) return null;
+    const operation = { kind };
+    operationRef.current = operation;
+    setOperationKind(kind);
+    reportExitGuard();
+    return operation;
+  }
+  function finishOperation(operation: EditorOperation) {
+    if (operationRef.current !== operation) return;
+    operationRef.current = null;
+    setOperationKind(null);
+    reportExitGuard();
+  }
+  const [original, setOriginalState] = useState('');
+  const originalRef = useRef('');
+  const setOriginal = useCallback((text: string) => {
+    originalRef.current = text;
+    setOriginalState(text);
+  }, []);
   const [media, setMedia] = useState<PreviewKind | null>(() =>
     mediaKind(filename, file.content_type),
   );
@@ -205,29 +247,31 @@ export function EditorPanel({ db, profile, file, onClose, onSaved, onPreviousIma
   }, [trapRef]);
 
   /** Asks before discarding a draft; Escape on that prompt keeps editing. */
-  const [confirmingClose, setConfirmingClose] = useState(false);
   const requestClose = useCallback(() => {
-    if (dirty) setConfirmingClose(true);
+    if (shouldGuardExit()) setConfirmingClose(true);
     else onClose();
-  }, [dirty, onClose]);
+  }, [shouldGuardExit, onClose]);
 
   useEffect(() => {
+    if (navigationPending) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !event.defaultPrevented && !saving) {
+      if (event.key === 'Escape' && !event.defaultPrevented) {
         if (confirmingClose) setConfirmingClose(false);
         else requestClose();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [requestClose, confirmingClose, saving]);
+  }, [requestClose, confirmingClose, navigationPending]);
 
   useEffect(() => {
-    if (!dirty) return;
-    const onBeforeUnload = (event: BeforeUnloadEvent) => event.preventDefault();
+    if (!dirty && operationKind !== 'save') return;
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      if (shouldGuardExit()) event.preventDefault();
+    };
     window.addEventListener('beforeunload', onBeforeUnload);
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
-  }, [dirty]);
+  }, [dirty, operationKind, shouldGuardExit]);
 
   const readRemote = useCallback(async () => {
     const sealed = await listingCredentials(db, profile);
@@ -261,11 +305,19 @@ export function EditorPanel({ db, profile, file, onClose, onSaved, onPreviousIma
     }
   }, [db, profile, file.key]);
 
+  useLayoutEffect(() => () => {
+    // Invalidate pending work when this document is replaced or unmounted.
+    operationRef.current = null;
+    dirtyRef.current = false;
+    onDirtyChange?.(false);
+  }, [readRemote, readSample, file.content_type, filename, onDirtyChange]);
+
   useEffect(() => {
     let active = true;
     setLoading(true);
     setMode('edit');
     setLangResolved(false);
+    setOperationKind(null);
     setDirty(false);
     setError(null);
     setSaveError(null);
@@ -320,7 +372,7 @@ export function EditorPanel({ db, profile, file, onClose, onSaved, onPreviousIma
     }
     void load();
     return () => { active = false; };
-  }, [readRemote, readSample, file.content_type, filename]);
+  }, [readRemote, readSample, file.content_type, filename, setDirty, setOriginal]);
 
   // Mount the CodeMirror view for the loaded text.
   useEffect(() => {
@@ -340,7 +392,7 @@ export function EditorPanel({ db, profile, file, onClose, onSaved, onPreviousIma
         EditorView.updateListener.of(update => {
           if (!update.docChanged) return;
           currentTextRef.current = update.state.sliceDoc();
-          setDirty(currentTextRef.current !== original);
+          setDirty(currentTextRef.current !== originalRef.current);
           setNotice(null);
         }),
       ],
@@ -362,15 +414,17 @@ export function EditorPanel({ db, profile, file, onClose, onSaved, onPreviousIma
           highlightChanges: true,
         });
     return () => view.destroy();
-  }, [mode, loading, error, media, original, eTag, langSupport, langResolved]);
+  }, [mode, loading, error, media, original, eTag, langSupport, langResolved, setDirty]);
 
-  const handleSave = useCallback(async () => {
-    if (!isStrongETag(eTag) || saving) return;
-    setSaving(true);
+  async function handleSave() {
+    if (!dirtyRef.current || !isStrongETag(eTag)) return;
+    const operation = beginOperation('save');
+    if (!operation) return;
     setSaveError(null);
     const text = currentTextRef.current;
     try {
       const sealed = await listingCredentials(db, profile);
+      if (operationRef.current !== operation) return;
       const result = await vaultService.call('s3.putText', {
         profile: profileConfig(profile),
         credentials: { sealed },
@@ -380,22 +434,25 @@ export function EditorPanel({ db, profile, file, onClose, onSaved, onPreviousIma
         eTag,
       });
 
+      if (operationRef.current !== operation) return;
       setOriginal(text);
       setDirty(currentTextRef.current !== text);
       setETag(result.eTag);
       setNotice(isStrongETag(result.eTag) ? 'Changes uploaded.' : 'Uploaded. Reopen to obtain an ETag before saving again.');
       onSaved();
     } catch (err) {
-      setSaveError(err instanceof Error ? err.message : String(err));
+      if (operationRef.current === operation) setSaveError(err instanceof Error ? err.message : String(err));
     } finally {
-      setSaving(false);
+      finishOperation(operation);
     }
-  }, [db, profile, file.key, onSaved, saving, eTag, contentType]);
+  }
 
   async function compareLatest() {
-    setSaving(true);
+    const operation = beginOperation('compare');
+    if (!operation) return;
     try {
       const result = await readRemote();
+      if (operationRef.current !== operation) return;
       if (!result.conditionalPut) {
         throw new Error(`${result.editorWriteIssue ?? 'Conditional writes are unavailable for this bucket.'} Your draft is still open.`);
       }
@@ -408,9 +465,9 @@ export function EditorPanel({ db, profile, file, onClose, onSaved, onPreviousIma
       setSaveError(null);
       setNotice('Review your draft against the latest remote version before saving.');
     } catch (err) {
-      setSaveError(err instanceof Error ? err.message : String(err));
+      if (operationRef.current === operation) setSaveError(err instanceof Error ? err.message : String(err));
     } finally {
-      setSaving(false);
+      finishOperation(operation);
     }
   }
 
@@ -578,7 +635,9 @@ export function EditorPanel({ db, profile, file, onClose, onSaved, onPreviousIma
       {confirmingClose && (
         <div role="alertdialog" aria-label="Discard unsaved changes?" className="flex-none flex flex-wrap items-center gap-2 px-4 py-2 bg-amber-50 dark:bg-amber-950/40 border-b border-amber-100 dark:border-amber-900/40 text-sm text-amber-800 dark:text-amber-300">
           <AlertTriangle size={14} className="flex-none" />
-          <span className="flex-1 min-w-0">Discard your unsaved changes to {filename}?</span>
+          <span className="flex-1 min-w-0">
+            {operationKind === 'save' ? `Close ${filename}? The upload may still complete.` : `Discard your unsaved changes to ${filename}?`}
+          </span>
           <button type="button" autoFocus onClick={() => setConfirmingClose(false)} className="px-2.5 py-1 rounded-lg text-xs font-medium hover:bg-amber-100 dark:hover:bg-amber-900/40">
             Keep editing
           </button>

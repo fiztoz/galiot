@@ -26,8 +26,8 @@ start.onclick = async () => {
     const q = <T extends HTMLElement = HTMLElement>(selector: string) => doc.querySelector<T>(selector);
     const by = <T extends HTMLElement = HTMLElement>(name: string) => q<T>(`[aria-label="${name}"]`);
     const button = (name: string) => Array.from(doc.querySelectorAll('button')).find(b => b.textContent?.trim() === name);
-    const row = (name: string) => q(`[role="option"][aria-label="${name}"]`)!;
-    const selected = () => Array.from(doc.querySelectorAll('[role="option"][aria-selected="true"]')).map(e => e.getAttribute('aria-label'));
+    const row = (name: string) => q(`[aria-selected][aria-label="${name}"]`)!;
+    const selected = () => Array.from(doc.querySelectorAll('[aria-selected="true"]')).map(e => e.getAttribute('aria-label'));
     const box = (e: Element) => e.getBoundingClientRect();
     const hit = (e: Element) => { const b = box(e); return e.contains(doc.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2)); };
     const press = (el: Element, key: string, shiftKey = false) => el.dispatchEvent(new KeyboardEvent('keydown', { key, shiftKey, bubbles: true, cancelable: true }));
@@ -36,7 +36,7 @@ start.onclick = async () => {
     const pdfPage = (n: number) => by(`report.pdf, page ${n} of 2`) && !by('Rendering page');
 
     await check('Desktop header and density', async () => {
-      await until('fixture did not render its nine rows', () => doc.querySelectorAll('[role="option"]').length === 9);
+      await until('fixture did not render its nine rows', () => doc.querySelectorAll('[aria-selected]').length === 9);
       const toggle = by('Toggle compact rows')!; assert(hit(toggle), 'density toggle is obscured');
       const h = box(row('report.pdf')).height; toggle.click();
       await until('density did not change row height', () => box(row('report.pdf')).height !== h);

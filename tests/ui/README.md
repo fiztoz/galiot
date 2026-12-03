@@ -1,5 +1,17 @@
 # Explorer browser checks
 
+## Bookmarkable folders (issue #8)
+
+Run `bun run test:ui` and open **http://127.0.0.1:5187/tests/ui/folderChecks.html**. Click **Run folder checks**, keep the page visible, and wait for the final PASS/FAIL heading. Progress, timings and list-call counts appear above the fixture. Rerun with the same button. Restart the server after source edits: this is a built preview, not HMR.
+
+The root of this isolated preview runs the real `main.tsx` dispatcher. Only its normal App module is replaced: the test shell mounts the production `VaultGate`, `ConnectionsView` and `Explorer`, without transfer startup or persistent storage. Each document seeds one synthetic profile in its own in-memory database. Only vault status/unlock/list RPCs are canned. No worker decrypts keys; no calls reach an S3 endpoint. The Markdown check uses one fixed local sample response. Service worker registration is denied by the preview server.
+
+The timed scenario alternates root/child twelve times after both are warm, at 390px. Each response stamps its 40 file names with a new call ID: even if cached rows appear immediately, the clock stops only after a **fresh visible** result. p95 is nearest-rank; polling resolution is 12ms. Times include client listing/cache/render work, not real storage latency, cold start or pixel presentation. Compare runs on the same device.
+
+Independent browsing contexts are same-origin iframes, not simulated router objects. The runner checks native link semantics without opening popups. For trusted keyboard/new-tab behavior, open [the synthetic root](http://127.0.0.1:5187/#/folder/00000000-0000-4000-8000-000000000001/), enter any nonempty dummy text (never a real password), and unlock. Tab to **Open child folder in new tab** and press Enter. The original should remain at the root and the new tab should unlock into `child/`. Ctrl/Cmd-click a breadcrumb or use the browser's Copy Link command to exercise the browser's own link UI.
+
+## Existing Explorer suite
+
 From the repository root run `bun run test:ui`, then open **http://127.0.0.1:5187/tests/ui/checks.html** and choose **Run local fixture checks**. Reload that page to run it again. For manual pointer or keyboard checks use **/tests/ui/index.html** on the same origin. Stop the server with Ctrl-C.
 
 This separate Vite build has no S3 proxy. It renders the actual Explorer, editor, PDF.js, transfer drawer and an in-memory PGlite database. The vault returns canned fixture responses. Retry records task keys rather than contacting a worker or resuming a download. The annotated PDF is generated sample content; the checks follow its internal destination only.

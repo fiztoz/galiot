@@ -8,6 +8,27 @@ import tailwindcss from '@tailwindcss/vite';
 export default defineConfig({
   envDir: false,
   plugins: [react(), tailwindcss(), {
+    name: 'fixture-root-dispatch',
+    enforce: 'pre',
+    resolveId(source, importer) {
+      // Exercise main.tsx's real Markdown-vs-app choice, without initializing the real vault.
+      if (source === './App' && importer?.endsWith('/src/main.tsx')) {
+        return this.resolve('/tests/ui/folderApp.tsx', importer, { skipSelf: true });
+      }
+    },
+    configurePreviewServer(server) {
+      server.middlewares.use((req, res, next) => {
+        const path = req.url?.split('?')[0];
+        if (path === '/') req.url = '/tests/ui/folderApp.html';
+        if (path === '/api/s3/media/' + 'a'.repeat(32)) {
+          res.writeHead(200, { 'content-type': 'text/markdown' }).end('# Synthetic shared document');
+          return;
+        }
+        if (path?.startsWith('/api/') || path === '/sw.js') { res.writeHead(404).end(); return; }
+        next();
+      });
+    },
+  }, {
     name: 'fixture-image-relay',
     configurePreviewServer(server) {
       // Exactly three static bodies, never an upstream network connection. Use
@@ -30,6 +51,6 @@ export default defineConfig({
     },
   }],
   worker: { format: 'es' },
-  build: { target: 'es2022', rollupOptions: { input: ['tests/ui/index.html', 'tests/ui/checks.html', 'tests/ui/coordination.html', 'tests/ui/coordination-context.html'] } },
+  build: { target: 'es2022', rollupOptions: { input: ['tests/ui/index.html', 'tests/ui/checks.html', 'tests/ui/coordination.html', 'tests/ui/coordination-context.html', 'tests/ui/folderApp.html', 'tests/ui/folderChecks.html'] } },
   preview: { host: '127.0.0.1', port: 5187, strictPort: true },
 });
