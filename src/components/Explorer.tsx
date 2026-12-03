@@ -133,6 +133,7 @@ interface ListingPage extends ListingPosition {
   has_more: boolean;
   capped: boolean;
   malformed: boolean;
+  current_revision: boolean;
 }
 const samePage = (a: ListingPosition | null, b: ListingPosition | null) =>
   a !== null && b !== null && a.generation === b.generation && a.page_count === b.page_count;
@@ -271,11 +272,12 @@ function FolderWorkspace({
   }, [db, profileId, profileRevision]);
 
   const listingPage = useLiveQuery<ListingPage>(
-    `SELECT generation::text, page_count, has_more, capped, malformed FROM listing_pages
-      WHERE profile_id = $1 AND bucket = $2 AND prefix = $3 AND profile_revision = $4`,
+    `SELECT generation::text, page_count, has_more, capped, malformed, profile_revision = $4 AS current_revision
+       FROM listing_pages WHERE profile_id = $1 AND bucket = $2 AND prefix = $3`,
     [profileId, bucket, prefix, profileRevision],
   )?.rows[0] ?? null;
-  const appendPage = listingPage?.has_more && !listingPage.capped && !listingPage.malformed ? listingPage : null;
+  const stalePartial = listingPage && !listingPage.current_revision && (listingPage.has_more || listingPage.capped);
+  const appendPage = listingPage?.current_revision && listingPage.has_more && !listingPage.capped && !listingPage.malformed ? listingPage : null;
   const loadingNext = samePage(appendPage, loadingPage);
   const nextError = failedPage && samePage(appendPage, failedPage) ? failedPage.message : null;
 
@@ -1359,9 +1361,10 @@ function FolderWorkspace({
         </div>
       )}
 
-      {(appendPage || listingPage?.capped || listingPage?.malformed) && (
+      {(appendPage || stalePartial || listingPage?.capped || listingPage?.malformed) && (
         <div className="flex flex-none min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-zinc-200 dark:border-zinc-800 px-3 py-2 text-xs text-zinc-600 dark:text-zinc-300" aria-live="polite">
-          <span>{listingPage?.malformed ? 'Listing incomplete: the provider returned an invalid continuation token.'
+          <span>{stalePartial ? 'Cached listing is incomplete. Refresh to load pages for the updated connection.'
+            : listingPage?.malformed ? 'Listing incomplete: the provider returned an invalid continuation token.'
             : listingPage?.capped ? 'Listing incomplete: listing limit reached.' : 'Folder listing is incomplete.'}</span>
           {appendPage && (
             <button type="button" aria-label="Load more objects" onClick={handleLoadMore}

@@ -190,6 +190,19 @@ test('offline listing and bucket search include cache-only rows', async () => {
   });
 });
 
+test('an offline refresh after a rename keeps partial cache visibly incomplete without offering its stale cursor', async () => {
+  await withExplorer(async ({ db, profile, render, until, container, button }) => {
+    vaultService.call = (async () => page('next')) as typeof vaultService.call;
+    await render(profile);
+    await until(() => button('Load more objects')?.disabled === false);
+    vaultService.call = (async () => { throw new Error('Offline listing'); }) as typeof vaultService.call;
+    await act(async () => { await db.query("UPDATE profiles SET name = 'Renamed' WHERE id = $1", [profile.id]); });
+    await until(() => container.textContent!.includes('Cached listing is incomplete'));
+    expect(button('Load more objects')).toBeUndefined();
+    expect(container.textContent).toContain('1 loaded item');
+  });
+});
+
 test('a peer refresh drops implicit off-page selection without replacing an open delete plan', async () => {
   await withExplorer(async ({ app, profile, render, until, container, button }) => {
     let firstPage = page('next');
