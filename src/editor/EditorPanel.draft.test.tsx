@@ -4,6 +4,8 @@ import { EditorView } from '@codemirror/view';
 import { Window } from 'happy-dom';
 import { act } from 'react';
 import { EditorPanel } from './EditorPanel';
+import { UpdateNotice } from '../components/UpdateNotice';
+import { canReloadApp } from '../lib/appReload';
 import type { AppDB, ConnectionRow, ObjectRow } from '../db/client';
 import { folderHref } from '../lib/folderRoute';
 import { useFolderNavigation } from '../lib/useFolderNavigation';
@@ -69,11 +71,15 @@ test('Diff edits render in Markdown Preview and survive a failed save before rev
 test.each(['success', 'failure', 'replacement'] as const)('Back protects an undone draft during a deferred save (%s)', async outcome => {
   const accountId = '12345678-1234-4123-8123-123456789abc';
   const window = new Window({ url: `https://example.com/${folderHref(accountId, 'first/')}` });
+  const lockSnapshot = Promise.withResolvers<{ held: [] }>();
+  Object.defineProperty(window.navigator, 'locks', { value: { query: () => lockSnapshot.promise } });
+  const reload = spyOn(window.location, 'reload').mockImplementation(() => {});
   const globals = {
     window, document: window.document, navigator: window.navigator, MutationObserver: window.MutationObserver,
     HTMLElement: window.HTMLElement, Node: window.Node, Window: window.Window,
     PopStateEvent: window.PopStateEvent, getComputedStyle: window.getComputedStyle.bind(window),
     IS_REACT_ACT_ENVIRONMENT: true,
+    fetch: async () => Response.json({ build: 'b'.repeat(64) }),
   };
   const previous = Object.getOwnPropertyDescriptors(globalThis);
   Object.assign(globalThis, globals);
@@ -90,12 +96,18 @@ test.each(['success', 'failure', 'replacement'] as const)('Back protects an undo
   let file = { key: 'doc.txt', size: 1 } as ObjectRow;
   const button = (label: string) => [...container.querySelectorAll('button')].find(b => b.textContent?.trim() === label);
   const draft = () => EditorView.findFromDOM(container.querySelector('.cm-editor')!)!;
+  const refresh = () => button('Refresh to update')!.click();
+  const meta = document.createElement('meta');
+  meta.name = 'galiot-build';
+  meta.content = 'a'.repeat(64);
+  document.head.append(meta);
   let navigation!: ReturnType<typeof useFolderNavigation>;
   let closed = 0;
   let saved = 0;
   function Harness() {
     navigation = useFolderNavigation();
     return <>
+      <UpdateNotice />
       {navigation.route?.prefix === 'second/' && <EditorPanel db={db} profile={profile} file={file}
         onClose={() => { closed += 1; }} onSaved={() => { saved += 1; }}
         onDirtyChange={navigation.setEditorDirty} navigationPending={!!navigation.pending} />}
@@ -105,7 +117,12 @@ test.each(['success', 'failure', 'replacement'] as const)('Back protects an undo
   try {
     await act(async () => root.render(<Harness />));
     await act(async () => navigation.navigate({ accountId, prefix: 'second/' }));
+    // Start on a clean editor, then edit while the transfer check is pending.
+    await act(async () => refresh());
     await act(async () => draft().dispatch({ changes: { from: 0, to: 1, insert: 'B' } }));
+    await act(async () => lockSnapshot.resolve({ held: [] }));
+    expect(container.querySelector('aside [role="alert"]')?.textContent).toContain('unsaved editor changes');
+    expect(reload).not.toHaveBeenCalled();
     await act(async () => {
       const save = button('Save & upload')!;
       save.click();
@@ -119,6 +136,9 @@ test.each(['success', 'failure', 'replacement'] as const)('Back protects an undo
     expect(button('Save & upload')!.disabled).toBe(true);
     const unload = () => window.dispatchEvent(new window.Event('beforeunload', { cancelable: true }));
     expect(unload()).toBe(false);
+    await act(async () => refresh());
+    expect(container.querySelector('aside [role="alert"]')?.textContent).toContain('wait for any save to finish');
+    expect(reload).not.toHaveBeenCalled();
 
     await act(async () => window.history.back());
     expect(navigation.pending?.kind).toBe('traverse');
@@ -173,12 +193,23 @@ test.each(['success', 'failure', 'replacement'] as const)('Back protects an undo
       expect(container.textContent).not.toContain('unsaved changes');
       expect(button('Save & upload')!.disabled).toBe(true);
       expect(unload()).toBe(true);
+      const href = window.location.href;
+      expect(window.location.hash).toBe(folderHref(accountId, 'second/'));
+      await act(async () => {
+        refresh();
+        refresh();
+      });
+      expect(reload).toHaveBeenCalledTimes(1);
+      expect(window.location.href).toBe(href);
       await act(async () => window.history.back());
       expect(navigation.pending).toBeNull();
       expect(navigation.route?.prefix).toBe('first/');
     }
+    await act(async () => root.render(null));
+    expect(canReloadApp()).toBe(true);
   } finally {
     await act(async () => root.unmount());
+    reload.mockRestore();
     rpc.mockRestore();
     await window.happyDOM.close();
     for (const name of Object.keys(globals)) {

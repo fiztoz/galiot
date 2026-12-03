@@ -58,6 +58,12 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
 
+  // A build check must never read a cached marker or an offline HTML shell.
+  if (url.origin === self.location.origin && url.pathname === '/app-version.json') {
+    event.respondWith(fetch(event.request, { cache: 'no-store' }));
+    return;
+  }
+
   // 0. API and non-GET -> Network Only, never cached. Session and share-grant
   //    responses must not be stored by the service worker.
   if (url.pathname.startsWith('/api/') || event.request.method !== 'GET') {
