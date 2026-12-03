@@ -392,6 +392,12 @@ failed upload needs a new link. The recipient can upload directly with
 - Uploads are multipart with a part ledger, so a paused or interrupted transfer
   resumes from the parts S3 already acknowledged.
 
+### Transfers in multiple tabs
+
+Tabs open on the same Galiot origin in the same browser profile share the transfer drawer, not their vault unlock state. In an unlocked tab you can **Pause** or **Cancel** a task started in another tab. Only the owner executes it. If its tab closes, a surviving tab (or the next tab you open) marks unfinished work **Paused** after the owner releases its locks; it does not restart it automatically. To resume an upload, reselect the original file. A download resumed in another tab cannot reuse the first tab’s local directory handle.
+
+Use HTTPS or localhost and a browser supporting [Web Locks](https://developer.mozilla.org/en-US/docs/Web/API/Web_Locks_API) and [BroadcastChannel](https://developer.mozilla.org/en-US/docs/Web/API/Broadcast_Channel_API). This is local browser coordination, not synchronization between devices or browser profiles. When upgrading from the previous transfer schema, pause active transfers first and reload all Galiot tabs so they run the same build. [Transfer coordination implementation](../src/transfer/ownership.ts) · [Browser verification](../tests/ui/README.md)
+
 ## 6. Moving connections between people
 
 Three different tools, three different trust levels:

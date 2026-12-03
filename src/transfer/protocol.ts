@@ -90,6 +90,9 @@ export type TransferEvent =
   | { type: 'canceled'; taskId: string }
   | { type: 'error'; taskId: string; message: string };
 
+/** Private worker acknowledgment sent after runtime cleanup has finished. */
+export type TransferWorkerEvent = TransferEvent | { type: 'settled'; taskId: string };
+
 /* ------------------------------------------------------------------ */
 /* Vault port (transfer worker → vault worker)                          */
 /* ------------------------------------------------------------------ */

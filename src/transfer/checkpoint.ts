@@ -16,6 +16,7 @@ export async function uploadFingerprint(file: Blob, signal: AbortSignal): Promis
 
 export const STAGING_DIR = 'galiot-transfers';
 export const TRANSFER_LOCK = 'galiot-transfer-writers';
+export const transferExecutionLock = (taskId: string): string => `galiot-task-${taskId}`;
 
 /** Only remove Galiot's dedicated transfer staging tree. Surface permission and I/O failures. */
 export async function removeStaging(taskId?: string, storage = globalThis.navigator?.storage): Promise<void> {
