@@ -68,7 +68,10 @@ async function checks() {
   const wipeTask = await b.api.enqueue('failed-wipe');
   await active(b.api, wipeTask);
   try { await a.api.failWipe(); throw new Error('Wipe unexpectedly succeeded'); }
-  catch (error) { if (!(error instanceof Error) || error.message !== 'injected wipe failure') throw error; }
+  catch (error) {
+    // The injected Error originates in A's realm, not the harness window.
+    if (typeof error !== 'object' || error === null || !('message' in error) || error.message !== 'injected wipe failure') throw error;
+  }
   const parked = await status(b.api, wipeTask, 'paused');
   await sleep(1200);
   const parkedLater = await b.api.row(wipeTask);
