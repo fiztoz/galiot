@@ -116,14 +116,65 @@ async function scenario() {
   assert(!doc(f).querySelector('input[type=password]') && !calls(f), 'Markdown went through vault shell');
   line('PASS production Markdown share dispatcher and renderer; canned same-origin Markdown response');
 }
+const autoToggle = (f: HTMLIFrameElement) => [...doc(f).querySelectorAll('button')].find(button =>
+  /^(Pause auto-load|Auto-load)$/.test(button.textContent?.trim() ?? ''));
+const loadMore = (f: HTMLIFrameElement) => doc(f).querySelector<HTMLButtonElement>('button[aria-label="Load more objects"]');
+const pagingFixture = (f: HTMLIFrameElement) => (win(f) as unknown as { pagingFixture: {
+  resolve(names: string[], next?: string): void; reject(): void; cached(key: string): Promise<number>;
+} }).pagingFixture;
+
+async function autoPagingScenario() {
+  const url = `/?paging${route('paged/').slice(1)}`;
+  const f = frame(url); f.style.width = '390px';
+  await unlock(f);
+  const nextCalls = () => Number(doc(f).body.dataset.nextCalls ?? 0);
+  await until(() => loadMore(f)?.disabled === false && autoToggle(f)?.textContent === 'Pause auto-load', 'first automatic cursor');
+  autoToggle(f)!.focus();
+  await until(() => doc(f).hasFocus(), 'visible paging frame has focus');
+  assert(nextCalls() === 0 && doc(f).body.innerText.includes('after 5 seconds'), 'Missing delay or explanation');
+  for (const control of [loadMore(f)!, autoToggle(f)!]) {
+    const rect = control.getBoundingClientRect();
+    assert(rect.left >= 0 && rect.right <= 390, 'Pagination control clipped at 390px');
+  }
+  assert(doc(f).documentElement.scrollWidth <= 390, 'Pagination caused horizontal overflow');
+  await sleep(300);
+  assert(nextCalls() === 0, 'Next page was eager');
+  await until(() => nextCalls() === 1, 'actual delayed automatic fetch');
+  const { firstAt, nextAt } = doc(f).body.dataset;
+  assert(Number(nextAt) - Number(firstAt) >= 4900, 'Automatic request did not wait approximately five seconds');
+  const released = win(f).performance.now();
+  pagingFixture(f).resolve(['gamma.txt'], 'cursor-2');
+  await until(() => loadMore(f)?.disabled === false && doc(f).body.innerText.includes('3 loaded items'), 'committed second page');
+  await until(() => nextCalls() === 2, 'automatic rearm after commit');
+  assert(Number(doc(f).body.dataset.nextAt) - released >= 4900, 'Next cursor did not get a new delay');
+  pagingFixture(f).reject();
+  await until(() => loadMore(f)?.textContent === 'Retry loading more', 'automatic failure and retry');
+  await sleep(5200);
+  assert(nextCalls() === 2, 'Automatic failure retried without user action');
+  autoToggle(f)!.click();
+  await until(() => autoToggle(f)?.textContent === 'Auto-load', 'pause auto-load');
+  loadMore(f)!.click();
+  await until(() => nextCalls() === 3 && !!loadMore(f)?.disabled, 'explicit retry in manual mode');
+  pagingFixture(f).resolve(['delta.txt']);
+  await until(() => !loadMore(f) && doc(f).body.innerText.includes('4 loaded items'), 'manual retry committed');
+  const old = doc(f);
+  win(f).location.reload();
+  await until(() => doc(f) !== old, 'paging reload');
+  await unlock(f);
+  await until(() => autoToggle(f)?.textContent === 'Auto-load', 'manual setting survives reload');
+  assert(nextCalls() === 0, 'Manual mode started a continuation on reload');
+  line('PASS 390px controls; real delayed automatic fetch and rearm, no automatic retry on failure, explicit retry, saved manual mode');
+  f.remove();
+}
+
 async function pagingScenario() {
   const pagedUrl = `/?paging${route('paged/').slice(1)}`;
   const f = frame(pagedUrl); f.style.width = '390px';
   await unlock(f);
   const body = () => doc(f).body;
   const row = (name: string) => doc(f).querySelector<HTMLElement>(`[aria-selected][aria-label="${name}"]`);
-  const more = () => doc(f).querySelector<HTMLButtonElement>('button[aria-label="Load more objects"]');
-  const fixture = () => (win(f) as unknown as { pagingFixture: { resolve(names: string[]): void; reject(): void; cached(key: string): Promise<number> } }).pagingFixture;
+  const more = () => loadMore(f);
+  const fixture = () => pagingFixture(f);
   const setInput = (input: HTMLInputElement, value: string) => {
     Object.getOwnPropertyDescriptor(win(f).HTMLInputElement.prototype, 'value')!.set!.call(input, value);
     input.dispatchEvent(new Event('input', { bubbles: true }));
@@ -164,12 +215,12 @@ async function pagingScenario() {
   f.remove();
 
   const g = frame(pagedUrl); await unlock(g);
-  const gb = () => doc(g).querySelector<HTMLButtonElement>('button[aria-label="Load more objects"]');
+  const gb = () => loadMore(g);
   await until(() => gb() && !gb()!.disabled, 'second partial listing'); gb()!.click();
   await until(() => Number(doc(g).body.dataset.nextCalls) === 1, 'late page pending');
   win(g).location.hash = route('other/').slice(1);
   await until(() => doc(g).body.dataset.prefix === 'other/' && !!doc(g).querySelector('[aria-label="elsewhere.txt"]'), 'local navigation');
-  const control = (win(g) as unknown as { pagingFixture: { resolve(names: string[]): void; cached(key: string): Promise<number> } }).pagingFixture;
+  const control = pagingFixture(g);
   control.resolve(['late.txt']); await sleep(300);
   assert(!(await control.cached('paged/late.txt')) && !doc(g).body.innerText.includes('late.txt'), 'Cancelled page committed after navigation');
   line('PASS local navigation cancels a pending page and ignores its late response');
@@ -177,8 +228,17 @@ async function pagingScenario() {
 }
 run.onclick = async () => {
   run.disabled = true; main.replaceChildren(); report.textContent = ''; title.textContent = 'Folder URL checks — running';
-  try { await scenario(); await pagingScenario(); title.textContent = 'PASS — folder URL checks'; }
-  catch (error) { title.textContent = 'FAIL — folder URL checks'; line(String(error)); }
-  finally { run.disabled = false; }
+  const preferenceKey = 'galiot.folder-auto-load';
+  const preference = localStorage.getItem(preferenceKey);
+  try {
+    localStorage.removeItem(preferenceKey);
+    await scenario(); await autoPagingScenario(); await pagingScenario();
+    title.textContent = 'PASS — folder URL checks';
+  } catch (error) { title.textContent = 'FAIL — folder URL checks'; line(String(error)); }
+  finally {
+    if (preference === null) localStorage.removeItem(preferenceKey);
+    else localStorage.setItem(preferenceKey, preference);
+    run.disabled = false;
+  }
 };
 export {};

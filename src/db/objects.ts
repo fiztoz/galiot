@@ -117,7 +117,13 @@ async function profileRevision(tx: Pick<AppDB, 'query'>, id: string) {
   return rows[0].revision;
 }
 
-async function fetchListingPage(db: AppDB, profile: ConnectionRow, prefix: string, append: boolean, signal?: AbortSignal) {
+interface ExpectedListingPage {
+  generation: string;
+  page_count: number;
+  canFetch?: () => boolean;
+}
+
+async function fetchListingPage(db: AppDB, profile: ConnectionRow, prefix: string, append: boolean, signal?: AbortSignal, expected?: ExpectedListingPage) {
   signal?.throwIfAborted();
   const scope = [profile.id, profile.bucket, prefix];
   const start = await db.transaction(async tx => {
@@ -131,7 +137,10 @@ async function fetchListingPage(db: AppDB, profile: ConnectionRow, prefix: strin
       );
       previous = rows[0];
       if (!previous || previous.profile_revision !== revision) throw new Error('Listing changed. Refresh before loading more.');
-      if (!previous.has_more) return { done: { total: await listingTotal(tx, scope), truncated: previous.capped } };
+      if (expected && (previous.generation !== expected.generation || previous.page_count !== expected.page_count)) {
+        throw new Error('Listing changed. Use the current listing.');
+      }
+      if (!previous.has_more) return { done: { total: await listingTotal(tx, scope), truncated: previous.capped, generation: previous.generation } };
       generation = previous.generation;
     } else {
       // Order refreshes before network I/O, without touching the visible listing.
@@ -146,6 +155,7 @@ async function fetchListingPage(db: AppDB, profile: ConnectionRow, prefix: strin
   if (previous && !isValidListingToken(history.at(-1))) {
     throw new Error('Invalid listing continuation token. Refresh the listing.');
   }
+  if (expected?.canFetch && !expected.canFetch()) throw new DOMException('Automatic loading paused', 'AbortError');
   let page: ListObjectsResult;
   try {
     page = await vaultService.call('s3.list', {
@@ -194,13 +204,13 @@ async function fetchListingPage(db: AppDB, profile: ConnectionRow, prefix: strin
       );
       const current = rows[0];
       if (!current || current.profile_revision !== revision) throw new Error('Listing changed. Refresh before loading more.');
-      return { total: await listingTotal(tx, scope), truncated: current.has_more || current.capped };
+      return { total: await listingTotal(tx, scope), truncated: current.has_more || current.capped, generation: current.generation };
     }
     if (!previous) await tx.query(`DELETE FROM objects_cache WHERE ${scopeSQL}`, scope);
     await upsertListingRows(tx, profile.id, profile.bucket, prefix, page, signal);
     const total = await listingTotal(tx, scope);
     signal?.throwIfAborted();
-    return { total, truncated: page.isTruncated };
+    return { total, truncated: page.isTruncated, generation };
   });
 }
 
@@ -210,8 +220,9 @@ export function loadListing(db: AppDB, profile: ConnectionRow, prefix: string, s
 }
 
 /** Resume the committed cursor, including a listing started in another tab. */
-export function loadNextListingPage(db: AppDB, profile: ConnectionRow, prefix: string, signal?: AbortSignal) {
-  return fetchListingPage(db, profile, prefix, true, signal);
+export async function loadNextListingPage(db: AppDB, profile: ConnectionRow, prefix: string, signal?: AbortSignal, expected?: ExpectedListingPage) {
+  const { total, truncated } = await fetchListingPage(db, profile, prefix, true, signal, expected);
+  return { total, truncated };
 }
 
 export interface DeletionPlan {

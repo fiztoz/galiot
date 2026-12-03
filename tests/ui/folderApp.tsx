@@ -21,7 +21,7 @@ const page = (prefix: string, names: string[], next?: string) => ({
 });
 // Controlled responses deliberately ignore cancellation so tests can release a late result.
 Object.assign(window, { pagingFixture: {
-  resolve: (names: string[]) => { const p = pending; pending = undefined; p?.resolve(page('paged/', names)); },
+  resolve: (names: string[], next?: string) => { const p = pending; pending = undefined; p?.resolve(page('paged/', names, next)); },
   reject: () => { const p = pending; pending = undefined; p?.reject(new Error('synthetic failure')); },
   cached: async (key: string) => (await (await seeded).query('SELECT key FROM objects_cache WHERE key = $1', [key])).rows.length,
 } });
@@ -35,9 +35,14 @@ Object.assign(window, { pagingFixture: {
   if (paging) {
     if (prefix === 'paged/' && params.continuationToken) {
       document.body.dataset.nextCalls = String(Number(document.body.dataset.nextCalls ?? 0) + 1);
+      document.body.dataset.nextAt = String(performance.now());
       return new Promise((resolve, reject) => { pending = { resolve, reject }; });
     }
-    return prefix === 'paged/' ? page(prefix, ['alpha.txt', 'beta.txt'], 'cursor-1') : page(prefix, ['elsewhere.txt']);
+    if (prefix === 'paged/') {
+      document.body.dataset.firstAt = String(performance.now());
+      return page(prefix, ['alpha.txt', 'beta.txt'], 'cursor-1');
+    }
+    return page(prefix, ['elsewhere.txt']);
   }
   return {
     objects: Array.from({ length: prefix === 'missing/' ? 0 : 40 }, (_, n) => ({ key: `${prefix}${String(n).padStart(2, '0')}-listing-${calls}.txt`, size: 128, lastModified: '2026-01-01T00:00:00Z', storageClass: 'STANDARD', eTag: 'fixture' })),

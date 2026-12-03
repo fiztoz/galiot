@@ -66,12 +66,25 @@ describe('durable one-page listing', () => {
       tokens.push(token);
       return token ? { ...page('folder/'), prefixes: ['new/'] } : { ...page('file', 'resume'), prefixes: ['folder/'] };
     });
-    expect(await first()).toEqual({ total: 2, truncated: true });
+    expect(await first()).toEqual({ total: 2, truncated: true, generation: expect.any(String) });
     expect(tokens).toEqual([undefined]);
     expect(await more()).toEqual({ total: 3, truncated: false });
     expect(await more()).toEqual({ total: 3, truncated: false });
     expect(tokens).toEqual([undefined, 'resume']);
     expect(await rows()).toContainEqual({ key: 'folder/', is_dir: true });
+  });
+
+  test('an append bound to an old generation or page does not contact the provider', async () => {
+    mockPages(token => token ? page('second', 'next') : page('first', 'start'));
+    const firstGeneration = (await first()).generation;
+    const { generation } = await first();
+    await more();
+    let requests = 0;
+    mockPages(() => { requests++; return page('third'); });
+    for (const position of [{ generation: firstGeneration, page_count: 2 }, { generation, page_count: 1 }]) {
+      await expect(loadNextListingPage(app, profile, '', undefined, position)).rejects.toThrow('Listing changed');
+    }
+    expect(requests).toBe(0);
   });
 
   test('stalled, missing and cyclic cursors leave an explicitly incomplete listing', async () => {

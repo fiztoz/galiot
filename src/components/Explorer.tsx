@@ -1,4 +1,5 @@
-import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { canAutoLoadInTab, readFolderAutoLoad, saveFolderAutoLoad, useFolderAutoLoad, useFolderAutoLoadPreference } from '../lib/useFolderAutoLoad';
 import { useLiveQuery } from '@electric-sql/pglite-react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
@@ -208,6 +209,10 @@ function FolderWorkspace({
   const [search, setSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [loading, setLoading] = useState(true);
+  const [committedGeneration, setCommittedGeneration] = useState<string | null>(null);
+  const autoLoad = useFolderAutoLoadPreference();
+  const autoLoadHintId = useId();
+  const autoLoadAllowed = useRef(false);
   const [loadingPage, setLoadingPage] = useState<ListingPosition | null>(null);
   const [failedPage, setFailedPage] = useState<(ListingPosition & { message: string }) | null>(null);
   const nextRequestRef = useRef<{ page: ListingPosition; controller: AbortController } | null>(null);
@@ -238,11 +243,13 @@ function FolderWorkspace({
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   /** Cloudscape-style density preference, persisted per browser. */
-  const [density, setDensity] = useState<'comfortable' | 'compact'>(() =>
-    typeof localStorage !== 'undefined' && localStorage.getItem('galiot.density') === 'compact'
-      ? 'compact'
-      : 'comfortable',
-  );
+  const [density, setDensity] = useState<'comfortable' | 'compact'>(() => {
+    try {
+      return window.localStorage.getItem('galiot.density') === 'compact' ? 'compact' : 'comfortable';
+    } catch {
+      return 'comfortable';
+    }
+  });
   const rowHeight = density === 'compact' ? COMPACT_ROW_HEIGHT : ROW_HEIGHT;
 
   const anchorKeyRef = useRef<string | null>(null);
@@ -257,7 +264,11 @@ function FolderWorkspace({
   const activeWorkspace = useRef(false);
   useLayoutEffect(() => {
     activeWorkspace.current = !staleProfile;
-    return () => { activeWorkspace.current = false; };
+    return () => {
+      activeWorkspace.current = false;
+      nextRequestRef.current?.controller.abort();
+      nextRequestRef.current = null;
+    };
   }, [staleProfile]);
   const draftSnapshot = useMemo(() => ({ profile, prefix }), [profile, prefix]);
   const handleEditorDirtyChange = useCallback((guarded: boolean) => {
@@ -277,11 +288,14 @@ function FolderWorkspace({
     [profileId, bucket, prefix, profileRevision],
   )?.rows[0] ?? null;
   const stalePartial = listingPage && !listingPage.current_revision && (listingPage.has_more || listingPage.capped);
-  const appendPage = listingPage?.current_revision && listingPage.has_more && !listingPage.capped && !listingPage.malformed ? listingPage : null;
+  // The live query can lag behind a successful refresh or show an old partial
+  // cache after a failed one. Only resume at or beyond our committed refresh.
+  const appendPage = listingPage?.current_revision && listingPage.has_more && !listingPage.capped && !listingPage.malformed &&
+    committedGeneration !== null && BigInt(listingPage.generation) >= BigInt(committedGeneration) ? listingPage : null;
   const loadingNext = samePage(appendPage, loadingPage);
   const nextError = failedPage && samePage(appendPage, failedPage) ? failedPage.message : null;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const pending = nextRequestRef.current;
     if (pending && !samePage(appendPage, pending.page)) {
       pending.controller.abort();
@@ -311,9 +325,13 @@ function FolderWorkspace({
     setLoadingPage(null);
     setFailedPage(null);
     setLoading(true);
+    setCommittedGeneration(null);
     setError(null);
 
     loadListing(db, profile, prefix, controller.signal)
+      .then(({ generation }) => {
+        if (!cancelled) setCommittedGeneration(generation);
+      })
       .catch(async (err: unknown) => {
         if (cancelled) return;
         // A raw `Failed to fetch` tells the user nothing; classify it so the
@@ -569,30 +587,32 @@ function FolderWorkspace({
     nextRequestRef.current = null;
     setLoadingPage(null);
     setFailedPage(null);
+    setCommittedGeneration(null);
+    setLoading(true);
     setReloadNonce((n) => n + 1);
   }, []);
 
-  const handleLoadMore = useCallback(() => {
-    if (loading || !appendPage || samePage(nextRequestRef.current?.page ?? null, appendPage)) return;
-    nextRequestRef.current?.controller.abort();
+  const loadMore = useCallback((automatic: boolean) => {
+    if (!activeWorkspace.current || loading || navigationPending || !appendPage || nextRequestRef.current) return;
+    const canFetch = automatic ? () => autoLoadAllowed.current && readFolderAutoLoad() && canAutoLoadInTab() : undefined;
+    if (canFetch && !canFetch()) return;
     const controller = new AbortController();
     const request = { page: appendPage, controller };
     nextRequestRef.current = request;
     setLoadingPage(appendPage);
     setFailedPage(null);
-    void loadNextListingPage(db, profile, prefix, controller.signal)
+    // Keep the request slot after success until the live query shows a new
+    // cursor, so a click cannot race the commit and request the same page.
+    void loadNextListingPage(db, profile, prefix, controller.signal, { ...appendPage, canFetch })
       .catch((err: unknown) => {
-        if (!controller.signal.aborted) {
+        if (nextRequestRef.current !== request || controller.signal.aborted) return;
+        if (!(err instanceof DOMException && err.name === 'AbortError')) {
           setFailedPage({ ...appendPage, message: err instanceof Error ? err.message : String(err) });
         }
-      })
-      .finally(() => {
-        if (nextRequestRef.current === request) {
-          nextRequestRef.current = null;
-          setLoadingPage(null);
-        }
+        nextRequestRef.current = null;
+        setLoadingPage(null);
       });
-  }, [db, profile, prefix, loading, appendPage]);
+  }, [db, profile, prefix, loading, navigationPending, appendPage]);
 
   /** Arrow-key selection over the visible rows; shift extends from the anchor. */
   const moveSelection = useCallback(
@@ -627,6 +647,12 @@ function FolderWorkspace({
 
   const dialogOpen = paletteOpen || action !== null || details !== null || sharing !== null || bucketSearch !== null || editing !== null ||
     deleteSelection !== null || replacePrompt !== null || shortcutsOpen;
+  const allowAutoLoad = autoLoad && !staleProfile && !navigationPending && !loading && !error && !nextError && !dialogOpen;
+  useLayoutEffect(() => {
+    autoLoadAllowed.current = allowAutoLoad;
+  }, [allowAutoLoad]);
+  useFolderAutoLoad(allowAutoLoad && appendPage && !loadingNext ? `${appendPage.generation}:${appendPage.page_count}` : null,
+    () => loadMore(true));
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -929,7 +955,11 @@ function FolderWorkspace({
   }, [search, handleRefresh, viewMode, showLocal, handleDownload, selectedRows, onBack, density, setViewMode, setShowLocal]);
 
   useEffect(() => {
-    if (typeof localStorage !== 'undefined') localStorage.setItem('galiot.density', density);
+    try {
+      window.localStorage.setItem('galiot.density', density);
+    } catch {
+      // A blocked preference store should not prevent browsing.
+    }
     virtualizer.measure();
   }, [density, virtualizer]);
   const selectedSize = selectedRows.reduce((sum, r) => (r.is_dir ? sum : sum + r.size), 0);
@@ -1361,17 +1391,28 @@ function FolderWorkspace({
         </div>
       )}
 
-      {(appendPage || stalePartial || listingPage?.capped || listingPage?.malformed) && (
-        <div className="flex flex-none min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-zinc-200 dark:border-zinc-800 px-3 py-2 text-xs text-zinc-600 dark:text-zinc-300" aria-live="polite">
-          <span>{stalePartial ? 'Cached listing is incomplete. Refresh to load pages for the updated connection.'
+      {(listingPage?.has_more || listingPage?.capped || listingPage?.malformed) && (
+        <div className="flex flex-none min-w-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-zinc-200 dark:border-zinc-800 px-3 py-2 text-xs text-zinc-600 dark:text-zinc-300">
+          <span aria-live="polite">{stalePartial ? 'Cached listing is incomplete. Refresh to load pages for the updated connection.'
             : listingPage?.malformed ? 'Listing incomplete: the provider returned an invalid continuation token.'
-            : listingPage?.capped ? 'Listing incomplete: listing limit reached.' : 'Folder listing is incomplete.'}</span>
+            : listingPage?.capped ? 'Listing incomplete: listing limit reached.'
+            : committedGeneration === null && !loading ? 'Cached listing is incomplete. Refresh to load more.' : 'Folder listing is incomplete.'}</span>
           {appendPage && (
-            <button type="button" aria-label="Load more objects" onClick={handleLoadMore}
-              disabled={loading || loadingNext}
-              className="shrink-0 rounded-lg px-3 py-1.5 font-medium text-teal-700 dark:text-teal-400 border border-teal-600 disabled:opacity-50">
-              {loadingNext ? 'Loading more…' : nextError ? 'Retry loading more' : 'Load more'}
-            </button>
+            <>
+              <button type="button" aria-label="Load more objects" onClick={() => loadMore(false)}
+                disabled={loading || loadingNext || navigationPending}
+                className="shrink-0 rounded-lg px-2 py-1 font-medium text-teal-700 dark:text-teal-400 border border-teal-600 disabled:opacity-50">
+                {loadingNext ? 'Loading more…' : nextError ? 'Retry loading more' : 'Load more'}
+              </button>
+              <button type="button" aria-describedby={autoLoadHintId}
+                onClick={() => saveFolderAutoLoad(!autoLoad)}
+                className="shrink-0 rounded-lg border border-zinc-400 px-2 py-1 font-medium dark:border-zinc-600">
+                {autoLoad ? 'Pause auto-load' : 'Auto-load'}
+              </button>
+              <span id={autoLoadHintId} className="basis-full">
+                {nextError ? 'Retry to continue loading.' : autoLoad ? 'Next page after 5 seconds in the active tab.' : 'Auto-load paused. Use Load more.'}
+              </span>
+            </>
           )}
           {nextError && <span className="w-full break-words" role="alert">Could not load more: {nextError}</span>}
         </div>

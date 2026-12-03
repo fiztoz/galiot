@@ -266,7 +266,7 @@ async function runBenchmark(signal: AbortSignal, stage: (name: string) => void) 
       const full = available - started;
       firstTimings.push(first);
       fullTimings.push(full);
-      const idle = size > pageSize ? ` and after ${firstPageIdleMs} ms idle` : '';
+      const idle = size > pageSize ? ` and after ${firstPageIdleMs} ms idle in manual mode` : '';
       report('p', `${size.toLocaleString()} objects #${index}: first fresh visible row ${ms(first)} ms; full folder available ${ms(full)} ms. ` +
         `1 call at first render${idle}; ${sample.calls} total calls, ${sample.allowedCalls - 1} Load more clicks; ` +
         `exact cache verified at each page. First-row window: ${describePeer(concurrent)}`);
@@ -278,6 +278,10 @@ async function runBenchmark(signal: AbortSignal, stage: (name: string) => void) 
   status.textContent = 'Benchmark complete — 6 measured refreshes passed';
 }
 
+// Measure scripted manual paging only, even if a peer read takes over five seconds.
+const preferenceKey = 'galiot.folder-auto-load';
+const previousPreference = localStorage.getItem(preferenceKey);
+localStorage.setItem(preferenceKey, 'manual');
 const cancel = new AbortController();
 const limit = deadline();
 void Promise.race([runBenchmark(cancel.signal, limit.stage), limit.expired]).catch(error => {
@@ -285,4 +289,8 @@ void Promise.race([runBenchmark(cancel.signal, limit.stage), limit.expired]).cat
   cancel.abort(error);
   reactRoot.unmount();
   document.getElementById('peer')!.replaceChildren();
-}).finally(limit.clear);
+}).finally(() => {
+  limit.clear();
+  if (previousPreference === null) localStorage.removeItem(preferenceKey);
+  else localStorage.setItem(preferenceKey, previousPreference);
+});

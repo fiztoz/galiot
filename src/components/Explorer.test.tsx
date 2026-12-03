@@ -22,7 +22,7 @@ function page(next?: string, key = 'shared.txt'): ListObjectsResult {
 
 async function withExplorer(run: (fixture: {
   db: PGlite; app: AppDB; profile: ConnectionRow; container: HTMLElement;
-  render: (profile: ConnectionRow) => Promise<void>;
+  render: (profile: ConnectionRow, routePrefix?: string) => Promise<void>;
   until: (ready: () => boolean) => Promise<void>;
   button: (label: string) => HTMLButtonElement | undefined;
 }) => Promise<void>) {
@@ -55,8 +55,8 @@ async function withExplorer(run: (fixture: {
     await run({ db, app, profile, container, until,
       button: label => [...container.querySelectorAll('button')].find(button =>
         button.getAttribute('aria-label') === label || button.textContent?.trim() === label),
-      render: async current => act(async () => root.render(<PGliteProvider db={app}>
-        <Explorer db={app} profile={current} onBack={() => {}} />
+      render: async (current, routePrefix) => act(async () => root.render(<PGliteProvider db={app}>
+        <Explorer db={app} profile={current} routePrefix={routePrefix} onBack={() => {}} />
       </PGliteProvider>)),
     });
   } finally {
@@ -200,6 +200,154 @@ test('an offline refresh after a rename keeps partial cache visibly incomplete w
     await until(() => container.textContent!.includes('Cached listing is incomplete'));
     expect(button('Load more objects')).toBeUndefined();
     expect(container.textContent).toContain('1 loaded item');
+  });
+});
+
+test('opening a cached partial folder with a failed refresh never offers its old cursor', async () => {
+  await withExplorer(async ({ app, profile, render, until, container, button }) => {
+    vaultService.call = (async () => page('old-cursor')) as typeof vaultService.call;
+    await loadListing(app, profile, '');
+    vaultService.call = (async () => { throw new Error('Offline listing'); }) as typeof vaultService.call;
+    await render(profile);
+    await until(() => container.textContent!.includes('Cached listing is incomplete. Refresh to load more.'));
+    expect(button('Load more objects')).toBeUndefined();
+    expect(container.textContent).toContain('1 loaded item');
+  });
+});
+
+test('folder auto-load waits per committed cursor, resets on suspension and stops after a failure', async () => {
+  await withExplorer(async ({ profile, render, until, container, button }) => {
+    let now = 0, timerId = 0;
+    const timers = new Map<number, { due: number; run: () => void }>();
+    const nativeSet = window.setTimeout.bind(window);
+    const nativeClear = window.clearTimeout.bind(window);
+    const setTimeout = (handler: TimerHandler, delay?: number, ...args: unknown[]) => {
+      if (delay !== 5000 || typeof handler !== 'function') return nativeSet(handler, delay, ...args);
+      const id = --timerId;
+      timers.set(id, { due: now + delay, run: () => handler(...args) });
+      return id;
+    };
+    const clearTimeout = (id?: number) => { if (id !== undefined && id < 0) timers.delete(id); else nativeClear(id); };
+    Object.defineProperty(window, 'setTimeout', { configurable: true, value: setTimeout });
+    Object.defineProperty(window, 'clearTimeout', { configurable: true, value: clearTimeout });
+    const advance = async (ms: number) => act(async () => {
+      now += ms;
+      for (const [id, task] of timers) if (task.due <= now) { timers.delete(id); task.run(); }
+    });
+    let visible = true, focused = true, online = true;
+    const network = Object.assign(new window.EventTarget(), { saveData: false });
+    Object.defineProperty(document, 'visibilityState', { get: () => visible ? 'visible' : 'hidden' });
+    Object.defineProperty(document, 'hasFocus', { value: () => focused });
+    Object.defineProperty(window.navigator, 'onLine', { get: () => online });
+    Object.defineProperty(window.navigator, 'connection', { value: network });
+    const connectionChange = () => network.dispatchEvent(new window.Event('change'));
+    const visibilityChange = () => document.dispatchEvent(new window.Event('visibilitychange'));
+    const windowEvent = (name: string) => window.dispatchEvent(new window.Event(name));
+    const tokens: string[] = [];
+    const pending = Promise.withResolvers<ListObjectsResult>();
+    vaultService.call = (async (op: string, args: { continuationToken?: string }) => {
+      expect(op).toBe('s3.list');
+      if (!args.continuationToken) return page('first');
+      tokens.push(args.continuationToken);
+      if (tokens.length === 1) return pending.promise;
+      if (tokens.length === 2) throw new Error('Provider rejected cursor');
+      return page(undefined, 'last.txt');
+    }) as typeof vaultService.call;
+    try {
+      await render(profile);
+      await until(() => timers.size === 1);
+      await advance(4900);
+      visible = false; visibilityChange();
+      await advance(5000);
+      focused = false; windowEvent('blur');
+      visible = true; visibilityChange();
+      await advance(5000);
+      online = false; windowEvent('offline');
+      focused = true; windowEvent('focus');
+      await advance(5000);
+      network.saveData = true; connectionChange();
+      online = true; windowEvent('online');
+      await advance(5000);
+      expect(tokens).toEqual([]);
+      network.saveData = false; connectionChange();
+      await advance(4500);
+      await act(async () => window.dispatchEvent(new window.KeyboardEvent('keydown', { key: '?' })));
+      await until(() => !!button('Close dialog'));
+      await advance(5000);
+      expect(tokens).toEqual([]);
+      await act(async () => button('Close dialog')!.click());
+      await advance(4000);
+      // An unrelated render must not reset the remaining second.
+      await render(profile);
+      await advance(999);
+      expect(tokens).toEqual([]);
+      const more = button('Load more objects')!;
+      await advance(1);
+      await act(async () => { more.click(); more.click(); });
+      await until(() => more.disabled && tokens.length === 1);
+      await advance(5000);
+      expect(tokens).toEqual(['first']);
+      await act(async () => pending.resolve(page('second', 'other.txt')));
+      await until(() => timers.size === 1 && !more.disabled);
+      await advance(4999);
+      expect(tokens).toEqual(['first']);
+      await advance(1);
+      await until(() => more.textContent === 'Retry loading more');
+      await advance(10000);
+      expect(tokens).toEqual(['first', 'second']);
+      await act(async () => more.click());
+      await until(() => container.textContent!.includes('3 loaded items'));
+      expect(tokens).toEqual(['first', 'second', 'second']);
+    } finally {
+      Object.defineProperty(window, 'setTimeout', { configurable: true, value: nativeSet });
+      Object.defineProperty(window, 'clearTimeout', { configurable: true, value: nativeClear });
+    }
+  });
+});
+
+test('a preference change in another tab pauses and resumes the mounted workspace', async () => {
+  await withExplorer(async ({ profile, render, until, button }) => {
+    vaultService.call = (async () => page('next')) as typeof vaultService.call;
+    await render(profile);
+    await until(() => !!button('Pause auto-load'));
+    for (const [value, label] of [['manual', 'Auto-load'], ['auto', 'Pause auto-load']] as const) {
+      await act(async () => {
+        window.localStorage.setItem('galiot.folder-auto-load', value);
+        window.dispatchEvent(Object.assign(new window.Event('storage'), { key: 'galiot.folder-auto-load' }));
+      });
+      await until(() => !!button(label));
+    }
+  });
+});
+
+test('manual page preference survives folder remounts', async () => {
+  await withExplorer(async ({ profile, render, until, button }) => {
+    vaultService.call = (async () => page('next')) as typeof vaultService.call;
+    await render(profile);
+    await until(() => !!button('Pause auto-load'));
+    await act(async () => button('Pause auto-load')!.click());
+    await render(profile, 'next-folder/');
+    await until(() => !!button('Auto-load'));
+    expect(window.localStorage.getItem('galiot.folder-auto-load')).toBe('manual');
+  });
+});
+
+test('blocked storage still allows pausing across folders for the current document', async () => {
+  await withExplorer(async ({ profile, render, until, button }) => {
+    const storage = window.localStorage;
+    Object.defineProperty(window, 'localStorage', { configurable: true, get: () => { throw new DOMException('Blocked', 'SecurityError'); } });
+    vaultService.call = (async () => page('next')) as typeof vaultService.call;
+    try {
+      await render(profile);
+      await until(() => !!button('Pause auto-load'));
+      await act(async () => button('Pause auto-load')!.click());
+      await render(profile, 'next-folder/');
+      await until(() => !!button('Auto-load'));
+    } finally {
+      Object.defineProperty(window, 'localStorage', { configurable: true, value: storage });
+      // Clear the in-memory fallback through the normal control.
+      await act(async () => button('Auto-load')?.click());
+    }
   });
 });
 
