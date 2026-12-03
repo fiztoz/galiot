@@ -36,6 +36,7 @@ import { detectLanguage, hasTypeClue, isMarkdownFile, mediaKind, type EditorLang
 import { SNIFF_LIMIT, sampleStream, sniffBytes } from './sniff';
 import { languageSupport } from './languages';
 import { formatBytes } from '../lib/format';
+import { BEFORE_APP_RELOAD } from '../lib/appReload';
 import { useFocusTrap } from '../lib/useFocusTrap';
 import { FilePreview } from './FilePreview';
 import { MarkdownPreview } from './MarkdownPreview';
@@ -263,6 +264,14 @@ export function EditorPanel({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [requestClose, confirmingClose, navigationPending]);
+
+  useLayoutEffect(() => {
+    const onBeforeAppReload = (event: Event) => {
+      if (shouldGuardExit()) event.preventDefault();
+    };
+    window.addEventListener(BEFORE_APP_RELOAD, onBeforeAppReload);
+    return () => window.removeEventListener(BEFORE_APP_RELOAD, onBeforeAppReload);
+  }, [shouldGuardExit]);
 
   useEffect(() => {
     if (!dirty && operationKind !== 'save') return;

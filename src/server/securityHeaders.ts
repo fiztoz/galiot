@@ -24,7 +24,9 @@ const GLOBAL_HEADERS: Record<string, string> = {
 /** Hashed build assets are immutable; everything else must revalidate. */
 export function headersForPath(pathname: string): Record<string, string> {
   const headers = { ...GLOBAL_HEADERS };
-  if (pathname.startsWith('/assets/')) {
+  if (pathname === '/app-version.json') {
+    headers['Cache-Control'] = 'no-store';
+  } else if (pathname.startsWith('/assets/')) {
     headers['Cache-Control'] = 'public, max-age=31536000, immutable';
   } else {
     headers['Cache-Control'] = 'no-cache';

@@ -3,8 +3,10 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { s3ProxyPlugin } from "./src/server/vite.ts";
 
+import { buildMarkerPlugin } from "./scripts/buildMarker.ts";
+
 export default defineConfig({
-  plugins: [react(), tailwindcss(), s3ProxyPlugin()],
+  plugins: [react(), tailwindcss(), s3ProxyPlugin(), buildMarkerPlugin()],
   resolve: {
     alias: {
       "@": import.meta.dirname + "/src",
