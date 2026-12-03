@@ -20,6 +20,7 @@ import {
   Sigma,
   Upload,
   AlertTriangle,
+  ExternalLink,
 } from 'lucide-react';
 import type { AppDB, ConnectionRow, ObjectRow } from '../db/client';
 import { loadListing, deleteKeys, forgetCachedFolder, harvestFolderStats, listingCredentials, planDeletion, profileConfig, type DeletionPlan } from '../db/objects';
@@ -60,6 +61,7 @@ import { BucketSearchDialog } from './BucketSearchDialog';
 import { hasTypeClue, isTextualFilename, mediaKind } from '../editor/filetypes';
 import { ShareDialog } from './ShareDialog';
 import { SHARE_TARGET_QUERY, shareTargetParams, type ShareTarget } from '../s3/links';
+import { folderCrumbs, folderHref } from '../lib/folderRoute';
 
 /**
  * Shown when the editor chunk cannot load. After a redeploy an open tab still
@@ -106,25 +108,15 @@ interface ExplorerProps {
   db: AppDB;
   profile: ConnectionRow;
   onBack: () => void;
-}
-
-interface Crumb {
-  name: string;
-  path: string;
+  routePrefix?: string;
+  onNavigate?: (prefix: string) => void;
+  pathname?: string;
+  onEditorDirtyChange?: (dirty: boolean) => void;
+  navigationPending?: boolean;
 }
 
 type ViewMode = 'list' | 'grid';
 type BusyAction = 'delete' | 'download' | 'stats' | null;
-
-function toCrumbs(prefix: string): Crumb[] {
-  if (!prefix) return [];
-  const parts = prefix.split('/').filter(Boolean);
-  let acc = '';
-  return parts.map((part) => {
-    acc += `${part}/`;
-    return { name: part, path: acc };
-  });
-}
 
 function lastSegment(key: string): string {
   const trimmed = key.endsWith('/') ? key.slice(0, -1) : key;
@@ -145,13 +137,35 @@ interface LassoState {
   height: number;
 }
 
-export function Explorer({ db, profile, onBack }: ExplorerProps) {
-  const [prefix, setPrefix] = useState('');
-  const [search, setSearch] = useState('');
-  const [debouncedSearch, setDebouncedSearch] = useState('');
+export function Explorer(props: ExplorerProps) {
+  const [localPrefix, setPrefix] = useState('');
+  const prefix = props.routePrefix ?? localPrefix;
   const [filters, setFilters] = useState<FilterPanelState>(EMPTY_FILTER_PANEL);
   const [viewMode, setViewMode] = useState<ViewMode>('list');
-  const [loading, setLoading] = useState(false);
+  const [showLocal, setShowLocal] = useState(false);
+  // Replace the folder-scoped state before rendering a new listing.
+  return <FolderWorkspace key={JSON.stringify([props.profile.id, props.profile.bucket, prefix])}
+    {...props} prefix={prefix} navigateTo={props.onNavigate ?? setPrefix}
+    filters={filters} setFilters={setFilters} viewMode={viewMode} setViewMode={setViewMode}
+    showLocal={showLocal} setShowLocal={setShowLocal} />;
+}
+
+function FolderWorkspace({
+  db, profile, onBack, prefix, pathname, navigateTo, onEditorDirtyChange, navigationPending,
+  filters, setFilters, viewMode, setViewMode, showLocal, setShowLocal,
+}: ExplorerProps & {
+  prefix: string;
+  navigateTo: (prefix: string) => void;
+  filters: FilterPanelState;
+  setFilters: (value: FilterPanelState) => void;
+  viewMode: ViewMode;
+  setViewMode: (value: ViewMode) => void;
+  showLocal: boolean;
+  setShowLocal: React.Dispatch<React.SetStateAction<boolean>>;
+}) {
+  const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set());
   /** Keys snapshotted when Delete was pressed; the dialog confirms exactly these. */
@@ -162,7 +176,6 @@ export function Explorer({ db, profile, onBack }: ExplorerProps) {
   const [containerWidth, setContainerWidth] = useState(0);
   const [lasso, setLasso] = useState<LassoState | null>(null);
   const [draggingFiles, setDraggingFiles] = useState(false);
-  const [showLocal, setShowLocal] = useState(false);
   const [editing, setEditing] = useState<ObjectRow | null>(null);
   /** Pending overwrite confirmation for a local download (replaces window.confirm). */
   const [replacePrompt, setReplacePrompt] = useState<{
@@ -340,21 +353,15 @@ export function Explorer({ db, profile, onBack }: ExplorerProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [viewMode, gridColumns, rows.length]);
 
-  // Reset selection, lasso and scroll when the view context changes.
+  // A changed search invalidates selection even within the same folder.
   useEffect(() => {
-    setSelected(new Set());
+    setSelected(current => current.size ? new Set() : current);
     anchorKeyRef.current = null;
     lassoOriginRef.current = null;
     setLasso(null);
     setDeleteSelection(null);
     setNotice(null);
-  }, [prefix, debouncedSearch]);
-
-  const navigateTo = useCallback((nextPrefix: string) => {
-    setPrefix(nextPrefix);
-    setSearch('');
-    setDebouncedSearch('');
-  }, []);
+  }, [debouncedSearch]);
 
   const handleRowClick = useCallback(
     (event: React.MouseEvent, row: ObjectRow, index: number) => {
@@ -508,6 +515,9 @@ export function Explorer({ db, profile, onBack }: ExplorerProps) {
         event.preventDefault();
         moveSelection(event.key === 'ArrowDown' ? 1 : -1, event.shiftKey);
       } else if (event.key === 'Enter' && selected.size === 1) {
+        // Let the focused control perform its native action (especially the
+        // new-tab and breadcrumb links), regardless of table selection.
+        if (event.defaultPrevented || (target instanceof Element && target.closest('a[href], button, [role="button"]'))) return;
         const row = rows.find((candidate) => selected.has(candidate.key));
         if (row) {
           event.preventDefault();
@@ -729,7 +739,16 @@ export function Explorer({ db, profile, onBack }: ExplorerProps) {
     [rows],
   );
 
-  const crumbs = useMemo(() => toCrumbs(prefix), [prefix]);
+  const crumbs = useMemo(() => folderCrumbs(prefix).map(crumb => ({
+    ...crumb, href: folderHref(profileId, crumb.path, pathname),
+  })), [prefix, profileId, pathname]);
+  const parent = crumbs.at(-2);
+  const rootHref = folderHref(profileId, '', pathname);
+  const followFolder = (event: React.MouseEvent<HTMLAnchorElement>, path: string) => {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    navigateTo(path);
+  };
   const totalVisibleSize = useMemo(
     () => rows.reduce((sum, r) => (r.is_dir ? sum : sum + r.size), 0),
     [rows],
@@ -756,7 +775,7 @@ export function Explorer({ db, profile, onBack }: ExplorerProps) {
     ];
     // Selection-aware actions rank first while something is selected.
     return selectedRows.length > 0 ? [download, ...base] : [...base, download];
-  }, [search, handleRefresh, viewMode, showLocal, handleDownload, selectedRows, onBack, density]);
+  }, [search, handleRefresh, viewMode, showLocal, handleDownload, selectedRows, onBack, density, setViewMode, setShowLocal]);
 
   useEffect(() => {
     if (typeof localStorage !== 'undefined') localStorage.setItem('galiot.density', density);
@@ -903,7 +922,7 @@ export function Explorer({ db, profile, onBack }: ExplorerProps) {
 
   return (
     <>
-    <div className="flex-1 min-h-0 min-w-0 flex">
+    <div className="flex-1 min-h-0 min-w-0 flex" inert={navigationPending}>
       {showLocal && (
         <LocalPane
           onDownloadToLocal={(items, handle) => void handleDownloadToLocal(items, handle)}
@@ -931,9 +950,10 @@ export function Explorer({ db, profile, onBack }: ExplorerProps) {
             className="flex items-center gap-0.5 text-sm min-w-0 flex-1 overflow-x-auto whitespace-nowrap"
             aria-label="Folder path"
           >
-            <button
-              type="button"
-              onClick={() => navigateTo('')}
+            <a
+              href={rootHref}
+              aria-current={prefix === '' ? 'page' : undefined}
+              onClick={(event) => followFolder(event, '')}
               className={`px-1.5 py-1 rounded font-medium transition-colors ${
                 prefix === ''
                   ? 'text-teal-700 dark:text-teal-400'
@@ -941,13 +961,14 @@ export function Explorer({ db, profile, onBack }: ExplorerProps) {
               }`}
             >
               <span className="font-mono text-xs">{bucket}</span>
-            </button>
+            </a>
             {crumbs.map((crumb, i) => (
               <span key={crumb.path} className="flex items-center">
                 <ChevronRight size={13} className="flex-none text-zinc-500 mx-0.5" />
-                <button
-                  type="button"
-                  onClick={() => navigateTo(crumb.path)}
+                <a
+                  href={crumb.href}
+                  aria-current={i === crumbs.length - 1 ? 'page' : undefined}
+                  onClick={(event) => followFolder(event, crumb.path)}
                   className={`px-1.5 py-1 rounded text-xs transition-colors ${
                     i === crumbs.length - 1
                       ? 'font-semibold text-teal-700 dark:text-teal-400'
@@ -955,7 +976,7 @@ export function Explorer({ db, profile, onBack }: ExplorerProps) {
                   }`}
                 >
                   {crumb.name}
-                </button>
+                </a>
               </span>
             ))}
           </nav>
@@ -1232,7 +1253,7 @@ export function Explorer({ db, profile, onBack }: ExplorerProps) {
       >
         {rows.length === 0 ? (
           <div className="h-full flex flex-col items-center justify-center text-center p-8">
-            {loading ? (
+            {loading || (!error && !liveRows) ? (
               <>
                 <div className="animate-spin rounded-full h-7 w-7 border-b-2 border-teal-600"></div>
                 <p className="mt-3 text-sm text-zinc-500 dark:text-zinc-400">Loading listing…</p>
@@ -1290,8 +1311,23 @@ export function Explorer({ db, profile, onBack }: ExplorerProps) {
               <>
                 <Folder size={28} className="text-zinc-300 dark:text-zinc-600 mb-3" />
                 <p className="text-sm font-medium text-zinc-600 dark:text-zinc-300">
-                  This folder is empty
+                  {prefix ? 'No objects were found at this prefix' : 'This bucket is empty'}
                 </p>
+                {prefix && (
+                  <>
+                    <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">
+                      The folder may be empty or may no longer exist.
+                    </p>
+                    <div className="mt-3 flex gap-3 text-xs font-medium text-teal-600 dark:text-teal-400">
+                      {parent && (
+                        <a className="hover:underline" href={parent.href}
+                          onClick={(event) => followFolder(event, parent.path)}>Go to parent folder</a>
+                      )}
+                      <a className="hover:underline" href={rootHref}
+                        onClick={(event) => followFolder(event, '')}>Go to bucket root</a>
+                    </div>
+                  </>
+                )}
                 <button
                   type="button"
                   onClick={handleRefresh}
@@ -1373,8 +1409,12 @@ export function Explorer({ db, profile, onBack }: ExplorerProps) {
                         } ${isSearching ? 'font-mono text-xs' : ''}`}
                         title={isSearching ? row.key : undefined}
                       >
-                        {isSearching ? row.key : row.filename}
+                        {isSearching ? row.key : row.filename || (row.is_dir ? '/' : '')}
                       </span>
+                      {row.is_dir && <a href={folderHref(profileId, row.key, pathname)} target="_blank" rel="noopener noreferrer"
+                        aria-label={`Open ${row.filename || '/'} folder in new tab`} title="Open folder in new tab"
+                        onClick={(event) => event.stopPropagation()} onDoubleClick={(event) => event.stopPropagation()}
+                        className="flex-none rounded p-1 text-zinc-500 hover:text-teal-600 focus-visible:outline-2 focus-visible:outline-teal-500"><ExternalLink size={13} /></a>}
                       {isArchiveClass(row.storage_class) && (
                         <Snowflake
                           size={11}
@@ -1404,10 +1444,9 @@ export function Explorer({ db, profile, onBack }: ExplorerProps) {
                 const isSelected = selected.has(row.key);
 
                 cells.push(
-                  <button
+                  <div
                     key={row.key}
                     id={objectOptionId(index)}
-                    type="button"
                     role="option"
                     aria-selected={isSelected}
                     aria-label={row.is_dir ? `${isSearching ? row.key : row.filename} (folder)` : (isSearching ? row.key : row.filename)}
@@ -1435,10 +1474,14 @@ export function Explorer({ db, profile, onBack }: ExplorerProps) {
                         className={`truncate text-xs ${
                           row.is_dir ? 'font-medium text-zinc-800 dark:text-zinc-100' : 'text-zinc-600 dark:text-zinc-300'
                         }`}
-                        title={isSearching ? row.key : row.filename}
+                        title={isSearching ? row.key : row.filename || (row.is_dir ? '/' : '')}
                       >
                         {isSearching ? row.key : row.filename}
                       </span>
+                      {row.is_dir && <a href={folderHref(profileId, row.key, pathname)} target="_blank" rel="noopener noreferrer"
+                        aria-label={`Open ${row.filename || '/'} folder in new tab`} title="Open folder in new tab"
+                        onClick={(event) => event.stopPropagation()} onDoubleClick={(event) => event.stopPropagation()}
+                        className="flex-none rounded p-1 text-zinc-500 hover:text-teal-600 focus-visible:outline-2 focus-visible:outline-teal-500"><ExternalLink size={13} /></a>}
                       {isArchiveClass(row.storage_class) && (
                         <Snowflake
                           size={11}
@@ -1451,7 +1494,7 @@ export function Explorer({ db, profile, onBack }: ExplorerProps) {
                       {row.is_dir ? 'Folder' : formatBytes(row.size)} ·{' '}
                       {formatDate(row.last_modified)}
                     </span>
-                  </button>,
+                  </div>,
                 );
               }
 
@@ -1671,6 +1714,8 @@ export function Explorer({ db, profile, onBack }: ExplorerProps) {
               onNextImage={adjacentImages?.next}
               onClose={() => setEditing(null)}
               onSaved={handleRefresh}
+              onDirtyChange={onEditorDirtyChange}
+              navigationPending={navigationPending}
             />
           </Suspense>
         )}

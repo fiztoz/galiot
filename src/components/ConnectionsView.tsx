@@ -1,4 +1,4 @@
-import { useEffect, useCallback, useState } from 'react';
+import { useEffect, useCallback, useRef, useState } from 'react';
 import { BRAND } from '../branding';
 import { useLiveQuery } from '@electric-sql/pglite-react';
 import {
@@ -15,7 +15,6 @@ import {
   Share2,
   FileUp,
 } from 'lucide-react';
-import { useRef } from 'react';
 import { ShareConnectionDialog } from './ShareConnectionDialog';
 import { parseConnectionShare, type ConnectionShare } from '../vault/share';
 import { useFocusTrap } from '../lib/useFocusTrap';
@@ -26,6 +25,8 @@ import { ProxyAccessPanel } from './ProxyAccessPanel';
 import { GaleonImportDialog } from './GaleonImportDialog';
 import { VaultSettings } from './VaultSettings';
 import { Explorer } from './Explorer';
+import { ConfirmDialog } from './ConfirmDialog';
+import { useFolderNavigation } from '../lib/useFolderNavigation';
 
 interface ConnectionsViewProps {
   db: AppDB;
@@ -42,8 +43,71 @@ function hostOf(endpoint: string): string {
 }
 
 export function ConnectionsView({ db }: ConnectionsViewProps) {
+  const { route, navigate, pending, discard, stay, setEditorDirty, addressChanged } = useFolderNavigation();
+  const connections = useLiveQuery<ConnectionRow>(
+    `SELECT ${CONNECTION_COLUMNS} FROM profiles ORDER BY name ASC`,
+  );
+  const accountId = route?.accountId;
+  const active = accountId ? connections?.rows.find((row) => row.id === accountId) : undefined;
+  const openPrefix = useCallback((prefix: string) => {
+    if (accountId) navigate({ accountId, prefix });
+  }, [accountId, navigate]);
+  const openConnections = useCallback(() => navigate(null), [navigate]);
+
+  if (active && route) {
+    return (
+      <>
+        <Explorer
+          key={active.id}
+          db={db}
+          profile={active}
+          routePrefix={route.prefix}
+          pathname={window.location.pathname}
+          onNavigate={openPrefix}
+          onBack={openConnections}
+          onEditorDirtyChange={setEditorDirty}
+          navigationPending={pending !== null}
+        />
+        {addressChanged && (
+          <p role="status" className="fixed bottom-4 left-4 z-50 rounded-lg bg-amber-100 p-3 text-sm text-amber-950">
+            The browser address and this folder differ. Use a folder link or the browser history to continue.
+          </p>
+        )}
+        {pending && (
+          <ConfirmDialog
+            title="Leave this folder?"
+            message="You have unsaved changes. Leaving will discard your draft."
+            confirmLabel="Discard and leave"
+            cancelLabel="Keep editing"
+            tone="danger"
+            onConfirm={discard}
+            onCancel={stay}
+          />
+        )}
+      </>
+    );
+  }
+
+  if (!connections) {
+    return (
+      <div className="flex-1 flex flex-col items-center justify-center p-6">
+        <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-teal-600"></div>
+        <p className="mt-4 text-sm text-zinc-500 dark:text-zinc-400 font-medium">Loading connections…</p>
+      </div>
+    );
+  }
+
+  return <ConnectionsHome db={db} rows={connections.rows} unavailable={route !== null}
+    onOpen={(id) => navigate({ accountId: id, prefix: '' })} onDismiss={openConnections} />;
+}
+
+function ConnectionsHome({ db, rows, unavailable, onOpen, onDismiss }: ConnectionsViewProps & {
+  rows: ConnectionRow[];
+  unavailable: boolean;
+  onOpen: (id: string) => void;
+  onDismiss: () => void;
+}) {
   const [dialogOpen, setDialogOpen] = useState(false);
-  const [activeId, setActiveId] = useState<string | null>(null);
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -63,12 +127,6 @@ export function ConnectionsView({ db }: ConnectionsViewProps) {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [settingsOpen]);
 
-  const connections = useLiveQuery<ConnectionRow>(
-    `SELECT ${CONNECTION_COLUMNS} FROM profiles ORDER BY name ASC`,
-  );
-
-  const rows = connections?.rows ?? [];
-  const active = activeId ? rows.find((r) => r.id === activeId) ?? null : null;
   const editing = editingId ? rows.find((r) => r.id === editingId) ?? null : null;
   const sharing = sharingId ? rows.find((r) => r.id === sharingId) ?? null : null;
 
@@ -100,19 +158,6 @@ export function ConnectionsView({ db }: ConnectionsViewProps) {
     },
     [db],
   );
-
-  if (active) {
-    return <Explorer db={db} profile={active} onBack={() => setActiveId(null)} />;
-  }
-
-  if (!connections) {
-    return (
-      <div className="flex-1 flex flex-col items-center justify-center p-6">
-        <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-teal-600"></div>
-        <p className="mt-4 text-sm text-zinc-500 dark:text-zinc-400 font-medium">Loading connections…</p>
-      </div>
-    );
-  }
 
   return (
     <div className="flex-1 min-h-0 overflow-y-auto">
@@ -182,6 +227,13 @@ export function ConnectionsView({ db }: ConnectionsViewProps) {
           </div>
         </div>
 
+        {unavailable && (
+          <div role="alert" className="mb-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-300">
+            This connection is not available in this browser. Choose another connection below.
+            <button type="button" className="ml-2 underline" onClick={onDismiss}>Dismiss</button>
+          </div>
+        )}
+
         {(deleteError || importError) && (
           <div className="mb-4 p-3 bg-red-50 dark:bg-red-900/20 text-red-600 dark:text-red-400 text-sm rounded-lg border border-red-100 dark:border-red-900/30">
             {deleteError ?? importError}
@@ -230,7 +282,7 @@ export function ConnectionsView({ db }: ConnectionsViewProps) {
                   <button
                     type="button"
                     aria-label={`Open ${row.name}`}
-                    onClick={() => setActiveId(row.id)}
+                    onClick={() => onOpen(row.id)}
                     className="group/open min-w-0 flex-1 cursor-pointer text-left focus-visible:outline-hidden after:absolute after:-inset-px after:rounded-xl focus-visible:after:outline-2 focus-visible:after:outline-offset-2 focus-visible:after:outline-teal-500"
                   >
                     <span className="font-semibold text-zinc-900 dark:text-zinc-50 group-hover/open:text-teal-700 dark:group-hover/open:text-teal-400 flex items-center gap-1.5">
@@ -377,7 +429,7 @@ export function ConnectionsView({ db }: ConnectionsViewProps) {
               onLocked={() => setSettingsOpen(false)}
               onDeleted={() => {
                 setSettingsOpen(false);
-                setActiveId(null);
+                onDismiss();
               }}
             />
           </div>

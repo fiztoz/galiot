@@ -12,7 +12,7 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM
 bun scripts/copy-pdfjs-assets.ts
 bun ./node_modules/vite/bin/vite.js build --config tests/ui/vite.config.ts --outDir "$out/dist"
-printf '\nOpen http://127.0.0.1:5187/tests/ui/checks.html and choose Run local fixture checks. Ctrl-C stops it.\n'
+printf '\nOpen http://127.0.0.1:5187/tests/ui/checks.html and choose Run local fixture checks.\nFolder routing and timings: http://127.0.0.1:5187/tests/ui/folderChecks.html → Run folder checks. Ctrl-C stops it.\n'
 node ./node_modules/vite/bin/vite.js preview --config tests/ui/vite.config.ts --outDir "$out/dist" &
 pid=$!
 wait "$pid"

@@ -47,6 +47,8 @@ interface EditorPanelProps {
   file: ObjectRow;
   onClose: () => void;
   onSaved: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
+  navigationPending?: boolean;
   onPreviousImage?: () => void;
   onNextImage?: () => void;
 }
@@ -138,7 +140,9 @@ function baseExtensions(support: Extension | undefined): Extension[] {
   ];
 }
 
-export function EditorPanel({ db, profile, file, onClose, onSaved, onPreviousImage, onNextImage }: EditorPanelProps) {
+export function EditorPanel({
+  db, profile, file, onClose, onSaved, onDirtyChange, navigationPending, onPreviousImage, onNextImage,
+}: EditorPanelProps) {
   const filename = useMemo(() => file.filename || file.key.split('/').pop() || file.key, [file]);
   const [mode, setMode] = useState<Mode>('edit');
   const [loading, setLoading] = useState(true);
@@ -148,7 +152,21 @@ export function EditorPanel({ db, profile, file, onClose, onSaved, onPreviousIma
   const [eTag, setETag] = useState<string | null>(null);
   const [contentType, setContentType] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [dirty, setDirty] = useState(false);
+  const [dirty, setDirtyState] = useState(false);
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      onDirtyChange?.(false);
+    };
+  }, [onDirtyChange]);
+  const setDirty = useCallback((value: boolean) => {
+    if (!mounted.current) return;
+    // A history event can follow a CodeMirror update before React commits.
+    onDirtyChange?.(value);
+    setDirtyState(value);
+  }, [onDirtyChange]);
   const [original, setOriginal] = useState('');
   const [media, setMedia] = useState<PreviewKind | null>(() =>
     mediaKind(filename, file.content_type),
@@ -212,6 +230,7 @@ export function EditorPanel({ db, profile, file, onClose, onSaved, onPreviousIma
   }, [dirty, onClose]);
 
   useEffect(() => {
+    if (navigationPending) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && !event.defaultPrevented && !saving) {
         if (confirmingClose) setConfirmingClose(false);
@@ -220,7 +239,7 @@ export function EditorPanel({ db, profile, file, onClose, onSaved, onPreviousIma
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [requestClose, confirmingClose, saving]);
+  }, [requestClose, confirmingClose, saving, navigationPending]);
 
   useEffect(() => {
     if (!dirty) return;
@@ -320,7 +339,7 @@ export function EditorPanel({ db, profile, file, onClose, onSaved, onPreviousIma
     }
     void load();
     return () => { active = false; };
-  }, [readRemote, readSample, file.content_type, filename]);
+  }, [readRemote, readSample, file.content_type, filename, setDirty]);
 
   // Mount the CodeMirror view for the loaded text.
   useEffect(() => {
@@ -362,7 +381,7 @@ export function EditorPanel({ db, profile, file, onClose, onSaved, onPreviousIma
           highlightChanges: true,
         });
     return () => view.destroy();
-  }, [mode, loading, error, media, original, eTag, langSupport, langResolved]);
+  }, [mode, loading, error, media, original, eTag, langSupport, langResolved, setDirty]);
 
   const handleSave = useCallback(async () => {
     if (!isStrongETag(eTag) || saving) return;
@@ -390,7 +409,7 @@ export function EditorPanel({ db, profile, file, onClose, onSaved, onPreviousIma
     } finally {
       setSaving(false);
     }
-  }, [db, profile, file.key, onSaved, saving, eTag, contentType]);
+  }, [db, profile, file.key, onSaved, saving, eTag, contentType, setDirty]);
 
   async function compareLatest() {
     setSaving(true);
