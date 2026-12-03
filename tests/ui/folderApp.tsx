@@ -21,8 +21,8 @@ let calls = 0;
   document.body.dataset.calls = String(++calls);
   document.body.dataset.prefix = prefix;
   return {
-    objects: Array.from({ length: 40 }, (_, n) => ({ key: `${prefix}${String(n).padStart(2, '0')}-listing-${calls}.txt`, size: 128, lastModified: '2026-01-01T00:00:00Z', storageClass: 'STANDARD', eTag: 'fixture' })),
-    prefixes: [`${prefix}child/`], isTruncated: false,
+    objects: Array.from({ length: prefix === 'missing/' ? 0 : 40 }, (_, n) => ({ key: `${prefix}${String(n).padStart(2, '0')}-listing-${calls}.txt`, size: 128, lastModified: '2026-01-01T00:00:00Z', storageClass: 'STANDARD', eTag: 'fixture' })),
+    prefixes: prefix === 'missing/' ? [] : [`${prefix}child/`], isTruncated: false,
   };
 };
 const seeded = (async () => {

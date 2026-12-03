@@ -20,7 +20,7 @@ const doc = (f: HTMLIFrameElement) => f.contentDocument!;
 const win = (f: HTMLIFrameElement) => f.contentWindow! as Window & typeof globalThis;
 const calls = (f: HTMLIFrameElement) => Number(doc(f).body?.dataset.calls ?? 0);
 const anchor = (f: HTMLIFrameElement, prefix: string) => doc(f).querySelector<HTMLAnchorElement>(`nav a[href="${route(prefix)}"]`);
-const child = (f: HTMLIFrameElement) => doc(f).querySelector<HTMLElement>('[role="option"][aria-label="child (folder)"]')!;
+const child = (f: HTMLIFrameElement) => doc(f).querySelector<HTMLElement>('[aria-selected][aria-label="child (folder)"]')!;
 async function unlock(f: HTMLIFrameElement) {
   await until(() => doc(f).querySelector('input[type="password"]'), 'real Unlock form');
   assert(calls(f) === 0 && !child(f), 'Explorer listed while gate closed');
@@ -33,7 +33,7 @@ async function listing(f: HTMLIFrameElement, prefix: string, after = 0) {
   await until(() => {
     const count = calls(f);
     if (count <= after || doc(f).body.dataset.prefix !== prefix || win(f).location.hash !== route(prefix).slice(1)) return false;
-    const rect = doc(f).querySelector(`[role="option"][aria-label="00-listing-${count}.txt"]`)?.getBoundingClientRect();
+    const rect = doc(f).querySelector(`[aria-selected][aria-label="00-listing-${count}.txt"]`)?.getBoundingClientRect();
     return rect && rect.width > 0 && rect.height > 0 && rect.top >= 0 && rect.bottom <= win(f).innerHeight;
   }, `fresh visible row for ${JSON.stringify(prefix)}`);
 }
@@ -56,7 +56,10 @@ async function scenario() {
   await transition(f, special, () => win(f).history.back()); await transition(f, '', () => win(f).history.forward());
   line('PASS empty root prefix, duplicate navigation, browser Back and Forward');
   const firstCount = calls(f);
+  const grid = doc(f).querySelector<HTMLElement>('[role="grid"][aria-label="Objects in this folder"]')!;
   const link = child(f).querySelector<HTMLAnchorElement>('a[target="_blank"]')!;
+  assert(grid && link.closest('[role="gridcell"]') && !link.closest('[role="option"], [role="listbox"]'), 'Folder link lacks interactive grid semantics');
+  assert(link.getAttribute('aria-label') === 'Open child folder in new tab', 'Folder link lacks an accessible name');
   assert(link.href === new URL(route('child/'), location.origin).href && link.target === '_blank' && link.relList.contains('noopener'), 'Missing safe native new-tab link');
   link.focus(); assert(doc(f).activeElement === link && link.tabIndex === 0, 'Link not natively focusable');
   // Observe native eligibility at document bubble, then cancel OS/window creation. Synthetic key events do not trigger UA activation.
@@ -69,10 +72,20 @@ async function scenario() {
   assert(win(f).location.hash === route('').slice(1) && calls(f) === firstCount, 'Second browsing context changed first');
   line('PASS native anchor href, focus, target and modified click; independent browsing context consumes real link');
   second.remove();
+  doc(f).querySelector<HTMLButtonElement>('button[title="Grid view"]')!.click();
+  await until(() => child(f)?.getAttribute('role') === 'gridcell', 'grid view');
+  const gridLink = child(f).querySelector<HTMLAnchorElement>('a[target="_blank"]')!;
+  assert(gridLink.closest('[role="gridcell"]') && !gridLink.closest('[role="option"], [role="listbox"]') && gridLink.getAttribute('aria-label') === 'Open child folder in new tab', 'Grid folder link semantics');
+  gridLink.focus(); assert(doc(f).activeElement === gridLink && gridLink.tabIndex === 0, 'Grid link not natively focusable');
+  assert(gridLink.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })), 'Grid link Enter intercepted');
+  doc(f).querySelector<HTMLButtonElement>('button[title="List view"]')!.click();
+  await until(() => child(f)?.getAttribute('role') === 'row', 'list view');
+  line('PASS list and grid expose named, focusable folder links inside grid cells');
   child(f).click(); await until(() => child(f)?.getAttribute('aria-selected') === 'true', 'folder selection');
-  link.focus();
+  const selectedLink = child(f).querySelector<HTMLAnchorElement>('a[target="_blank"]')!;
+  selectedLink.focus();
   const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
-  assert(link.dispatchEvent(enter), 'Selected-row shortcut stole Enter from focused new-tab anchor');
+  assert(selectedLink.dispatchEvent(enter), 'Selected-row shortcut stole Enter from focused new-tab anchor');
   await transition(f, 'child/', () => doc(f).body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })));
   line('PASS Enter opens selected folder');
   f.style.width = '390px'; await until(() => win(f).innerWidth === 390, '390px viewport');
@@ -90,6 +103,10 @@ async function scenario() {
   line(`Warm 390px navigation, 12 transitions × (40 objects + 1 folder), PGlite memory; median ${((times[5]! + times[6]!) / 2).toFixed(1)} ms, p95 ${times[11]!.toFixed(1)} ms (nearest rank). s3.list calls/transition: ${samples.map(s => s.calls).join(', ')}.`);
   line('DOM event → newly fetched visible row bounds, sampled every 12 ms; excludes startup, unlock, real network, signing and display/compositor latency. No hardware-specific time threshold.');
   assert(samples.every(s => s.calls === 1), 'Expected one s3.list per warm transition');
+  const beforeMissing = calls(f); win(f).location.hash = route('missing/').slice(1);
+  await until(() => calls(f) > beforeMissing && doc(f).body.dataset.prefix === 'missing/' && doc(f).body.innerText.includes('No objects were found at this prefix'), 'missing folder empty state');
+  assert(doc(f).body.innerText.includes('The folder may be empty or may no longer exist.') && !!anchor(f, ''), 'Missing folder recovery unavailable');
+  line('PASS missing folder empty state and root recovery');
   const last = calls(f); win(f).location.hash = route('', '00000000-0000-4000-8000-000000000099').slice(1);
   await until(() => doc(f).body.innerText.includes('not available in this browser'), 'missing account explanation');
   assert(calls(f) === last && !child(f), 'Missing account fetched a listing');

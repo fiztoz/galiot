@@ -1340,11 +1340,11 @@ function FolderWorkspace({
           </div>
         ) : (
           <div
-            role="listbox"
+            role="grid"
             aria-multiselectable="true"
             aria-label="Objects in this folder"
             // Focusable so screen readers follow arrow-key selection through
-            // aria-activedescendant; the rows themselves stay out of the tab order.
+            // aria-activedescendant; native controls remain independently focusable.
             tabIndex={0}
             aria-activedescendant={activeOptionIndex >= 0 ? objectOptionId(activeOptionIndex) : undefined}
             style={{ height: virtualizer.getTotalSize(), position: 'relative' }}
@@ -1361,7 +1361,7 @@ function FolderWorkspace({
                   <div
                     key={row.key}
                     id={objectOptionId(virtualRow.index)}
-                    role="option"
+                    role="row"
                     aria-selected={isSelected}
                     aria-label={row.is_dir ? `${isSearching ? row.key : row.filename} (folder)` : (isSearching ? row.key : row.filename)}
                     draggable
@@ -1378,7 +1378,7 @@ function FolderWorkspace({
                     } ${isLast ? '' : 'border-b border-zinc-100 dark:border-zinc-800/60'}`}
                     style={{ height: rowHeight, transform: `translateY(${virtualRow.start}px)` }}
                   >
-                    <span className="flex items-center justify-center" onClick={(e) => e.stopPropagation()}>
+                    <span role="gridcell" className="flex items-center justify-center" onClick={(e) => e.stopPropagation()}>
                       <Checkbox
                         checked={isSelected}
                         ariaLabel={`Select ${row.filename}`}
@@ -1392,7 +1392,7 @@ function FolderWorkspace({
                         }
                       />
                     </span>
-                    <span className="flex items-center gap-2 min-w-0">
+                    <span role="gridcell" className="flex items-center gap-2 min-w-0">
                       {row.is_dir ? (
                         <Folder
                           size={15}
@@ -1412,7 +1412,7 @@ function FolderWorkspace({
                         {isSearching ? row.key : row.filename || (row.is_dir ? '/' : '')}
                       </span>
                       {row.is_dir && <a href={folderHref(profileId, row.key, pathname)} target="_blank" rel="noopener noreferrer"
-                        aria-label={`Open ${row.filename || '/'} folder in new tab`} title="Open folder in new tab"
+                        aria-label={`Open ${isSearching ? row.key : row.filename || '/'} folder in new tab`} title="Open folder in new tab"
                         onClick={(event) => event.stopPropagation()} onDoubleClick={(event) => event.stopPropagation()}
                         className="flex-none rounded p-1 text-zinc-500 hover:text-teal-600 focus-visible:outline-2 focus-visible:outline-teal-500"><ExternalLink size={13} /></a>}
                       {isArchiveClass(row.storage_class) && (
@@ -1424,11 +1424,11 @@ function FolderWorkspace({
                       )}
                     </span>
 
-                    <span className="hidden @min-[30rem]/explorer:block text-right text-xs tabular-nums text-zinc-500 dark:text-zinc-400">
+                    <span role="gridcell" className="hidden @min-[30rem]/explorer:block text-right text-xs tabular-nums text-zinc-500 dark:text-zinc-400">
                       {row.is_dir ? '—' : formatBytes(row.size)}
                     </span>
 
-                    <span className="hidden @min-[45rem]/explorer:block text-xs tabular-nums text-zinc-500 dark:text-zinc-400 truncate">
+                    <span role="gridcell" className="hidden @min-[45rem]/explorer:block text-xs tabular-nums text-zinc-500 dark:text-zinc-400 truncate">
                       {formatDate(row.last_modified)}
                     </span>
                   </div>
@@ -1447,7 +1447,7 @@ function FolderWorkspace({
                   <div
                     key={row.key}
                     id={objectOptionId(index)}
-                    role="option"
+                    role="gridcell"
                     aria-selected={isSelected}
                     aria-label={row.is_dir ? `${isSearching ? row.key : row.filename} (folder)` : (isSearching ? row.key : row.filename)}
                     draggable
@@ -1479,7 +1479,7 @@ function FolderWorkspace({
                         {isSearching ? row.key : row.filename}
                       </span>
                       {row.is_dir && <a href={folderHref(profileId, row.key, pathname)} target="_blank" rel="noopener noreferrer"
-                        aria-label={`Open ${row.filename || '/'} folder in new tab`} title="Open folder in new tab"
+                        aria-label={`Open ${isSearching ? row.key : row.filename || '/'} folder in new tab`} title="Open folder in new tab"
                         onClick={(event) => event.stopPropagation()} onDoubleClick={(event) => event.stopPropagation()}
                         className="flex-none rounded p-1 text-zinc-500 hover:text-teal-600 focus-visible:outline-2 focus-visible:outline-teal-500"><ExternalLink size={13} /></a>}
                       {isArchiveClass(row.storage_class) && (
@@ -1501,6 +1501,7 @@ function FolderWorkspace({
               return (
                 <div
                   key={`grid-row-${virtualRow.index}`}
+                  role="row"
                   className="absolute left-0 top-0 w-full flex flex-wrap content-start"
                   style={{
                     height: GRID_ROW_HEIGHT,

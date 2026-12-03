@@ -1,9 +1,12 @@
 import { expect, spyOn, test } from 'bun:test';
+import { undo } from '@codemirror/commands';
 import { EditorView } from '@codemirror/view';
 import { Window } from 'happy-dom';
 import { act } from 'react';
 import { EditorPanel } from './EditorPanel';
 import type { AppDB, ConnectionRow, ObjectRow } from '../db/client';
+import { folderHref } from '../lib/folderRoute';
+import { useFolderNavigation } from '../lib/useFolderNavigation';
 import { vaultService } from '../vault/vaultService';
 
 test('Diff edits render in Markdown Preview and survive a failed save before revision-checked retry', async () => {
@@ -54,6 +57,128 @@ test('Diff edits render in Markdown Preview and survive a failed save before rev
     expect(button('Save & upload').disabled).toBe(true);
   } finally {
     act(() => root.unmount());
+    rpc.mockRestore();
+    await window.happyDOM.close();
+    for (const name of Object.keys(globals)) {
+      if (previous[name]) Object.defineProperty(globalThis, name, previous[name]);
+      else Reflect.deleteProperty(globalThis, name);
+    }
+  }
+});
+
+test.each(['success', 'failure', 'replacement'] as const)('Back protects an undone draft during a deferred save (%s)', async outcome => {
+  const accountId = '12345678-1234-4123-8123-123456789abc';
+  const window = new Window({ url: `https://example.com/${folderHref(accountId, 'first/')}` });
+  const globals = {
+    window, document: window.document, navigator: window.navigator, MutationObserver: window.MutationObserver,
+    HTMLElement: window.HTMLElement, Node: window.Node, Window: window.Window,
+    PopStateEvent: window.PopStateEvent, getComputedStyle: window.getComputedStyle.bind(window),
+    IS_REACT_ACT_ENVIRONMENT: true,
+  };
+  const previous = Object.getOwnPropertyDescriptors(globalThis);
+  Object.assign(globalThis, globals);
+  const { createRoot } = await import('react-dom/client');
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  const rpc = spyOn(vaultService, 'call');
+  const upload = Promise.withResolvers<{ eTag: string }>();
+  const baseline = { text: 'A', size: 1, contentType: 'text/plain', eTag: '"read"', conditionalPut: true };
+  rpc.mockResolvedValueOnce(baseline).mockReturnValueOnce(upload.promise);
+  const db = { query: async () => ({ rows: [{ encrypted_credentials: {} }] }) } as unknown as AppDB;
+  const profile = { id: accountId, bucket: 'archive', updated_at: '2026-01-01T00:00:00.000Z' } as ConnectionRow;
+  let file = { key: 'doc.txt', size: 1 } as ObjectRow;
+  const button = (label: string) => [...container.querySelectorAll('button')].find(b => b.textContent?.trim() === label);
+  const draft = () => EditorView.findFromDOM(container.querySelector('.cm-editor')!)!;
+  let navigation!: ReturnType<typeof useFolderNavigation>;
+  let closed = 0;
+  let saved = 0;
+  function Harness() {
+    navigation = useFolderNavigation();
+    return <>
+      {navigation.route?.prefix === 'second/' && <EditorPanel db={db} profile={profile} file={file}
+        onClose={() => { closed += 1; }} onSaved={() => { saved += 1; }}
+        onDirtyChange={navigation.setEditorDirty} navigationPending={!!navigation.pending} />}
+      {navigation.pending && <button onClick={navigation.stay}>Keep editing</button>}
+    </>;
+  }
+  try {
+    await act(async () => root.render(<Harness />));
+    await act(async () => navigation.navigate({ accountId, prefix: 'second/' }));
+    await act(async () => draft().dispatch({ changes: { from: 0, to: 1, insert: 'B' } }));
+    await act(async () => {
+      const save = button('Save & upload')!;
+      save.click();
+      save.click();
+    });
+    expect(rpc).toHaveBeenCalledTimes(2);
+    expect(rpc.mock.calls.at(-1)).toMatchObject(['s3.putText', { body: 'B', eTag: '"read"' }]);
+    await act(async () => { expect(undo(draft())).toBe(true); });
+    expect(draft().state.sliceDoc()).toBe('A');
+    expect(container.textContent).not.toContain('unsaved changes');
+    expect(button('Save & upload')!.disabled).toBe(true);
+    const unload = () => window.dispatchEvent(new window.Event('beforeunload', { cancelable: true }));
+    expect(unload()).toBe(false);
+
+    await act(async () => window.history.back());
+    expect(navigation.pending?.kind).toBe('traverse');
+    expect(navigation.route?.prefix).toBe('second/');
+    expect(draft().state.sliceDoc()).toBe('A');
+    await act(async () => { button('Keep editing')!.click(); });
+    expect(window.location.hash).toBe(folderHref(accountId, 'second/'));
+    expect(navigation.pending).toBeNull();
+    expect(draft().state.sliceDoc()).toBe('A');
+
+    await act(async () => { (container.querySelector('[aria-label="Close editor"]') as HTMLButtonElement).click(); });
+    expect(closed).toBe(0);
+    expect(button('Discard')).toBeDefined();
+    await act(async () => { button('Keep editing')!.click(); });
+
+    if (outcome === 'success') {
+      await act(async () => upload.resolve({ eTag: '"saved"' }));
+      expect(saved).toBe(1);
+      expect(draft().state.sliceDoc()).toBe('A');
+      expect(container.textContent).toContain('unsaved changes');
+      expect(button('Save & upload')!.disabled).toBe(false);
+      await act(async () => window.history.back());
+      expect(navigation.pending?.kind).toBe('traverse');
+      await act(async () => { button('Keep editing')!.click(); });
+      rpc.mockResolvedValueOnce({ eTag: '"restored"' });
+      await act(async () => { button('Save & upload')!.click(); });
+      expect(rpc.mock.calls.at(-1)).toMatchObject(['s3.putText', { body: 'A', eTag: '"saved"' }]);
+    } else if (outcome === 'replacement') {
+      const nextUpload = Promise.withResolvers<{ eTag: string }>();
+      rpc.mockResolvedValueOnce({ ...baseline, text: 'C', eTag: '"second-read"' }).mockReturnValueOnce(nextUpload.promise);
+      file = { ...file, key: 'next.txt' };
+      await act(async () => root.render(<Harness />));
+      expect(draft().state.sliceDoc()).toBe('C');
+      expect(unload()).toBe(true);
+      await act(async () => draft().dispatch({ changes: { from: 0, to: 1, insert: 'D' } }));
+      await act(async () => { button('Save & upload')!.click(); });
+      expect(rpc.mock.calls.at(-1)).toMatchObject(['s3.putText', { key: 'next.txt', body: 'D', eTag: '"second-read"' }]);
+      await act(async () => { expect(undo(draft())).toBe(true); });
+      await act(async () => upload.resolve({ eTag: '"stale"' }));
+      expect(saved).toBe(0);
+      expect(draft().state.sliceDoc()).toBe('C');
+      expect(unload()).toBe(false);
+      await act(async () => nextUpload.resolve({ eTag: '"next-saved"' }));
+      expect(saved).toBe(1);
+      expect(draft().state.sliceDoc()).toBe('C');
+      expect(container.textContent).toContain('unsaved changes');
+    } else {
+      await act(async () => upload.reject(new Error('upload failed')));
+      expect(saved).toBe(0);
+      expect(draft().state.sliceDoc()).toBe('A');
+      expect(container.textContent).toContain('upload failed');
+      expect(container.textContent).not.toContain('unsaved changes');
+      expect(button('Save & upload')!.disabled).toBe(true);
+      expect(unload()).toBe(true);
+      await act(async () => window.history.back());
+      expect(navigation.pending).toBeNull();
+      expect(navigation.route?.prefix).toBe('first/');
+    }
+  } finally {
+    await act(async () => root.unmount());
     rpc.mockRestore();
     await window.happyDOM.close();
     for (const name of Object.keys(globals)) {
