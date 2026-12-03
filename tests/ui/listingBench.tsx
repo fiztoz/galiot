@@ -10,7 +10,8 @@ import { openBenchmarkDb, readBenchmarkProfile, syntheticBucket, type BenchmarkP
 const pageSize = 1_000;
 const sizes = [1_000, 5_000] as const;
 const measuredRuns = 3;
-const timeoutMs = 105_000;
+// A watchdog for a stalled stage, not a target for the measured latency.
+const stageTimeoutMs = 4 * 60_000;
 const refreshSelector = 'button[aria-label="Refresh listing"]';
 const explorer = document.getElementById('explorer')!;
 const reactRoot = createRoot(explorer);
@@ -57,10 +58,13 @@ let current: ListingSample | undefined;
 const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 function deadline() {
   let timer = 0;
-  const expired = new Promise<never>((_, reject) => {
-    timer = window.setTimeout(() => reject(new Error(`Benchmark exceeded ${timeoutMs / 1_000}s during: ${status.textContent}`)), timeoutMs);
-  });
-  return { expired, clear: () => clearTimeout(timer) };
+  const expired = Promise.withResolvers<never>();
+  function stage(name: string) {
+    clearTimeout(timer);
+    status.textContent = name;
+    timer = window.setTimeout(() => expired.reject(new Error(`No stage completed in ${stageTimeoutMs / 1_000}s: ${name}`)), stageTimeoutMs);
+  }
+  return { expired: expired.promise, stage, clear: () => clearTimeout(timer) };
 }
 
 function intersectsViewport(row: HTMLElement, grid: HTMLElement): boolean {
@@ -143,7 +147,8 @@ async function verifySample(sample: ListingSample, peer: BenchmarkPeer) {
   await peer.assertCache(sample.prefix, sample.stem, sampleKey(sample, sample.size - 1), sample.size);
 }
 
-async function runBenchmark(signal: AbortSignal) {
+async function runBenchmark(signal: AbortSignal, stage: (name: string) => void) {
+  stage('Preparing benchmark…');
   if (window.top !== window) throw new Error('Open the benchmark as a top-level foreground page');
   const run = crypto.randomUUID();
   const db = await openBenchmarkDb(run);
@@ -165,7 +170,7 @@ async function runBenchmark(signal: AbortSignal) {
     const prefix = `objects-${size}/`;
     const warm = { size, prefix, stem: 'warmup-row-', calls: 0 };
     current = warm;
-    status.textContent = `Warming ${size.toLocaleString()} with a full listing…`;
+    stage(`Warming ${size.toLocaleString()} with a full listing…`);
     const ready = waitForFreshRow(warm, signal);
     flushSync(() => reactRoot.render(<PGliteProvider db={db}>
       <Explorer db={db} profile={profile} routePrefix={prefix} onBack={() => {}} />
@@ -174,11 +179,10 @@ async function runBenchmark(signal: AbortSignal) {
     await verifySample(warm, peer);
 
     const timings: number[] = [];
-    const samples: string[] = [];
     let previous = warm;
     for (let index = 1; index <= measuredRuns; index++) {
       signal.throwIfAborted();
-      status.textContent = `Measuring ${size.toLocaleString()}, refresh ${index}/${measuredRuns}…`;
+      stage(`Measuring ${size.toLocaleString()}, refresh ${index}/${measuredRuns}…`);
       // Let Explorer finish its idle-state render before the next timed click.
       let button = explorer.querySelector<HTMLButtonElement>(refreshSelector);
       while (!button || button.disabled) {
@@ -200,19 +204,18 @@ async function runBenchmark(signal: AbortSignal) {
       signal.throwIfAborted();
       await verifySample(sample, peer);
       timings.push(elapsed);
-      samples.push(`#${index} ${ms(elapsed)} ms, ${sample.calls} list call(s), full fresh cache verified; ${describePeer(concurrent)}`);
+      report('p', `${size.toLocaleString()} objects #${index}: ${ms(elapsed)} ms, ${sample.calls} list call(s), full fresh cache verified; ${describePeer(concurrent)}`);
       previous = sample;
     }
     const sorted = [...timings].sort((a, b) => a - b);
     report('h2', `${size.toLocaleString()} objects — fresh visible row median ${ms(sorted[1]!)} ms (range ${ms(sorted[0]!)}–${ms(sorted[2]!)} ms)`);
-    samples.forEach(sample => report('p', sample));
   }
   status.textContent = 'Benchmark complete — 6 measured refreshes passed';
 }
 
 const cancel = new AbortController();
 const limit = deadline();
-void Promise.race([runBenchmark(cancel.signal), limit.expired]).catch(error => {
+void Promise.race([runBenchmark(cancel.signal, limit.stage), limit.expired]).catch(error => {
   status.textContent = `Benchmark failed: ${String(error)}`;
   cancel.abort(error);
   reactRoot.unmount();
