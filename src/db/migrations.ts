@@ -8,7 +8,7 @@ import schemaSql from './schema.sql?raw';
  * OPFS or IndexedDB and outlives every deploy, so an existing database has to be
  * upgraded in place — a fresh `schema.sql` only ever runs for a new vault.
  */
-export const SCHEMA_VERSION = 9;
+export const SCHEMA_VERSION = 10;
 
 /** The transaction handle PGlite hands the callback. */
 type Tx = Parameters<Parameters<PGlite['transaction']>[0]>[0];
@@ -105,6 +105,21 @@ async function migrateHistory(tx: Tx): Promise<void> {
   ALTER TABLE presigned_history_v9 RENAME TO presigned_history;`);
 }
 
+// Notify once per claim, not on each progress write. LISTEN and the initial
+// ledger scan let peers watch tasks even if they opened before the claim.
+const TRANSFER_OWNER_TRIGGER = `
+  CREATE OR REPLACE FUNCTION notify_transfer_owner() RETURNS trigger AS $$
+  BEGIN
+    IF NEW.owner_id IS NOT NULL THEN
+      PERFORM pg_notify('galiot_transfer_owner', NEW.id::text);
+    END IF;
+    RETURN NULL;
+  END;
+  $$ LANGUAGE plpgsql;
+  DROP TRIGGER IF EXISTS transfer_owner_changed ON transfer_tasks;
+  CREATE TRIGGER transfer_owner_changed AFTER INSERT OR UPDATE OF owner_id ON transfer_tasks
+    FOR EACH ROW EXECUTE FUNCTION notify_transfer_owner();`;
+
 /**
  * Runs database migrations to ensure the schema is up to date.
  * Uses the `_meta` table to track the current schema version.
@@ -127,6 +142,7 @@ export async function runMigrations(db: PGlite): Promise<void> {
     if (!metaExists) {
       // First run: schema.sql is already at SCHEMA_VERSION, so stamp it as such.
       await tx.exec(schemaSql);
+      await tx.exec(TRANSFER_OWNER_TRIGGER);
       await tx.query(`INSERT INTO _meta (key, value) VALUES ($1, $2)`, [
         'schema_version',
         String(SCHEMA_VERSION),
@@ -166,6 +182,11 @@ export async function runMigrations(db: PGlite): Promise<void> {
     }
 
     if (current < 9) await migrateHistory(tx);
+
+    if (current < 10) {
+      await tx.exec('ALTER TABLE transfer_tasks ADD COLUMN IF NOT EXISTS owner_id UUID');
+      await tx.exec(TRANSFER_OWNER_TRIGGER);
+    }
 
     if (current !== SCHEMA_VERSION) {
       await tx.query(`INSERT INTO _meta (key, value) VALUES ('schema_version', $1)

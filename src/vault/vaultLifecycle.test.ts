@@ -28,7 +28,13 @@ async function expectFailure(operation: Promise<unknown>, message?: string): Pro
 beforeEach(async () => {
   navigatorDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
   removedStaging = [];
+  const held = new Map<string, Promise<unknown>>();
   Object.defineProperty(globalThis, 'navigator', { configurable: true, value: {
+    locks: { request: (name: string, run: () => Promise<unknown>) => {
+      const next = (held.get(name) ?? Promise.resolve()).then(run);
+      held.set(name, next.catch(() => {}));
+      return next;
+    } },
     storage: { getDirectory: async () => ({
       removeEntry: async (path: string, options: { recursive: boolean }) => {
         expect(options.recursive).toBe(true);

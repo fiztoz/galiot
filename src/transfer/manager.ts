@@ -6,12 +6,15 @@ import { sessionCacheKey, transferTargetIdentity } from './session';
 import type { EncryptedPayload } from '../vault/crypto';
 import { removeStaging, TRANSFER_LOCK } from './checkpoint';
 import { DEFAULT_PART_SIZE, clampConcurrency } from './planner';
+import { claimResume, parkTransfer, parseTaskControl, watchTransferOwners, withTaskOwnership } from './ownership';
+import type { TaskControl } from './ownership';
 import type {
   CompletedPart,
   DownloadDestination,
   DownloadJob,
   TransferCommand,
   TransferEvent,
+  TransferWorkerEvent,
   UploadJob,
 } from './protocol';
 
@@ -44,6 +47,17 @@ export interface UploadOptions {
 }
 
 type Listener = (event: TransferEvent) => void;
+type TerminalEvent = Extract<TransferEvent, { type: 'done' | 'error' | 'paused' | 'canceled' }>;
+interface Attempt {
+  ownerId: string;
+  claimed: boolean;
+  dispatched: boolean;
+  persisted: boolean;
+  wiping: boolean;
+  pendingControl?: TaskControl;
+  terminal?: TerminalEvent;
+  finish: () => void;
+}
 
 /** Progress writes are throttled so the DB is not hammered by chunk events. */
 const PROGRESS_WRITE_MS = 400;
@@ -66,11 +80,12 @@ function triggerFileDownload(file: File, filename: string, release: () => void):
 }
 
 /** Authorize both a fresh dispatch and a resume against the immutable ledger entry and live profile. */
-export async function matchesStoredTarget(db: AppDB, job: DownloadJob | UploadJob): Promise<boolean> {
+export async function matchesStoredTarget(db: AppDB, job: DownloadJob | UploadJob, ownerId?: string): Promise<boolean> {
   const result = await db.query<ConnectionRow & { target_identity: string | null; encrypted_credentials: EncryptedPayload | string }>(
     `SELECT p.*, t.target_identity FROM transfer_tasks t JOIN profiles p ON p.id = t.profile_id
-     WHERE t.id = $1 AND p.id = $2 AND t.remote_key = $3 AND t.direction = $4`,
-    [job.taskId, job.profileId, job.key, 'file' in job ? 'upload' : 'download'],
+     WHERE t.id = $1 AND p.id = $2 AND t.remote_key = $3 AND t.direction = $4
+       AND ($5::uuid IS NULL OR (t.owner_id = $5 AND t.status = 'queued'))`,
+    [job.taskId, job.profileId, job.key, 'file' in job ? 'upload' : 'download', ownerId ?? null],
   );
   const row = result.rows[0];
   if (!row?.target_identity || row.protocol !== 's3') return false;
@@ -103,8 +118,11 @@ class TransferManager {
   private events: Promise<void> = Promise.resolve();
   private directoryTargets = new Map<string, DownloadDestination>();
   private browserDownloads = new Map<string, () => void>();
+  private attempts = new Map<string, Attempt>();
+  private operations = new Set<Promise<void>>();
+  private stopRecovery?: () => void;
 
-  private broadcast(message: { type: 'stop' } | { type: 'invalidate-profile'; profileId: string }): void {
+  private broadcast(message: TaskControl | { type: 'stop' } | { type: 'invalidate-profile'; profileId: string }): void {
     if (this.channel) {
       this.channel.postMessage(message);
     } else if (typeof BroadcastChannel !== 'undefined') {
@@ -114,11 +132,19 @@ class TransferManager {
     }
   }
 
-  private stop(): void {
+  private stop(wiping = true): void {
     ++this.generation;
     this.worker?.terminate();
     this.worker = null;
     this.initPromise = null;
+    if (wiping) {
+      this.stopRecovery?.();
+      this.stopRecovery = undefined;
+    }
+    for (const attempt of this.attempts.values()) {
+      attempt.wiping ||= wiping;
+      attempt.finish();
+    }
     this.lastProgressWrite.clear();
     this.profileChanges.clear();
     this.directoryTargets.clear();
@@ -128,17 +154,19 @@ class TransferManager {
 
   /** Stop writers in all tabs, take exclusive ownership of staging, then perform the vault wipe. */
   async withVaultDeletion<T>(wipe: () => Promise<T>): Promise<T> {
+    const locks = globalThis.navigator?.locks;
+    if (!locks) throw new Error('Vault replacement requires Web Locks to stop transfers safely across tabs.');
     this.deleting = true;
     this.stop();
     this.broadcast({ type: 'stop' });
     try {
       const run = async () => {
         await this.events;
+        await Promise.allSettled(this.operations);
         await removeStaging();
         return wipe();
       };
-      const locks = globalThis.navigator?.locks;
-      return await (locks ? locks.request(TRANSFER_LOCK, run) : run());
+      return await locks.request(TRANSFER_LOCK, run);
     } finally {
       this.deleting = false;
     }
@@ -165,22 +193,45 @@ class TransferManager {
       this.channel = new BroadcastChannel('galiot-transfer-control');
       this.channel.onmessage = ({ data }) => {
         if (data?.type === 'stop') this.stop();
-        if (data?.type === 'invalidate-profile' && typeof data.profileId === 'string') this.profileChanged(data.profileId);
+        else if (data?.type === 'invalidate-profile' && typeof data.profileId === 'string') this.profileChanged(data.profileId);
+        else {
+          const control = parseTaskControl(data);
+          if (control) this.deliverControl(control);
+        }
       };
     }
+    // Recovery needs only the shared ledger, not an unlocked vault or a
+    // working signing port. Without Web Locks, do not guess that a tab died.
+    const locks = globalThis.navigator?.locks;
+    if (locks) this.stopRecovery ??= watchTransferOwners(db, locks);
     const generation = this.generation;
     this.initPromise = (async () => {
       const worker = new Worker(new URL('../workers/transfer.worker.ts', import.meta.url), {
         type: 'module',
       });
-      worker.addEventListener('message', (event: MessageEvent<TransferEvent>) => {
+      worker.addEventListener('message', ({ data }: MessageEvent<TransferWorkerEvent>) => {
+        const attempt = this.attempts.get(data.taskId);
+        if (!attempt?.dispatched || generation !== this.generation) return;
         this.events = this.events.then(async () => {
-          if (generation === this.generation) await this.handleEvent(event.data);
+          if (generation !== this.generation) return;
+          if (data.type === 'settled') {
+            try {
+              if (attempt.terminal) await this.handleEvent(attempt.terminal, attempt);
+            } finally {
+              attempt.finish();
+            }
+          } else if (data.type === 'done' || data.type === 'paused' || data.type === 'canceled' || data.type === 'error') {
+            attempt.terminal = data;
+          } else await this.handleEvent(data, attempt);
         }).catch(error => console.error('Could not persist transfer state:', error));
       });
-      worker.addEventListener('error', (event) => {
-        console.error('Transfer worker error:', event.message);
-      });
+      const workerFailed = (event: Event) => {
+        if (generation !== this.generation) return;
+        console.error('Transfer worker stopped:', (event as ErrorEvent).message ?? event.type);
+        this.stop(false);
+      };
+      worker.addEventListener('error', workerFailed);
+      worker.addEventListener('messageerror', workerFailed);
       this.worker = worker;
 
       // One end goes to the transfer worker, the other to the vault worker.
@@ -188,22 +239,10 @@ class TransferManager {
       const channel = new MessageChannel();
       worker.postMessage({ type: 'attach-signing-port', port: channel.port1 }, [channel.port1]);
       await vaultService.attachTransferPort(channel.port2);
-
-      // Worker state does not survive a reload: park unfinished transfers so
-      // the user can resume them (uploads need the File re-picked).
-      if (generation !== this.generation) return;
-      const locks = await globalThis.navigator?.locks?.query();
-      const active = (locks?.held ?? []).flatMap(lock =>
-        lock.name?.startsWith('galiot-task-') ? [lock.name.slice('galiot-task-'.length)] : []);
-      await db.query(
-        `UPDATE transfer_tasks
-            SET status = 'paused', speed_bytes_sec = 0, updated_at = NOW()
-          WHERE status IN ('queued', 'transferring') AND NOT (id::text = ANY($1::text[]))`, [active],
-      );
     })();
 
     this.initPromise.catch(() => {
-      if (generation === this.generation) this.initPromise = null;
+      if (generation === this.generation) this.stop(false);
     });
     return this.initPromise;
   }
@@ -223,16 +262,56 @@ class TransferManager {
     this.worker.postMessage(command);
   }
 
-  private async dispatch(job: DownloadJob | UploadJob, generation: number) {
-    const revision = this.profileChanges.get(job.profileId);
-    const authorized = await matchesStoredTarget(this.requireDb(), job);
-    if (!authorized || revision !== this.profileChanges.get(job.profileId)) {
-      const message = 'This task’s original connection cannot be verified. Queue a new transfer for the intended destination.';
-      await this.handleEvent({ type: 'error', taskId: job.taskId, message });
-      throw new Error(message);
-    }
-    if ('file' in job) this.post({ type: 'upload', job }, generation);
-    else this.post({ type: 'download', job }, generation);
+  private start(
+    taskId: string, generation: number, prepare: (attempt: Attempt) => Promise<DownloadJob | UploadJob>,
+  ): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      const db = this.requireDb();
+      const operation = withTaskOwnership(globalThis.navigator?.locks, taskId, async () => {
+        if (generation !== this.generation || !this.worker) throw new Error('Transfer worker stopped.');
+        if (this.attempts.has(taskId)) throw new Error('This transfer is already busy.');
+        let finish = () => {};
+        const finished = new Promise<void>(resolve => { finish = resolve; });
+        const attempt: Attempt = {
+          ownerId: crypto.randomUUID(), claimed: false, dispatched: false, persisted: false, wiping: false, finish,
+        };
+        this.attempts.set(taskId, attempt);
+        try {
+          const job = await prepare(attempt);
+          const revision = this.profileChanges.get(job.profileId);
+          const authorized = await matchesStoredTarget(db, job, attempt.ownerId);
+          if (generation !== this.generation) throw new Error('Transfer worker stopped.');
+          if (!authorized || revision !== this.profileChanges.get(job.profileId)) {
+            const message = 'This task’s original connection cannot be verified. Queue a new transfer for the intended destination.';
+            await this.handleEvent({ type: 'error', taskId, message }, attempt);
+            throw new Error(message);
+          }
+          if ('file' in job) this.post({ type: 'upload', job }, generation);
+          else this.post({ type: 'download', job }, generation);
+          attempt.dispatched = true;
+          if (attempt.pendingControl) this.deliverControl(attempt.pendingControl);
+          resolve();
+          await finished;
+        } finally {
+          try {
+            if (attempt.claimed && !attempt.persisted && !attempt.wiping) {
+              // A failed worker can leave progress writes in flight. Drain
+              // them before parking and releasing ownership, even without locks.
+              await this.events;
+              if (!attempt.wiping) await parkTransfer(db, taskId, attempt.ownerId);
+            }
+          } finally {
+            this.attempts.delete(taskId);
+            this.lastProgressWrite.delete(taskId);
+          }
+        }
+      });
+      this.operations.add(operation);
+      void operation.then(() => this.operations.delete(operation), error => {
+        this.operations.delete(operation);
+        reject(error);
+      });
+    });
   }
 
   /** Queues local files for upload into `prefix` of the given connection. */
@@ -257,25 +336,20 @@ class TransferManager {
       const key = `${prefix}${relative}`;
       const taskId = crypto.randomUUID();
 
-      await db.query(
-        `INSERT INTO transfer_tasks
-           (id, profile_id, direction, remote_key, local_path, file_size, bytes_transferred, status, target_identity)
-         VALUES ($1, $2, 'upload', $3, $4, $5, 0, 'queued', $6)`,
-        [taskId, profile.id, key, relative, file.size, identity],
-      );
-
-      const job: UploadJob = {
-        taskId,
-        profileId: profile.id,
-        target,
-        credentials,
-        key,
-        prefix,
-        file,
-        partSize: options.partSize ?? DEFAULT_PART_SIZE,
-        concurrency: clampConcurrency(options.concurrency ?? 4),
-      };
-      await this.dispatch(job, generation);
+      await this.start(taskId, generation, async attempt => {
+        await db.query(
+          `INSERT INTO transfer_tasks
+             (id, profile_id, direction, remote_key, local_path, file_size, bytes_transferred, status, target_identity, owner_id)
+           VALUES ($1, $2, 'upload', $3, $4, $5, 0, 'queued', $6, $7)`,
+          [taskId, profile.id, key, relative, file.size, identity, attempt.ownerId],
+        );
+        attempt.claimed = true;
+        return {
+          taskId, profileId: profile.id, target, credentials, key, prefix, file,
+          partSize: options.partSize ?? DEFAULT_PART_SIZE,
+          concurrency: clampConcurrency(options.concurrency ?? 4),
+        };
+      });
       taskIds.push(taskId);
     }
 
@@ -302,24 +376,17 @@ class TransferManager {
     const target = profileConfig(profile);
     const identity = await transferTargetIdentity({ ...target, profileId: profile.id, credentials });
 
-    await db.query(
-      `INSERT INTO transfer_tasks
-         (id, profile_id, direction, remote_key, local_path, file_size, bytes_transferred, status, target_identity)
-       VALUES ($1, $2, 'download', $3, $4, $5, 0, 'queued', $6)`,
-      [taskId, profile.id, key, localPath, size ?? 0, identity],
-    );
-
-    const job: DownloadJob = {
-      taskId,
-      profileId: profile.id,
-      target,
-      credentials,
-      key,
-      expectedSize: size,
-      destination,
-    };
-    if (destination.kind === 'directory') this.directoryTargets.set(taskId, destination);
-    await this.dispatch(job, generation);
+    await this.start(taskId, generation, async attempt => {
+      await db.query(
+        `INSERT INTO transfer_tasks
+           (id, profile_id, direction, remote_key, local_path, file_size, bytes_transferred, status, target_identity, owner_id)
+         VALUES ($1, $2, 'download', $3, $4, $5, 0, 'queued', $6, $7)`,
+        [taskId, profile.id, key, localPath, size ?? 0, identity, attempt.ownerId],
+      );
+      attempt.claimed = true;
+      if (generation === this.generation && destination.kind === 'directory') this.directoryTargets.set(taskId, destination);
+      return { taskId, profileId: profile.id, target, credentials, key, expectedSize: size, destination };
+    });
     return taskId;
   }
 
@@ -338,50 +405,31 @@ class TransferManager {
     }
 
     const credentials = await getSealedCredentials(db, profile.id);
-    const partsRes = await db.query<{
-      part_number: number;
-      start_byte: number | string;
-      end_byte: number | string;
-      etag: string | null;
-    }>(
-      `SELECT part_number, start_byte, end_byte, etag
-         FROM transfer_parts WHERE task_id = $1 AND status = 'completed'
-        ORDER BY part_number ASC`,
-      [task.id],
-    );
-
-    const completedParts: CompletedPart[] = partsRes.rows.map((row) => {
-      const startByte = Number(row.start_byte);
-      const endByte = Number(row.end_byte);
+    await this.start(task.id, generation, async attempt => {
+      const stored = await claimResume<TransferTaskRow>(db, task.id, profile.id, 'upload', attempt.ownerId);
+      attempt.claimed = true;
+      const partsRes = await db.query<{
+        part_number: number;
+        start_byte: number | string;
+        end_byte: number | string;
+        etag: string | null;
+      }>(
+        `SELECT part_number, start_byte, end_byte, etag
+           FROM transfer_parts WHERE task_id = $1 AND status = 'completed'
+          ORDER BY part_number ASC`,
+        [task.id],
+      );
+      const completedParts: CompletedPart[] = partsRes.rows.map((row) => {
+        const startByte = Number(row.start_byte);
+        const endByte = Number(row.end_byte);
+        return { partNumber: Number(row.part_number), eTag: row.etag ?? '', startByte, endByte, size: endByte - startByte + 1 };
+      });
       return {
-        partNumber: Number(row.part_number),
-        eTag: row.etag ?? '',
-        startByte,
-        endByte,
-        size: endByte - startByte + 1,
+        taskId: task.id, profileId: profile.id, target: profileConfig(profile), credentials,
+        key: stored.remote_key, file, partSize: Number(stored.part_size) || DEFAULT_PART_SIZE,
+        concurrency: 4, uploadId: stored.upload_id ?? undefined, uploadFingerprint: stored.upload_fingerprint, completedParts,
       };
     });
-
-    const job: UploadJob = {
-      taskId: task.id,
-      profileId: profile.id,
-      target: profileConfig(profile),
-      credentials,
-      key: task.remote_key,
-      file,
-      partSize: Number(task.part_size) || DEFAULT_PART_SIZE,
-      concurrency: 4,
-      uploadId: task.upload_id ?? undefined,
-      uploadFingerprint: task.upload_fingerprint,
-      completedParts,
-    };
-
-    await db.query(
-      `UPDATE transfer_tasks SET status = 'queued', error_message = NULL, updated_at = NOW()
-        WHERE id = $1`,
-      [task.id],
-    );
-    await this.dispatch(job, generation);
   }
 
   /**
@@ -394,31 +442,33 @@ class TransferManager {
     await this.init(db);
     const credentials = await getSealedCredentials(db, profile.id);
 
-    const job: DownloadJob = {
-      taskId: task.id,
-      profileId: profile.id,
-      target: profileConfig(profile),
-      credentials,
-      key: task.remote_key,
-      expectedSize: Number(task.file_size) || null,
-      destination: this.directoryTargets.get(task.id) ?? { kind: 'staged' },
-    };
-
-    await db.query(
-      `UPDATE transfer_tasks SET status = 'queued', error_message = NULL, updated_at = NOW()
-        WHERE id = $1`,
-      [task.id],
-    );
-    await this.dispatch(job, generation);
+    await this.start(task.id, generation, async attempt => {
+      const stored = await claimResume<TransferTaskRow>(db, task.id, profile.id, 'download', attempt.ownerId);
+      attempt.claimed = true;
+      return {
+        taskId: task.id, profileId: profile.id, target: profileConfig(profile), credentials,
+        key: stored.remote_key, expectedSize: Number(stored.file_size) || null,
+        destination: this.directoryTargets.get(task.id) ?? { kind: 'staged' },
+      };
+    });
   }
 
-  pause(taskId: string): void {
-    this.post({ type: 'pause', taskId });
+  private deliverControl(control: TaskControl): boolean {
+    const attempt = this.attempts.get(control.taskId);
+    if (!attempt || !this.worker || this.deleting) return false;
+    if (attempt.dispatched) this.worker.postMessage(control satisfies TransferCommand);
+    else if (attempt.pendingControl?.type !== 'cancel') attempt.pendingControl = control;
+    return true;
   }
 
-  cancel(taskId: string): void {
-    this.post({ type: 'cancel', taskId });
+  private control(type: TaskControl['type'], taskId: string): void {
+    const message = parseTaskControl({ type, taskId });
+    if (message && !this.deliverControl(message)) this.broadcast(message);
   }
+
+  pause(taskId: string): void { this.control('pause', taskId); }
+
+  cancel(taskId: string): void { this.control('cancel', taskId); }
 
   /**
    * Aborts the task's incomplete multipart upload on S3. Its parts are stored
@@ -485,13 +535,22 @@ class TransferManager {
   /** Removes a finished or paused task, cancelling its incomplete S3 upload first. */
   async removeTask(taskId: string): Promise<void> {
     const db = this.requireDb();
-    const task = (await db.query<TransferTaskRow>(
-      `SELECT * FROM transfer_tasks WHERE id = $1 AND status IN ('completed', 'failed', 'paused')`, [taskId],
-    )).rows[0];
-    if (!task) return;
-    const note = await this.abortStoredUpload(task);
-    await this.forgetTask(taskId);
-    if (note) throw new Error(`Removed. ${note}`);
+    await this.removeInactiveTask(db, taskId, true);
+  }
+
+  private async removeInactiveTask(db: AppDB, taskId: string, includePaused: boolean): Promise<void> {
+    await withTaskOwnership(globalThis.navigator?.locks, taskId, async () => {
+      // A peer could have resumed the row since the drawer rendered. Recheck
+      // under the claim lock before aborting a multipart upload or removing it.
+      const task = (await db.query<TransferTaskRow>(
+        `SELECT * FROM transfer_tasks WHERE id = $1 AND owner_id IS NULL AND
+           (status IN ('completed', 'failed') OR ($2 AND status = 'paused'))`, [taskId, includePaused],
+      )).rows[0];
+      if (!task) return;
+      const note = await this.abortStoredUpload(task);
+      await this.forgetTask(taskId);
+      if (note) throw new Error(`Removed. ${note}`);
+    });
   }
 
   async clearFinished(): Promise<void> {
@@ -502,43 +561,35 @@ class TransferManager {
     const problems: string[] = [];
     for (const task of finished.rows) {
       try {
-        const note = await this.abortStoredUpload(task);
-        if (note) problems.push(note);
+        await this.removeInactiveTask(db, task.id, false);
       } catch (error) {
-        problems.push(`${task.remote_key}: kept, because S3 did not confirm the upload was cancelled (${
-          error instanceof Error ? error.message : String(error)}).`);
-        continue;
+        problems.push(`${task.remote_key}: ${error instanceof Error ? error.message : String(error)}`);
       }
-      await this.forgetTask(task.id);
     }
     if (problems.length) throw new Error(problems.join(' '));
   }
 
-  private async handleEvent(event: TransferEvent): Promise<void> {
+  private async handleEvent(event: TransferEvent, attempt: Attempt): Promise<void> {
     const generation = this.generation;
-    for (const listener of this.listeners) {
-      listener(event);
-    }
-
-    const db = this.db;
-    if (!db || !event.taskId) return;
+    const db = this.requireDb();
 
     switch (event.type) {
       case 'upload-created':
         await db.transaction(async tx => {
-          await tx.query('DELETE FROM transfer_parts WHERE task_id = $1', [event.taskId]);
-          await tx.query(
+          const { rows } = await tx.query(
             `UPDATE transfer_tasks SET upload_id = $2, upload_fingerprint = $3, part_size = $4,
-                bytes_transferred = 0, status = 'transferring', updated_at = NOW() WHERE id = $1`,
-            [event.taskId, event.uploadId, event.fingerprint, event.partSize],
+                bytes_transferred = 0, status = 'transferring', updated_at = NOW()
+              WHERE id = $1 AND owner_id = $5 RETURNING id`,
+            [event.taskId, event.uploadId, event.fingerprint, event.partSize, attempt.ownerId],
           );
+          if (rows.length) await tx.query('DELETE FROM transfer_parts WHERE task_id = $1', [event.taskId]);
         });
         break;
 
       case 'part-complete':
         await db.query(
           `INSERT INTO transfer_parts (task_id, part_number, start_byte, end_byte, etag, status)
-           VALUES ($1, $2, $3, $4, $5, 'completed')
+           SELECT id, $2, $3, $4, $5, 'completed' FROM transfer_tasks WHERE id = $1 AND owner_id = $6
            ON CONFLICT (task_id, part_number)
            DO UPDATE SET etag = EXCLUDED.etag, status = 'completed'`,
           [
@@ -547,6 +598,7 @@ class TransferManager {
             event.part.startByte,
             event.part.endByte,
             event.part.eTag,
+            attempt.ownerId,
           ],
         );
         break;
@@ -560,61 +612,39 @@ class TransferManager {
           `UPDATE transfer_tasks
               SET bytes_transferred = $2, speed_bytes_sec = $3, status = 'transferring',
                   updated_at = NOW()
-            WHERE id = $1 AND status IN ('queued', 'transferring', 'paused')`,
-          [event.taskId, event.bytesTransferred, event.speedBytesSec],
+            WHERE id = $1 AND owner_id = $4`,
+          [event.taskId, event.bytesTransferred, event.speedBytesSec, attempt.ownerId],
         );
         break;
       }
 
       case 'paused':
-        await db.query(
-          `UPDATE transfer_tasks
-              SET status = 'paused', bytes_transferred = $2, speed_bytes_sec = 0, updated_at = NOW()
-            WHERE id = $1`,
-          [event.taskId, event.bytesTransferred],
+      case 'done':
+      case 'canceled':
+      case 'error': {
+        const status = event.type === 'paused' ? 'paused' : event.type === 'done' ? 'completed' : 'failed';
+        const bytes = event.type === 'paused' ? event.bytesTransferred : event.type === 'done' ? event.totalBytes : null;
+        const error = event.type === 'canceled' ? 'Canceled by user' : event.type === 'error' ? event.message.slice(0, 500) : null;
+        const { rows } = await db.query(
+          `UPDATE transfer_tasks SET status = $2, bytes_transferred = COALESCE($3, bytes_transferred),
+                  speed_bytes_sec = 0, error_message = $4, owner_id = NULL, updated_at = NOW()
+            WHERE id = $1 AND owner_id = $5 RETURNING id`,
+          [event.taskId, status, bytes, error, attempt.ownerId],
         );
-        break;
-
-      case 'done': {
-        this.directoryTargets.delete(event.taskId);
-        await db.query(
-          `UPDATE transfer_tasks
-              SET status = 'completed', bytes_transferred = $2, speed_bytes_sec = 0,
-                  error_message = NULL, updated_at = NOW()
-            WHERE id = $1`,
-          [event.taskId, event.totalBytes],
-        );
-        if (event.stagedFile && generation === this.generation) {
+        attempt.persisted = true;
+        if (!rows.length || generation !== this.generation) return;
+        if (event.type === 'done' || event.type === 'canceled') this.directoryTargets.delete(event.taskId);
+        if (event.type === 'done' && event.stagedFile) {
           const revoke = triggerFileDownload(event.stagedFile, event.filename ?? 'download', () => {
             this.browserDownloads.delete(event.taskId);
             void removeStaging(event.taskId).catch(error => console.error('Could not release staged download:', error));
           });
           this.browserDownloads.set(event.taskId, revoke);
         }
-        this.lastProgressWrite.delete(event.taskId);
         break;
       }
-
-      case 'canceled':
-        this.directoryTargets.delete(event.taskId);
-        await db.query(
-          `UPDATE transfer_tasks
-              SET status = 'failed', speed_bytes_sec = 0,
-                  error_message = 'Canceled by user', updated_at = NOW()
-            WHERE id = $1`,
-          [event.taskId],
-        );
-        break;
-
-      case 'error':
-        await db.query(
-          `UPDATE transfer_tasks
-              SET status = 'failed', speed_bytes_sec = 0, error_message = $2, updated_at = NOW()
-            WHERE id = $1`,
-          [event.taskId, event.message.slice(0, 500)],
-        );
-        break;
     }
+    if (generation === this.generation) for (const listener of this.listeners) listener(event);
   }
 }
 
