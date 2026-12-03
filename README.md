@@ -89,6 +89,11 @@ bucket on the server, not just the cached folder. Connections can be shared as
 secret-free JSON ("Share connection" / "Import connection"); moving keys stays
 with the ciphertext-only vault backup under its passphrase.
 
+Explorer opens a folder one page at a time. In the active tab it waits about
+five seconds after each committed page before loading the next. **Pause auto-load**
+keeps browsing manual across folders and reloads; **Load more** fetches one page
+without waiting. See [large folder listings](docs/OPERATIONS.md#large-folder-listings).
+
 Folders upload with their structure (picker or drag & drop, capped at 2000
 files per drop), mirroring folder downloads. Archived objects show a snowflake
 and can be restored from Details; object-lock retention and legal hold are
