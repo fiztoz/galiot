@@ -11,7 +11,8 @@
   <div id="explorer" class="h-[340px] min-h-0 flex flex-col border-y"></div>
   <main class="p-4 space-y-2">
     <p>One unmeasured warm-up and three measured refreshes per size. Synthetic S3 pages (≤1,000 keys each); real Explorer, cache writes, live queries and PGlite worker + IndexedDB. No S3 or vault network calls.</p>
-    <p>Refresh click → fresh visible DOM row, not compositor paint. Each run validates the full cache from a same-origin peer frame using the same profile and DB. Frames can share a renderer/event loop and timer throttling; this is not independent-tab scheduling or multi-writer concurrency. One listing and at most one peer probe in flight.</p>
+    <p>First-row time: refresh click → fresh visible DOM row, not compositor paint. Full-folder time: refresh click → all rows available in Explorer, with scripted Load more clicks. The 5,000-object time includes the 200 ms no-prefetch check, intermediate verification and harness waits; it is not a single-click full-list time.</p>
+    <p>A same-origin peer times DB probes in the first-row window and verifies exact cache contents at each page boundary afterward. Frames can share a renderer/event loop and timer throttling; this is not independent-tab scheduling or multi-writer concurrency.</p>
     <div id="results" aria-live="polite" class="space-y-1">
       <h2 id="status" class="font-semibold">Preparing benchmark…</h2>
     </div>

@@ -27,6 +27,19 @@ CREATE TABLE IF NOT EXISTS profiles (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- BEGIN listing pages schema (also used by the v11 migration)
+CREATE SEQUENCE IF NOT EXISTS listing_generation_seq;
+CREATE TABLE IF NOT EXISTS listing_pages (
+    profile_id UUID NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+    bucket TEXT NOT NULL, prefix TEXT NOT NULL,
+    generation BIGINT NOT NULL, profile_revision TEXT NOT NULL,
+    page_count INTEGER NOT NULL CHECK (page_count BETWEEN 1 AND 20),
+    cursors TEXT[] NOT NULL,
+    has_more BOOLEAN NOT NULL, capped BOOLEAN NOT NULL, malformed BOOLEAN NOT NULL,
+    PRIMARY KEY (profile_id, bucket, prefix)
+);
+-- END listing pages schema
+
 CREATE TABLE IF NOT EXISTS objects_cache (
     id BIGSERIAL PRIMARY KEY,
     profile_id UUID NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,

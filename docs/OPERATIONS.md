@@ -398,6 +398,12 @@ Tabs open on the same Galiot origin in the same browser profile share the transf
 
 Use HTTPS or localhost and a browser supporting [Web Locks](https://developer.mozilla.org/en-US/docs/Web/API/Web_Locks_API) and [BroadcastChannel](https://developer.mozilla.org/en-US/docs/Web/API/Broadcast_Channel_API). This is local browser coordination, not synchronization between devices or browser profiles. When upgrading from the previous transfer schema, pause active transfers first and reload all Galiot tabs so they run the same build. [Transfer coordination implementation](../src/transfer/ownership.ts) · [Browser verification](../tests/ui/README.md)
 
+### Large folder listings
+
+Opening or refreshing a folder fetches one page of up to 1,000 keys and common prefixes. **Load more** fetches one more page; scrolling does not fetch anything. Refresh starts again at page one. Counts, filters, and selection refer to loaded rows, and cached search does not search the entire bucket. A provider may return fewer than 1,000 entries without being finished. If it returns an unusable continuation token or the 20-page safety limit is reached, Explorer labels the listing incomplete rather than treating it as the whole folder.
+
+Schema v11 stores paging progress alongside the local cache. An upgraded cache has no continuation token until its first successful refresh. When upgrading, pause transfers and reload all tabs on the origin so an older build cannot replace a paged cache behind a newer tab. See the [listing implementation](../src/db/objects.ts), [schema](../src/db/schema.sql), and [S3 ListObjectsV2 specification](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html).
+
 ## 6. Moving connections between people
 
 Three different tools, three different trust levels:

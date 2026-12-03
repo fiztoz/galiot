@@ -65,6 +65,8 @@ export function initDb(): Promise<AppDB> {
 
 /** Row shape of `profiles` (credentials column intentionally omitted). */
 export interface ConnectionRow {
+  /** MVCC revision captured with this profile snapshot, when available. */
+  profile_revision?: string;
   id: string;
   name: string;
   protocol: 's3' | 'sftp';

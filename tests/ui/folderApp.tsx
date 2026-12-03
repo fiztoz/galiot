@@ -13,13 +13,32 @@ import { vaultService } from '../../src/vault/vaultService';
 const id = '00000000-0000-4000-8000-000000000001';
 let unlocked = false;
 let calls = 0;
-(vaultService as unknown as { call(method: string, params?: { prefix: string }): Promise<unknown> }).call = async (method, params) => {
+const paging = new URLSearchParams(location.search).has('paging');
+let pending: { resolve: (value: unknown) => void; reject: (reason: Error) => void } | undefined;
+const page = (prefix: string, names: string[], next?: string) => ({
+  objects: names.map(name => ({ key: `${prefix}${name}`, size: 128, lastModified: '2026-01-01T00:00:00Z', storageClass: 'STANDARD', eTag: 'fixture' })),
+  prefixes: [], isTruncated: !!next, nextContinuationToken: next,
+});
+// Controlled responses deliberately ignore cancellation so tests can release a late result.
+Object.assign(window, { pagingFixture: {
+  resolve: (names: string[]) => { const p = pending; pending = undefined; p?.resolve(page('paged/', names)); },
+  reject: () => { const p = pending; pending = undefined; p?.reject(new Error('synthetic failure')); },
+  cached: async (key: string) => (await (await seeded).query('SELECT key FROM objects_cache WHERE key = $1', [key])).rows.length,
+} });
+(vaultService as unknown as { call(method: string, params?: { prefix: string; continuationToken?: string }): Promise<unknown> }).call = async (method, params) => {
   if (method === 'vault.status') return { unlocked, generation: unlocked ? 'fixture' : null };
   if (method === 'vault.unlock') { unlocked = true; return {}; }
   if (method !== 's3.list' || !unlocked || !params) throw new Error(`Unexpected fixture call: ${method}`);
   const { prefix } = params;
   document.body.dataset.calls = String(++calls);
   document.body.dataset.prefix = prefix;
+  if (paging) {
+    if (prefix === 'paged/' && params.continuationToken) {
+      document.body.dataset.nextCalls = String(Number(document.body.dataset.nextCalls ?? 0) + 1);
+      return new Promise((resolve, reject) => { pending = { resolve, reject }; });
+    }
+    return prefix === 'paged/' ? page(prefix, ['alpha.txt', 'beta.txt'], 'cursor-1') : page(prefix, ['elsewhere.txt']);
+  }
   return {
     objects: Array.from({ length: prefix === 'missing/' ? 0 : 40 }, (_, n) => ({ key: `${prefix}${String(n).padStart(2, '0')}-listing-${calls}.txt`, size: 128, lastModified: '2026-01-01T00:00:00Z', storageClass: 'STANDARD', eTag: 'fixture' })),
     prefixes: prefix === 'missing/' ? [] : [`${prefix}child/`], isTruncated: false,

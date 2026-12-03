@@ -370,7 +370,7 @@ class TransferManager {
     const generation = this.generation;
     const db = this.requireDb();
     await this.init(db);
-    const credentials = await getSealedCredentials(db, profile.id);
+    const credentials = await getSealedCredentials(db, profile.id, profile.profile_revision);
     const target = profileConfig(profile);
     const identity = await transferTargetIdentity({ ...target, profileId: profile.id, credentials });
     const taskIds: string[] = [];
@@ -416,7 +416,7 @@ class TransferManager {
     const generation = this.generation;
     const db = this.requireDb();
     await this.init(db);
-    const credentials = await getSealedCredentials(db, profile.id);
+    const credentials = await getSealedCredentials(db, profile.id, profile.profile_revision);
     const taskId = crypto.randomUUID();
     const target = profileConfig(profile);
     const identity = await transferTargetIdentity({ ...target, profileId: profile.id, credentials });
@@ -449,7 +449,7 @@ class TransferManager {
       );
     }
 
-    const credentials = await getSealedCredentials(db, profile.id);
+    const credentials = await getSealedCredentials(db, profile.id, profile.profile_revision);
     await this.start(task.id, generation, async attempt => {
       const stored = await claimResume<TransferTaskRow>(db, task.id, profile.id, 'upload', attempt.ownerId);
       attempt.claimed = true;
@@ -485,7 +485,7 @@ class TransferManager {
     const generation = this.generation;
     const db = this.requireDb();
     await this.init(db);
-    const credentials = await getSealedCredentials(db, profile.id);
+    const credentials = await getSealedCredentials(db, profile.id, profile.profile_revision);
 
     await this.start(task.id, generation, async attempt => {
       const stored = await claimResume<TransferTaskRow>(db, task.id, profile.id, 'download', attempt.ownerId);

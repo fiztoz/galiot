@@ -8,7 +8,12 @@ import schemaSql from './schema.sql?raw';
  * OPFS or IndexedDB and outlives every deploy, so an existing database has to be
  * upgraded in place — a fresh `schema.sql` only ever runs for a new vault.
  */
-export const SCHEMA_VERSION = 10;
+export const SCHEMA_VERSION = 11;
+
+// Keep upgrade DDL identical to the canonical fresh schema. Existing cache rows
+// remain visible until the first successful refresh.
+const LISTING_PAGES_SCHEMA = schemaSql.split('-- BEGIN listing pages schema (also used by the v11 migration)')[1]!
+  .split('-- END listing pages schema')[0]!;
 
 /** The transaction handle PGlite hands the callback. */
 type Tx = Parameters<Parameters<PGlite['transaction']>[0]>[0];
@@ -187,6 +192,8 @@ export async function runMigrations(db: PGlite): Promise<void> {
       await tx.exec('ALTER TABLE transfer_tasks ADD COLUMN IF NOT EXISTS owner_id UUID');
       await tx.exec(TRANSFER_OWNER_TRIGGER);
     }
+
+    if (current < 11) await tx.exec(LISTING_PAGES_SCHEMA);
 
     if (current !== SCHEMA_VERSION) {
       await tx.query(`INSERT INTO _meta (key, value) VALUES ('schema_version', $1)

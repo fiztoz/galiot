@@ -75,7 +75,7 @@ export function ExplorerFilterBar({ value, onChange }: ExplorerFilterBarProps) {
   };
 
   return (
-    <div ref={wrapperRef} className="relative flex-none">
+    <div ref={wrapperRef} className="flex-none @min-[30rem]/explorer:relative">
       <button
         type="button"
         onClick={() => setOpen((o) => !o)}
@@ -96,7 +96,7 @@ export function ExplorerFilterBar({ value, onChange }: ExplorerFilterBarProps) {
       </button>
 
       {open && (
-        <div className="absolute right-0 top-full mt-1 z-40 w-72 max-w-[calc(100vw-1.5rem)] rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-xl p-4 space-y-3">
+        <div className="absolute left-3 @min-[30rem]/explorer:left-auto @min-[30rem]/explorer:right-0 top-full mt-1 z-40 w-72 max-w-[calc(100%-1.5rem)] @min-[30rem]/explorer:max-w-none rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-xl p-4 space-y-3">
           <div className="flex items-center justify-between">
             <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-700 dark:text-zinc-200">
               <SlidersHorizontal size={13} className="text-teal-500" />

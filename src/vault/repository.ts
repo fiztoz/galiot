@@ -369,7 +369,15 @@ export async function updateConnection(
     }
 
     const invalidate = targetChanged || sealed !== null;
-    if (invalidate) await tx.query('DELETE FROM objects_cache WHERE profile_id = $1', [id]);
+    if (invalidate) {
+      await tx.query('DELETE FROM objects_cache WHERE profile_id = $1', [id]);
+      await tx.query('DELETE FROM listing_pages WHERE profile_id = $1', [id]);
+    } else {
+      // Retained half-loaded views are still incomplete, but their cursors
+      // belong to the previous profile revision. Refresh to open a new one.
+      await tx.query(`UPDATE listing_pages SET has_more=false, capped=true, cursors='{}'
+                      WHERE profile_id=$1 AND has_more`, [id]);
+    }
     return invalidate;
   });
 
@@ -433,10 +441,10 @@ export async function insertSealedConnections(
 }
 
 /** Loads the sealed credentials blob for a connection (worker-only decryption). */
-export async function getSealedCredentials(db: AppDB, id: string): Promise<EncryptedPayload> {
+export async function getSealedCredentials(db: AppDB, id: string, profileRevision?: string): Promise<EncryptedPayload> {
   const res = await db.query<{ encrypted_credentials: unknown }>(
-    `SELECT encrypted_credentials FROM profiles WHERE id = $1`,
-    [id],
+    `SELECT encrypted_credentials FROM profiles WHERE id = $1 AND ($2::text IS NULL OR xmin::text = $2)`,
+    [id, profileRevision ?? null],
   );
 
   const raw = res.rows[0]?.encrypted_credentials;

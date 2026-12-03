@@ -9,6 +9,7 @@ import { presignGetUrl, presignPutUrl } from '../s3/presign.ts';
 import { assertSafeObjectKey, buildS3Url } from '../s3/url.ts';
 import { S3RequestError, type PartInfo, type ProbeResult } from '../s3/client.ts';
 import { isStrongETag } from '../s3/clientHeaders.ts';
+import { isValidListingToken } from '../s3/listingToken.ts';
 import { xmlBlocks, xmlFirst } from '../s3/xml.ts';
 import { clientForSession } from './engine.ts';
 import { probeEditorWrites } from './editorWriteProbe.ts';
@@ -289,10 +290,13 @@ async function handleCall(
   try {
     switch (op) {
       case 'list': {
+        if (body.continuationToken !== undefined && !isValidListingToken(body.continuationToken)) {
+          throw new BadRequestError('Invalid listing continuation token.');
+        }
         const result = await s3.listObjects(asString(body.prefix, 1024), {
           delimiter: asString(body.delimiter, 8),
           maxKeys: typeof body.maxKeys === 'number' ? body.maxKeys : undefined,
-          continuationToken: asString(body.continuationToken, 4096),
+          continuationToken: body.continuationToken as string | undefined,
         });
         if (!s3.supportsCondition('put')) void verify();
         return json({ ok: true, result }, 200);

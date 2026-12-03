@@ -10,9 +10,11 @@ import { openBenchmarkDb, readBenchmarkProfile, syntheticBucket, type BenchmarkP
 const pageSize = 1_000;
 const sizes = [1_000, 5_000] as const;
 const measuredRuns = 3;
+const firstPageIdleMs = 200;
 // A watchdog for a stalled stage, not a target for the measured latency.
 const stageTimeoutMs = 4 * 60_000;
 const refreshSelector = 'button[aria-label="Refresh listing"]';
+const loadMoreSelector = 'button[aria-label="Load more objects"]';
 const explorer = document.getElementById('explorer')!;
 const reactRoot = createRoot(explorer);
 const results = document.getElementById('results')!;
@@ -23,8 +25,12 @@ interface ListingSample {
   prefix: string;
   stem: string;
   calls: number;
+  allowedCalls: number;
+  requestError?: Error;
 }
 
+const makeSample = (size: number, prefix: string, stem: string): ListingSample =>
+  ({ size, prefix, stem, calls: 0, allowedCalls: 1 });
 const sampleKey = (sample: ListingSample, index: number) =>
   `${sample.prefix}${sample.stem}${String(index).padStart(5, '0')}.txt`;
 const firstName = (sample: ListingSample) => sampleKey(sample, 0).slice(sample.prefix.length);
@@ -35,12 +41,20 @@ let current: ListingSample | undefined;
   const { prefix, maxKeys, continuationToken, delimiter } = params as {
     prefix?: string; maxKeys?: number; continuationToken?: string; delimiter?: string;
   };
-  if (method !== 's3.list' || !sample || prefix !== sample.prefix || maxKeys !== pageSize || delimiter !== '/') {
-    throw new Error(`Unexpected synthetic listing request: ${method}`);
-  }
+  if (!sample) throw new Error(`Unexpected synthetic listing request: ${method}`);
+  const rejectRequest = (reason: string): never => {
+    // Explorer may catch a request error; keep the evidence for benchmark assertions.
+    const error = new Error(reason);
+    sample.requestError ??= error;
+    throw error;
+  };
   const offset = sample.calls++ * pageSize;
+  if (method !== 's3.list' || prefix !== sample.prefix || maxKeys !== pageSize || delimiter !== '/') {
+    rejectRequest(`Unexpected synthetic listing request: ${method}`);
+  }
+  if (sample.calls > sample.allowedCalls) rejectRequest(`Page fetched without a Load more objects click at offset ${offset}`);
   if (offset >= sample.size || continuationToken !== (offset ? `page-${offset}` : undefined)) {
-    throw new Error(`Unexpected continuation for ${sample.stem} at offset ${offset}`);
+    rejectRequest(`Unexpected continuation for ${sample.stem} at offset ${offset}`);
   }
   const count = Math.min(pageSize, sample.size - offset);
   const next = offset + count;
@@ -136,15 +150,61 @@ function report(tag: 'h2' | 'p', message: string) {
   results.append(entry);
 }
 
-async function verifySample(sample: ListingSample, peer: BenchmarkPeer) {
-  // Verify exact pages and the last key via the peer, outside the timing window.
-  // Checking each mounted row prevents a mixed old/new virtualized viewport.
-  if (sample.calls !== Math.ceil(sample.size / pageSize)) throw new Error(`Unexpected list call count: ${sample.calls}`);
+function expectCalls(sample: ListingSample, expected: number) {
+  if (sample.requestError) throw sample.requestError;
+  if (sample.calls !== expected) throw new Error(`Expected ${expected} list calls for ${sample.stem}, got ${sample.calls}`);
+}
+
+function verifyMounted(sample: ListingSample) {
   const mounted = [...explorer.querySelectorAll('[role="grid"] [aria-selected][aria-label]')];
   if (!mounted.length || mounted.some(row => !row.getAttribute('aria-label')?.startsWith(sample.stem))) {
     throw new Error(`Mixed or missing mounted rows for ${sample.stem}`);
   }
-  await peer.assertCache(sample.prefix, sample.stem, sampleKey(sample, sample.size - 1), sample.size);
+}
+
+async function waitForPage(sample: ListingSample, count: number, hasMore: boolean, signal: AbortSignal) {
+  const expected = `${count} loaded items`;
+  for (;;) {
+    signal.throwIfAborted();
+    if (sample.requestError) throw sample.requestError;
+    const more = explorer.querySelector<HTMLButtonElement>(loadMoreSelector);
+    if ((hasMore ? more && !more.disabled : !more) &&
+        [...explorer.querySelectorAll('span')].some(span => span.textContent?.startsWith(expected))) {
+      return { observed: performance.now(), more };
+    }
+    await delay(16);
+  }
+}
+
+async function finishFolder(sample: ListingSample, peer: BenchmarkPeer, signal: AbortSignal, peerWindow?: Promise<PeerMetrics>) {
+  const pages = Math.ceil(sample.size / pageSize);
+  // Also check immediately at the first fresh render, before any wait can hide an eager request.
+  expectCalls(sample, 1);
+  verifyMounted(sample);
+  for (let page = 1; page <= pages; page++) {
+    const count = Math.min(page * pageSize, sample.size);
+    const { observed, more } = await waitForPage(sample, count, page < pages, signal);
+    // Stop/drain the first-page probe window before issuing verification queries.
+    if (page === 1) await peerWindow;
+    if (page === 1 && more) await delay(firstPageIdleMs);
+    signal.throwIfAborted();
+    expectCalls(sample, page);
+    verifyMounted(sample);
+    await peer.assertCache(sample.prefix, sample.stem, sampleKey(sample, count - 1), count);
+    signal.throwIfAborted();
+    expectCalls(sample, page);
+    if (!more) return observed;
+    if (!more.isConnected || more.disabled) throw new Error(`Load more objects became unavailable after page ${page}`);
+    // No continuation is allowed until the harness explicitly clicks this control.
+    sample.allowedCalls++;
+    more.click();
+  }
+  throw new Error('Folder did not finish loading');
+}
+
+function summarize(timings: number[]) {
+  const sorted = [...timings].sort((a, b) => a - b);
+  return `median ${ms(sorted[1]!)} ms (range ${ms(sorted[0]!)}–${ms(sorted[2]!)} ms)`;
 }
 
 async function runBenchmark(signal: AbortSignal, stage: (name: string) => void) {
@@ -168,7 +228,7 @@ async function runBenchmark(signal: AbortSignal, stage: (name: string) => void) 
 
   for (const size of sizes) {
     const prefix = `objects-${size}/`;
-    const warm = { size, prefix, stem: 'warmup-row-', calls: 0 };
+    const warm = makeSample(size, prefix, 'warmup-row-');
     current = warm;
     stage(`Warming ${size.toLocaleString()} with a full listing…`);
     const ready = waitForFreshRow(warm, signal);
@@ -176,9 +236,10 @@ async function runBenchmark(signal: AbortSignal, stage: (name: string) => void) 
       <Explorer db={db} profile={profile} routePrefix={prefix} onBack={() => {}} />
     </PGliteProvider>));
     await ready;
-    await verifySample(warm, peer);
+    await finishFolder(warm, peer, signal);
 
-    const timings: number[] = [];
+    const firstTimings: number[] = [];
+    const fullTimings: number[] = [];
     let previous = warm;
     for (let index = 1; index <= measuredRuns; index++) {
       signal.throwIfAborted();
@@ -193,22 +254,26 @@ async function runBenchmark(signal: AbortSignal, stage: (name: string) => void) 
       if (!explorer.querySelector(`[aria-selected][aria-label="${firstName(previous)}"]`)) {
         throw new Error('Previous generation was not mounted before refresh');
       }
-      const sample = { size, prefix, stem: `refresh-${index}-row-`, calls: 0 };
+      const sample = makeSample(size, prefix, `refresh-${index}-row-`);
       current = sample;
       const visible = waitForFreshRow(sample, signal);
       peer.start();
       const started = performance.now();
       button.click();
-      const elapsed = await visible - started;
-      const concurrent = await peer.stop();
-      signal.throwIfAborted();
-      await verifySample(sample, peer);
-      timings.push(elapsed);
-      report('p', `${size.toLocaleString()} objects #${index}: ${ms(elapsed)} ms, ${sample.calls} list call(s), full fresh cache verified; ${describePeer(concurrent)}`);
+      const first = await visible - started;
+      const peerWindow = peer.stop();
+      const [available, concurrent] = await Promise.all([finishFolder(sample, peer, signal, peerWindow), peerWindow]);
+      const full = available - started;
+      firstTimings.push(first);
+      fullTimings.push(full);
+      const idle = size > pageSize ? ` and after ${firstPageIdleMs} ms idle` : '';
+      report('p', `${size.toLocaleString()} objects #${index}: first fresh visible row ${ms(first)} ms; full folder available ${ms(full)} ms. ` +
+        `1 call at first render${idle}; ${sample.calls} total calls, ${sample.allowedCalls - 1} Load more clicks; ` +
+        `exact cache verified at each page. First-row window: ${describePeer(concurrent)}`);
       previous = sample;
     }
-    const sorted = [...timings].sort((a, b) => a - b);
-    report('h2', `${size.toLocaleString()} objects — fresh visible row median ${ms(sorted[1]!)} ms (range ${ms(sorted[0]!)}–${ms(sorted[2]!)} ms)`);
+    report('h2', `${size.toLocaleString()} objects — first fresh visible row ${summarize(firstTimings)}`);
+    report('h2', `${size.toLocaleString()} objects — full folder available ${summarize(fullTimings)} (scripted paging incl. harness waits)`);
   }
   status.textContent = 'Benchmark complete — 6 measured refreshes passed';
 }

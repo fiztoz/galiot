@@ -1,5 +1,6 @@
 import type { AppDB, ConnectionRow } from './client';
 import { upsertListingRows } from './listingRows';
+import { isValidListingToken } from '../s3/listingToken';
 import type { EncryptedPayload } from '../vault/crypto';
 import type { S3ProfileConfig } from '../vault/protocol';
 import { vaultService } from '../vault/vaultService';
@@ -42,8 +43,9 @@ export async function listingCredentials(db: Pick<AppDB, 'query'>, profile: Conn
   const { rows } = await db.query<{ encrypted_credentials: EncryptedPayload | string; custom_headers: unknown; verify_editor_writes?: boolean }>(
     `SELECT encrypted_credentials, custom_headers, verify_editor_writes FROM profiles
       WHERE id = $1 AND bucket = $2 AND endpoint = $3 AND region = $4 AND path_style = $5
-        AND date_trunc('milliseconds', updated_at) = $6`,
-    [profile.id, profile.bucket, profile.endpoint, profile.region, profile.path_style, new Date(profile.updated_at).toISOString()],
+        AND date_trunc('milliseconds', updated_at) = $6
+        AND ($7::text IS NULL OR xmin::text = $7)`,
+    [profile.id, profile.bucket, profile.endpoint, profile.region, profile.path_style, new Date(profile.updated_at).toISOString(), profile.profile_revision ?? null],
   );
   const row = rows[0];
   if (!row || (row.verify_editor_writes === true) !== (profile.verify_editor_writes === true) ||
@@ -92,51 +94,124 @@ export async function replaceListing(
   });
 }
 
-/**
- * Fetches a full folder listing from S3 (paging through continuation tokens)
- * and refreshes the object cache. Credentials are decrypted worker-side.
- */
-export async function loadListing(
-  db: AppDB,
-  profile: ConnectionRow,
-  prefix: string,
-  signal?: AbortSignal,
-): Promise<{ total: number; truncated: boolean }> {
-  const sealed = await listingCredentials(db, profile);
-  const config = profileConfig(profile);
+interface PageState {
+  generation: string;
+  profile_revision: string;
+  page_count: number;
+  cursors: string[];
+  has_more: boolean;
+  capped: boolean;
+}
 
-  const objects: ListObjectsResult['objects'] = [];
-  const prefixes = new Set<string>();
+const scopeSQL = 'profile_id = $1 AND bucket = $2 AND prefix = $3';
 
-  let continuationToken: string | undefined;
-  let truncated = false;
-  let pages = 0;
+async function listingTotal(tx: Pick<AppDB, 'query'>, scope: string[]) {
+  const { rows } = await tx.query<{ total: number }>(`SELECT count(*)::int AS total FROM objects_cache WHERE ${scopeSQL}`, scope);
+  return rows[0]!.total;
+}
 
-  do {
-    signal?.throwIfAborted();
-    const page: ListObjectsResult = await vaultService.call('s3.list', {
-      profile: config,
-      credentials: { sealed },
-      prefix,
-      delimiter: '/',
-      maxKeys: 1000,
-      continuationToken,
+async function profileRevision(tx: Pick<AppDB, 'query'>, id: string) {
+  // Row version distinguishes edits even when updated_at has the same millisecond.
+  const { rows } = await tx.query<{ revision: string }>('SELECT xmin::text AS revision FROM profiles WHERE id = $1', [id]);
+  if (!rows[0]) throw new Error('Connection removed. Refresh the listing.');
+  return rows[0].revision;
+}
+
+async function fetchListingPage(db: AppDB, profile: ConnectionRow, prefix: string, append: boolean, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  const scope = [profile.id, profile.bucket, prefix];
+  const start = await db.transaction(async tx => {
+    const sealed = await listingCredentials(tx, profile);
+    const revision = await profileRevision(tx, profile.id);
+    let previous: PageState | undefined;
+    let generation: string;
+    if (append) {
+      const { rows } = await tx.query<PageState>(
+        `SELECT generation::text, profile_revision, page_count, cursors, has_more, capped FROM listing_pages WHERE ${scopeSQL}`, scope,
+      );
+      previous = rows[0];
+      if (!previous || previous.profile_revision !== revision) throw new Error('Listing changed. Refresh before loading more.');
+      if (!previous.has_more) return { done: { total: await listingTotal(tx, scope), truncated: previous.capped } };
+      generation = previous.generation;
+    } else {
+      // Order refreshes before network I/O, without touching the visible listing.
+      generation = (await tx.query<{ id: string }>("SELECT nextval('listing_generation_seq')::text AS id")).rows[0]!.id;
+    }
+    return { previous, generation, sealed, revision };
+  });
+  signal?.throwIfAborted();
+  if (start.done) return start.done;
+  const { previous, generation, sealed, revision } = start;
+  const history = previous?.cursors ?? [];
+  if (previous && !isValidListingToken(history.at(-1))) {
+    throw new Error('Invalid listing continuation token. Refresh the listing.');
+  }
+  let page: ListObjectsResult;
+  try {
+    page = await vaultService.call('s3.list', {
+      profile: profileConfig(profile), credentials: { sealed }, prefix, delimiter: '/', maxKeys: 1000,
+      continuationToken: history.at(-1),
     });
+  } catch (err) {
+    signal?.throwIfAborted();
+    // A gateway error can echo a query parameter containing the cursor.
+    if (append) throw new Error('Failed to fetch the next listing page. Retry or refresh.');
+    throw err;
+  }
+  signal?.throwIfAborted();
+  const count = (previous?.page_count ?? 0) + 1;
+  const next = page.nextContinuationToken;
+  const malformed = page.isTruncated && (!isValidListingToken(next) || history.includes(next));
+  const capped = page.isTruncated && (malformed || count === MAX_LIST_PAGES);
+  const more = page.isTruncated && !capped;
+  const cursors = more && next ? [...history, next] : [];
 
-    objects.push(...page.objects);
-    for (const p of page.prefixes) prefixes.add(p);
+  return db.transaction(async tx => {
+    signal?.throwIfAborted();
+    await verifyListingSnapshot(tx, { profile, sealed });
+    if (revision !== await profileRevision(tx, profile.id)) throw new Error('Connection changed. Refresh the listing.');
+    // Page number uniquely identifies a cursor within one generation. Claim
+    // it in the same transaction as the rows: only one in-flight append wins.
+    const claimed = previous
+      ? await tx.query(
+          `UPDATE listing_pages SET page_count=$5, cursors=$6, has_more=$7, capped=$8, malformed=$9
+           WHERE ${scopeSQL} AND generation=$4 AND page_count=($5::int-1) AND has_more RETURNING 1`,
+          [...scope, generation, count, cursors, more, capped, malformed],
+        )
+      : await tx.query(
+          `INSERT INTO listing_pages (profile_id,bucket,prefix,generation,page_count,cursors,has_more,capped,malformed,profile_revision)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+           ON CONFLICT (profile_id,bucket,prefix) DO UPDATE SET generation=EXCLUDED.generation,
+             page_count=1, cursors=EXCLUDED.cursors, has_more=EXCLUDED.has_more, capped=EXCLUDED.capped,
+             malformed=EXCLUDED.malformed, profile_revision=EXCLUDED.profile_revision
+           WHERE listing_pages.generation < EXCLUDED.generation RETURNING 1`,
+          [...scope, generation, count, cursors, more, capped, malformed, revision],
+        );
+    if (!claimed.rows.length) {
+      if (!previous) throw new Error('Another request updated this listing. Use the current listing.');
+      const { rows } = await tx.query<PageState>(
+        `SELECT generation::text, profile_revision, page_count, cursors, has_more, capped FROM listing_pages WHERE ${scopeSQL}`, scope,
+      );
+      const current = rows[0];
+      if (!current || current.profile_revision !== revision) throw new Error('Listing changed. Refresh before loading more.');
+      return { total: await listingTotal(tx, scope), truncated: current.has_more || current.capped };
+    }
+    if (!previous) await tx.query(`DELETE FROM objects_cache WHERE ${scopeSQL}`, scope);
+    await upsertListingRows(tx, profile.id, profile.bucket, prefix, page, signal);
+    const total = await listingTotal(tx, scope);
+    signal?.throwIfAborted();
+    return { total, truncated: page.isTruncated };
+  });
+}
 
-    continuationToken = page.nextContinuationToken;
-    truncated = page.isTruncated;
-    pages += 1;
-  } while (truncated && continuationToken && pages < MAX_LIST_PAGES);
+/** Refresh only page one, preserving the committed view until success. */
+export function loadListing(db: AppDB, profile: ConnectionRow, prefix: string, signal?: AbortSignal) {
+  return fetchListingPage(db, profile, prefix, false, signal);
+}
 
-  await replaceListing(db, profile.id, profile.bucket, prefix, {
-    objects,
-    prefixes: [...prefixes],
-  }, signal, { profile, sealed });
-
-  return { total: objects.length + prefixes.size, truncated };
+/** Resume the committed cursor, including a listing started in another tab. */
+export function loadNextListingPage(db: AppDB, profile: ConnectionRow, prefix: string, signal?: AbortSignal) {
+  return fetchListingPage(db, profile, prefix, true, signal);
 }
 
 export interface DeletionPlan {
