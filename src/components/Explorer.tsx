@@ -23,7 +23,7 @@ import {
   ExternalLink,
 } from 'lucide-react';
 import type { AppDB, ConnectionRow, ObjectRow } from '../db/client';
-import { loadListing, deleteKeys, forgetCachedFolder, harvestFolderStats, listingCredentials, planDeletion, profileConfig, type DeletionPlan } from '../db/objects';
+import { loadListing, loadNextListingPage, deleteKeys, forgetCachedFolder, harvestFolderStats, listingCredentials, planDeletion, profileConfig, type DeletionPlan } from '../db/objects';
 import { DeleteDialog } from './DeleteDialog';
 import { ConfirmDialog } from './ConfirmDialog';
 import { Checkbox } from './Checkbox';
@@ -166,6 +166,9 @@ function FolderWorkspace({
   const [search, setSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [loading, setLoading] = useState(true);
+  const [loadingNext, setLoadingNext] = useState(false);
+  const [nextError, setNextError] = useState<string | null>(null);
+  const nextRequestRef = useRef<AbortController | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set());
   /** Keys snapshotted when Delete was pressed; the dialog confirms exactly these. */
@@ -210,6 +213,10 @@ function FolderWorkspace({
   // query refresh; depending on primitives avoids reload loops.
   const { id: profileId, bucket, endpoint, region, path_style: pathStyle } = profile;
   const profileRevision = new Date(profile.updated_at).getTime();
+  const listingPage = useLiveQuery<{ has_more: boolean; capped: boolean }>(
+    'SELECT has_more, capped FROM listing_pages WHERE profile_id = $1 AND bucket = $2 AND prefix = $3',
+    [profileId, bucket, prefix],
+  )?.rows[0];
 
   useEffect(() => {
     const nav = breadcrumbNavRef.current;
@@ -225,6 +232,10 @@ function FolderWorkspace({
   useEffect(() => {
     const controller = new AbortController();
     let cancelled = false;
+    nextRequestRef.current?.abort();
+    nextRequestRef.current = null;
+    setLoadingNext(false);
+    setNextError(null);
     setLoading(true);
     setError(null);
 
@@ -251,6 +262,8 @@ function FolderWorkspace({
     return () => {
       cancelled = true;
       controller.abort();
+      nextRequestRef.current?.abort();
+      nextRequestRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [db, profileId, bucket, endpoint, region, pathStyle, prefix, profileRevision, reloadNonce]);
@@ -454,8 +467,29 @@ function FolderWorkspace({
   );
 
   const handleRefresh = useCallback(() => {
+    nextRequestRef.current?.abort();
+    nextRequestRef.current = null;
+    setLoadingNext(false);
     setReloadNonce((n) => n + 1);
   }, []);
+
+  const handleLoadMore = useCallback(() => {
+    if (loading || nextRequestRef.current || !listingPage?.has_more || listingPage.capped) return;
+    const controller = new AbortController();
+    nextRequestRef.current = controller;
+    setLoadingNext(true);
+    setNextError(null);
+    void loadNextListingPage(db, profile, prefix, controller.signal)
+      .catch((err: unknown) => {
+        if (!controller.signal.aborted) setNextError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (nextRequestRef.current === controller) {
+          nextRequestRef.current = null;
+          setLoadingNext(false);
+        }
+      });
+  }, [db, profile, prefix, loading, listingPage]);
 
   /** Arrow-key selection over the visible rows; shift extends from the anchor. */
   const moveSelection = useCallback(
@@ -1281,11 +1315,11 @@ function FolderWorkspace({
                 <p className="text-sm font-medium text-zinc-600 dark:text-zinc-300">
                   {isSearching
                     ? `No cached objects match “${debouncedSearch}”`
-                    : 'No objects match the current filters'}
+                    : 'No loaded objects match the current filters'}
                 </p>
                 <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">
                   {isSearching
-                    ? 'This search only covers objects already loaded from this folder.'
+                    ? 'This search covers cached objects across this bucket, not the whole bucket.'
                     : 'Adjust or clear the filters to see more.'}
                 </p>
                 {isSearching && (
@@ -1311,7 +1345,9 @@ function FolderWorkspace({
               <>
                 <Folder size={28} className="text-zinc-300 dark:text-zinc-600 mb-3" />
                 <p className="text-sm font-medium text-zinc-600 dark:text-zinc-300">
-                  {prefix ? 'No objects were found at this prefix' : 'This bucket is empty'}
+                  {listingPage?.has_more || listingPage?.capped
+                    ? 'No objects loaded in this folder yet'
+                    : prefix ? 'No objects were found at this prefix' : 'This bucket is empty'}
                 </p>
                 {prefix && (
                   <>
@@ -1667,10 +1703,25 @@ function FolderWorkspace({
         </div>
       )}
 
+      {(listingPage?.has_more || listingPage?.capped || nextError) && (
+        <div className="flex-none border-t border-zinc-200 dark:border-zinc-800 px-4 py-2 text-xs text-zinc-600 dark:text-zinc-300 flex flex-wrap items-center gap-2" aria-live="polite">
+          <span>{listingPage?.capped ? 'Listing incomplete: listing limit reached.' : 'Folder listing is incomplete.'}</span>
+          {nextError && <span role="alert">Could not load more: {nextError}</span>}
+          {listingPage?.has_more && !listingPage.capped && (
+            <button type="button" aria-label="Load more objects" onClick={handleLoadMore}
+              disabled={loading || loadingNext}
+              className="rounded-lg px-3 py-1.5 font-medium text-teal-700 dark:text-teal-400 border border-teal-600 disabled:opacity-50">
+              {loadingNext ? 'Loading more…' : nextError ? 'Retry loading more' : 'Load more'}
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Status bar */}
       <div className="flex-none border-t border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-4 pt-1.5 pb-14 sm:pb-1.5 sm:pr-48 flex items-center justify-between text-[11px] text-zinc-500 dark:text-zinc-400">
         <span>
-          {rows.length} item{rows.length === 1 ? '' : 's'}
+          {rows.length} {isSearching ? 'cached result' : 'loaded item'}{rows.length === 1 ? '' : 's'}
+          {isSearching ? ' · cached bucket search' : ''}
           {!isSearching && !filtersActive && rows.length > 0 ? ` · ${formatBytes(totalVisibleSize)}` : ''}
           {selected.size > 0 ? ` · ${selected.size} selected` : ''}
           {filtersActive ? ` · ${activeFilterCount(filters)} filter(s)` : ''}

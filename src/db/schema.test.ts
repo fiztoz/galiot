@@ -64,6 +64,23 @@ describe('schema migrations', () => {
     }
   });
 
+  test('v10 keeps existing listing rows but invents no resumable cursor', async () => {
+    const db = await freshDb();
+    try {
+      await runMigrations(db);
+      await seedProfile(db);
+      await db.query(`INSERT INTO objects_cache (profile_id,bucket,key,prefix,filename,is_dir,size)
+                      VALUES ($1,'bucket','old','','old',false,0)`, [PROFILE_ID]);
+      await db.exec(`DROP TABLE listing_pages; DROP SEQUENCE listing_generation_seq;
+                     UPDATE _meta SET value = '10' WHERE key = 'schema_version'`);
+      await runMigrations(db);
+      expect((await db.query('SELECT key FROM objects_cache')).rows).toEqual([{ key: 'old' }]);
+      expect((await db.query('SELECT has_more, capped FROM listing_pages')).rows).toEqual([]);
+    } finally {
+      await db.close();
+    }
+  });
+
   test('runMigrations refuses a database from a newer build', async () => {
     const db = await freshDb();
     try {
@@ -89,16 +106,17 @@ describe('schema migrations', () => {
     expect(version.rows[0]?.value).toBe(String(SCHEMA_VERSION));
     // Pinned so bumping the schema is a deliberate, reviewed edit: a new version
     // needs a migration step for every vault already in the field.
-    expect(SCHEMA_VERSION).toBe(10);
+    expect(SCHEMA_VERSION).toBe(11);
 
     const tables = await db.query<{ table_name: string }>(
       `SELECT table_name FROM information_schema.tables
        WHERE table_schema = 'public' AND table_name IN
-       ('_meta', 'profiles', 'objects_cache', 'transfer_tasks', 'transfer_parts', 'presigned_history')
+       ('_meta', 'profiles', 'objects_cache', 'listing_pages', 'transfer_tasks', 'transfer_parts', 'presigned_history')
        ORDER BY table_name`,
     );
     expect(tables.rows.map((r) => r.table_name)).toEqual([
       '_meta',
+      'listing_pages',
       'objects_cache',
       'presigned_history',
       'profiles',

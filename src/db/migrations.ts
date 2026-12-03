@@ -8,7 +8,21 @@ import schemaSql from './schema.sql?raw';
  * OPFS or IndexedDB and outlives every deploy, so an existing database has to be
  * upgraded in place — a fresh `schema.sql` only ever runs for a new vault.
  */
-export const SCHEMA_VERSION = 10;
+export const SCHEMA_VERSION = 11;
+
+// Shared by new databases and v10 upgrades. Existing cache rows have no
+// resumable cursor: keep them visible until the first successful refresh.
+const LISTING_PAGES_SCHEMA = `
+  CREATE SEQUENCE IF NOT EXISTS listing_generation_seq;
+  CREATE TABLE IF NOT EXISTS listing_pages (
+    profile_id UUID NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+    bucket TEXT NOT NULL, prefix TEXT NOT NULL,
+    generation BIGINT NOT NULL, profile_revision TEXT NOT NULL,
+    page_count INTEGER NOT NULL CHECK (page_count BETWEEN 1 AND 20),
+    cursors TEXT[] NOT NULL,
+    has_more BOOLEAN NOT NULL, capped BOOLEAN NOT NULL, malformed BOOLEAN NOT NULL,
+    PRIMARY KEY (profile_id, bucket, prefix)
+  );`;
 
 /** The transaction handle PGlite hands the callback. */
 type Tx = Parameters<Parameters<PGlite['transaction']>[0]>[0];
@@ -142,6 +156,7 @@ export async function runMigrations(db: PGlite): Promise<void> {
     if (!metaExists) {
       // First run: schema.sql is already at SCHEMA_VERSION, so stamp it as such.
       await tx.exec(schemaSql);
+      await tx.exec(LISTING_PAGES_SCHEMA);
       await tx.exec(TRANSFER_OWNER_TRIGGER);
       await tx.query(`INSERT INTO _meta (key, value) VALUES ($1, $2)`, [
         'schema_version',
@@ -187,6 +202,8 @@ export async function runMigrations(db: PGlite): Promise<void> {
       await tx.exec('ALTER TABLE transfer_tasks ADD COLUMN IF NOT EXISTS owner_id UUID');
       await tx.exec(TRANSFER_OWNER_TRIGGER);
     }
+
+    if (current < 11) await tx.exec(LISTING_PAGES_SCHEMA);
 
     if (current !== SCHEMA_VERSION) {
       await tx.query(`INSERT INTO _meta (key, value) VALUES ('schema_version', $1)

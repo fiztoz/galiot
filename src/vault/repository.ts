@@ -369,7 +369,15 @@ export async function updateConnection(
     }
 
     const invalidate = targetChanged || sealed !== null;
-    if (invalidate) await tx.query('DELETE FROM objects_cache WHERE profile_id = $1', [id]);
+    if (invalidate) {
+      await tx.query('DELETE FROM objects_cache WHERE profile_id = $1', [id]);
+      await tx.query('DELETE FROM listing_pages WHERE profile_id = $1', [id]);
+    } else {
+      // Retained half-loaded views are still incomplete, but their cursors
+      // belong to the previous profile revision. Refresh to open a new one.
+      await tx.query(`UPDATE listing_pages SET has_more=false, capped=true, cursors='{}'
+                      WHERE profile_id=$1 AND has_more`, [id]);
+    }
     return invalidate;
   });
 
