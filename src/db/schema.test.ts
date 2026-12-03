@@ -45,6 +45,25 @@ describe('schema migrations', () => {
     }
   });
 
+  test('a v9 transfer remains recoverable with its saved checkpoint after the ownership migration', async () => {
+    const db = await freshDb();
+    try {
+      await runMigrations(db);
+      await seedProfile(db);
+      await db.exec(`DROP TRIGGER transfer_owner_changed ON transfer_tasks;
+        ALTER TABLE transfer_tasks DROP COLUMN owner_id;
+        UPDATE _meta SET value = '9' WHERE key = 'schema_version'`);
+      const id = crypto.randomUUID();
+      await db.query(`INSERT INTO transfer_tasks (id, profile_id, direction, remote_key, file_size, status, bytes_transferred, upload_id)
+        VALUES ($1, $2, 'upload', 'file', 100, 'transferring', 20, 'pending-upload')`, [id, PROFILE_ID]);
+      await runMigrations(db);
+      expect((await db.query(`SELECT owner_id, status, bytes_transferred::int AS bytes, upload_id FROM transfer_tasks WHERE id = $1`, [id])).rows)
+        .toEqual([{ owner_id: null, status: 'transferring', bytes: 20, upload_id: 'pending-upload' }]);
+    } finally {
+      await db.close();
+    }
+  });
+
   test('runMigrations refuses a database from a newer build', async () => {
     const db = await freshDb();
     try {
@@ -70,7 +89,7 @@ describe('schema migrations', () => {
     expect(version.rows[0]?.value).toBe(String(SCHEMA_VERSION));
     // Pinned so bumping the schema is a deliberate, reviewed edit: a new version
     // needs a migration step for every vault already in the field.
-    expect(SCHEMA_VERSION).toBe(9);
+    expect(SCHEMA_VERSION).toBe(10);
 
     const tables = await db.query<{ table_name: string }>(
       `SELECT table_name FROM information_schema.tables

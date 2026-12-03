@@ -18,7 +18,7 @@ import type {
   UploadJob,
 } from '../transfer/protocol';
 import { S3_ACCESS_TOKEN_HEADER } from '../server/protocol';
-import { removeStaging, TRANSFER_LOCK, uploadFingerprint } from '../transfer/checkpoint';
+import { removeStaging, TRANSFER_LOCK, transferExecutionLock, uploadFingerprint } from '../transfer/checkpoint';
 import { closeServerSession } from '../s3/remote';
 import { downloadFile, publishLocal } from '../transfer/download';
 import { isSessionExpired, sessionCacheKey } from '../transfer/session';
@@ -174,29 +174,37 @@ export class TransferEngine {
         if (held) this.releaseSlot();
       }
     };
-    try {
-      const locks = globalThis.navigator?.locks;
-      if (locks) {
-        await locks.request(TRANSFER_LOCK, { mode: 'shared', ifAvailable: true }, async lock => {
-          if (!lock) throw new Error('The vault is being deleted.');
-          await locks.request(`galiot-task-${job.taskId}`, { ifAvailable: true }, async taskLock => {
-            if (taskLock) await execute();
-          });
-        });
-      } else await execute();
-    } catch (err) {
-      if (rt.cancelRequested) this.emit({ type: 'canceled', taskId: rt.taskId });
-      else if (rt.pauseRequested) this.emit({ type: 'paused', taskId: rt.taskId, bytesTransferred: rt.bytesTransferred });
-      else this.emit({ type: 'error', taskId: rt.taskId, message: errorText(err) });
-    } finally {
-      this.tasks.delete(rt.taskId);
-      if (rt.cancelRequested && !('file' in job)) {
-        try {
-          await removeStaging(job.taskId, this.storage);
-        } catch (error) {
-          this.emit({ type: 'error', taskId: rt.taskId, message: errorText(error) });
+    const settle = async () => {
+      try {
+        await execute();
+      } catch (err) {
+        if (rt.cancelRequested) this.emit({ type: 'canceled', taskId: rt.taskId });
+        else if (rt.pauseRequested) this.emit({ type: 'paused', taskId: rt.taskId, bytesTransferred: rt.bytesTransferred });
+        else this.emit({ type: 'error', taskId: rt.taskId, message: errorText(err) });
+      } finally {
+        if (rt.cancelRequested && !('file' in job)) {
+          try {
+            await removeStaging(job.taskId, this.storage);
+          } catch (error) {
+            this.emit({ type: 'error', taskId: rt.taskId, message: errorText(error) });
+          }
         }
       }
+    };
+    try {
+      const locks = globalThis.navigator?.locks;
+      if (!locks) await settle();
+      else await locks.request(TRANSFER_LOCK, { mode: 'shared', ifAvailable: true }, async vault => {
+        if (!vault) throw new Error('The vault is being deleted.');
+        await locks.request(transferExecutionLock(job.taskId), { ifAvailable: true }, async task => {
+          if (!task) throw new Error('This transfer is still running in another worker.');
+          await settle();
+        });
+      });
+    } catch (error) {
+      this.emit({ type: 'error', taskId: rt.taskId, message: errorText(error) });
+    } finally {
+      this.tasks.delete(rt.taskId);
     }
   }
 
@@ -671,7 +679,11 @@ if (typeof self !== 'undefined' && typeof document === 'undefined') addEventList
     switch (msg.type) {
       case 'upload':
       case 'download':
-        void engine.run(msg.job);
+        void engine.run(msg.job).catch(error => {
+          postMessage({ type: 'error', taskId: msg.job.taskId, message: errorText(error) });
+        }).then(() => {
+          postMessage({ type: 'settled', taskId: msg.job.taskId });
+        });
         break;
 
       case 'invalidate-profile':

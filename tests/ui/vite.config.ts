@@ -51,6 +51,6 @@ export default defineConfig({
     },
   }],
   worker: { format: 'es' },
-  build: { target: 'es2022', rollupOptions: { input: ['tests/ui/index.html', 'tests/ui/checks.html', 'tests/ui/folderApp.html', 'tests/ui/folderChecks.html'] } },
+  build: { target: 'es2022', rollupOptions: { input: ['tests/ui/index.html', 'tests/ui/checks.html', 'tests/ui/coordination.html', 'tests/ui/coordination-context.html', 'tests/ui/folderApp.html', 'tests/ui/folderChecks.html'] } },
   preview: { host: '127.0.0.1', port: 5187, strictPort: true },
 });

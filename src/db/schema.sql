@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS transfer_tasks (
     speed_bytes_sec BIGINT NOT NULL DEFAULT 0,
     upload_id TEXT,
     upload_fingerprint TEXT,
+    owner_id UUID,
     target_identity TEXT,
     part_size BIGINT,
     error_message TEXT,
