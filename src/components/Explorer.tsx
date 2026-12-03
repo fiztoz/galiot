@@ -1,5 +1,5 @@
 import { Suspense, lazy, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { canAutoLoadInTab, readFolderAutoLoad, saveFolderAutoLoad, useFolderAutoLoad, useFolderAutoLoadPreference } from './useFolderAutoLoad';
+import { canAutoLoadInTab, readFolderAutoLoad, saveFolderAutoLoad, useFolderAutoLoad, useFolderAutoLoadPreference } from '../lib/useFolderAutoLoad';
 import { useLiveQuery } from '@electric-sql/pglite-react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
