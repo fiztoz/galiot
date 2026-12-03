@@ -1,5 +1,5 @@
-import { expect, test } from 'bun:test';
-import { assertNoPendingHandoffs, cleanupStaging, holdStaging } from './stagingLifetime';
+import { expect, spyOn, test } from 'bun:test';
+import { armStagingHandoff, assertNoPendingHandoffs, cleanupStaging, holdStaging } from './stagingLifetime';
 
 // A shared lock service stands in for two independent browser contexts.
 function lockService(): LockManager {
@@ -55,20 +55,25 @@ test('peer cleanup waits for browser handoff, including owner exit', async () =>
       removeEntry: async (name: string) => { removed.push(name); },
     }) }),
   } });
+  let now = Date.now();
+  const clock = spyOn(Date, 'now').mockImplementation(() => now);
   try {
     const locks = lockService();
-    const releaseOwner = await holdStaging(locks, 'one', 50);
-    const peerCleanup = cleanupStaging(locks, 'one');
-    await new Promise(resolve => setTimeout(resolve, 0));
-    expect(removed).toEqual([]);
-    // Web Locks releases an exiting document's locks; simulate that release.
+    const releaseOwner = await holdStaging(locks, 'one');
+    expect(() => assertNoPendingHandoffs()).not.toThrow();
+    now += 31_000;
+    armStagingHandoff('one', 50); // click, then the document immediately exits
     releaseOwner();
     expect(() => assertNoPendingHandoffs()).toThrow();
+    const peerCleanup = cleanupStaging(locks, 'one');
     await new Promise(resolve => setTimeout(resolve, 5));
     expect(removed).toEqual([]);
+    now += 50;
     await peerCleanup;
     expect(removed).toEqual(['task-one', 'download-one']);
+    expect(values.size).toBe(0);
   } finally {
+    clock.mockRestore();
     if (previous) Object.defineProperty(globalThis.navigator, 'storage', previous);
     else Reflect.deleteProperty(globalThis.navigator, 'storage');
     if (previousLocal) Object.defineProperty(globalThis, 'localStorage', previousLocal);

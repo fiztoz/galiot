@@ -7,7 +7,7 @@ import { sessionCacheKey, transferTargetIdentity } from './session';
 import type { EncryptedPayload } from '../vault/crypto';
 import { removeStaging, TRANSFER_LOCK } from './checkpoint';
 import { DEFAULT_PART_SIZE, clampConcurrency } from './planner';
-import { assertNoPendingHandoffs, cleanupStaging, HANDOFF_MS, holdStaging } from './stagingLifetime';
+import { armStagingHandoff, assertNoPendingHandoffs, cleanupStaging, HANDOFF_MS, holdStaging } from './stagingLifetime';
 import { claimResume, parkTransfer, parseTaskControl, watchTransferOwners, withTaskOwnership } from './ownership';
 import type { TaskControl } from './ownership';
 import type {
@@ -66,9 +66,9 @@ interface Attempt {
 }
 
 /** Retry only idempotent ledger writes for an attempt whose task lock is held. */
-async function persistOwned<T>(attempt: Attempt, write: (uncertain: boolean) => Promise<T>): Promise<T | undefined> {
+async function persistOwned<T>(attempt: Attempt, write: (uncertain: boolean) => Promise<T>, settleDuringWipe = false): Promise<T | undefined> {
   let uncertain = false;
-  while (!attempt.wiping) {
+  while (!attempt.wiping || settleDuringWipe) {
     try {
       return await write(uncertain);
     } catch (error) {
@@ -82,21 +82,32 @@ async function persistOwned<T>(attempt: Attempt, write: (uncertain: boolean) => 
 /** Progress writes are throttled so the DB is not hammered by chunk events. */
 const PROGRESS_WRITE_MS = 400;
 
-function triggerFileDownload(file: File, filename: string, release: () => void): () => void {
+function triggerFileDownload(taskId: string, file: File, filename: string, canEmit: () => boolean, finished: () => void): boolean {
   const url = URL.createObjectURL(file);
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = filename;
-  anchor.rel = 'noopener';
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  const revoke = () => URL.revokeObjectURL(url);
-  const timer = setTimeout(() => {
-    revoke();
-    release();
-  }, HANDOFF_MS);
-  return () => { clearTimeout(timer); revoke(); };
+  let anchor: HTMLAnchorElement | undefined;
+  let issued = false;
+  try {
+    anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = filename;
+    anchor.rel = 'noopener';
+    document.body.appendChild(anchor);
+    if (!canEmit()) return false;
+    const disarm = armStagingHandoff(taskId);
+    try { anchor.click(); }
+    catch (error) { disarm(); throw error; }
+    issued = true;
+    setTimeout(() => {
+      try { URL.revokeObjectURL(url); }
+      finally { finished(); }
+    }, HANDOFF_MS);
+    return true;
+  } finally {
+    // DOM cleanup must not change the outcome of an already-issued click.
+    try { anchor?.remove(); }
+    catch (error) { console.error('Could not remove download anchor:', error); }
+    if (!issued) URL.revokeObjectURL(url);
+  }
 }
 
 /** Authorize both a fresh dispatch and a resume against the immutable ledger entry and live profile. */
@@ -137,7 +148,6 @@ class TransferManager {
   private profileChanges = new Map<string, number>();
   private events: Promise<void> = Promise.resolve();
   private directoryTargets = new Map<string, DownloadDestination>();
-  private browserDownloads = new Map<string, () => void>();
   private attempts = new Map<string, Attempt>();
   private operations = new Set<Promise<void>>();
   private stopRecovery?: () => void;
@@ -168,10 +178,8 @@ class TransferManager {
     this.lastProgressWrite.clear();
     this.profileChanges.clear();
     this.directoryTargets.clear();
-    if (wiping) {
-      for (const revoke of this.browserDownloads.values()) revoke();
-      this.browserDownloads.clear();
-    }
+    // Issued browser downloads own their grace timer. A wipe may be refused,
+    // so stopping workers must not revoke their object URLs or release staging.
   }
 
   /** Stop writers in all tabs, take exclusive ownership of staging, then perform the vault wipe. */
@@ -550,22 +558,6 @@ class TransferManager {
     if (locks) void cleanupStaging(locks, taskId).catch(error => console.error('Could not release staged download:', error));
   }
 
-  private handoffStagedFile(taskId: string, file: File, filename: string, release: () => void): void {
-    const generation = this.generation;
-    try {
-      if (generation !== this.generation) { release(); return; }
-      const revoke = triggerFileDownload(file, filename, () => {
-        this.browserDownloads.delete(taskId);
-        release();
-        this.queueStagingCleanup(taskId);
-      });
-      this.browserDownloads.set(taskId, () => { revoke(); release(); });
-    } catch (error) {
-      release();
-      throw error;
-    }
-  }
-
   /**
    * Before a connection is deleted (its tasks cascade away), cancel every
    * incomplete upload it started. Best effort: returns what could not be
@@ -684,21 +676,53 @@ class TransferManager {
       case 'canceled':
       case 'error': {
         let terminalEvent = event;
-        let release: (() => void) | undefined;
-        if (terminalEvent.type === 'done' && terminalEvent.stagedFile && canEmit()) {
-          try {
-            const locks = globalThis.navigator?.locks;
-            if (!locks) throw new Error('Downloads require Web Locks.');
-            release = await holdStaging(locks, event.taskId);
-          } catch (cause) {
-            terminalEvent = { type: 'error', taskId: event.taskId, message: `Could not hand off staged download: ${cause instanceof Error ? cause.message : String(cause)}` };
-            emitted = terminalEvent;
+        let issued = false;
+        const staged = event.type === 'done' && event.stagedFile;
+        if (staged && canEmit()) {
+          // Persist readiness without relinquishing ownership or claiming that
+          // the browser received the file. Leader retry is safe in this phase.
+          const ready = await persistOwned(attempt, async () => {
+            const { rows } = await db.query(
+              `UPDATE transfer_tasks SET status = 'transferring', bytes_transferred = $2, speed_bytes_sec = 0,
+                updated_at = NOW() WHERE id = $1 AND owner_id = $3 AND status IN ('queued', 'transferring') RETURNING id`,
+              [event.taskId, event.totalBytes, attempt.ownerId],
+            );
+            return rows.length > 0;
+          });
+          if (!ready && canEmit()) return;
+          if (ready && canEmit()) {
+            let release: (() => void) | undefined;
+            try {
+              const locks = globalThis.navigator?.locks;
+              if (!locks) throw new Error('Downloads require Web Locks.');
+              const reserved = release = await holdStaging(locks, event.taskId);
+              // No database work or asynchronous gap between arming and click.
+              issued = triggerFileDownload(event.taskId, staged, event.filename ?? 'download', canEmit, () => {
+                reserved();
+                this.queueStagingCleanup(event.taskId);
+              });
+            } catch (cause) {
+              terminalEvent = { type: 'error', taskId: event.taskId, message: `Could not hand off staged download: ${cause instanceof Error ? cause.message : String(cause)}` };
+              emitted = terminalEvent;
+            } finally {
+              if (!issued) release?.();
+            }
           }
         }
-        if (!canEmit()) { release?.(); return; }
+        if (!canEmit() && !issued) {
+          // A refused wipe must leave an unissued download retryable. Park
+          // under the still-held locks before the exclusive wipe can proceed.
+          if (staged) {
+            await persistOwned(attempt, () => parkTransfer(db, event.taskId, attempt.ownerId), true);
+            attempt.persisted = true;
+          }
+          return;
+        }
         const status = terminalEvent.type === 'paused' ? 'paused' : terminalEvent.type === 'done' ? 'completed' : 'failed';
         const bytes = terminalEvent.type === 'paused' ? terminalEvent.bytesTransferred : terminalEvent.type === 'done' ? terminalEvent.totalBytes : null;
         const error = terminalEvent.type === 'canceled' ? 'Canceled by user' : terminalEvent.type === 'error' ? terminalEvent.message.slice(0, 500) : null;
+        // Once clicked, finish the guarded ledger write even if a wipe starts.
+        // The wipe waits for task ownership and must respect the durable grace.
         const persisted = await persistOwned(attempt, async uncertain => {
           const { rows } = await db.query(
             `UPDATE transfer_tasks SET status = $2, bytes_transferred = COALESCE($3, bytes_transferred),
@@ -707,7 +731,7 @@ class TransferManager {
             [event.taskId, status, bytes, error, attempt.ownerId],
           );
           if (rows.length) return true;
-          if (!uncertain || attempt.wiping) return false;
+          if (!uncertain || (attempt.wiping && !issued)) return false;
           // Our task lock excludes resume, parking and removal. If the first
           // UPDATE committed but lost its response, it cleared our owner ID.
           const terminal = await db.query(
@@ -717,23 +741,11 @@ class TransferManager {
             [event.taskId, status, bytes, error],
           );
           return terminal.rows.length > 0;
-        }).catch(cause => { release?.(); throw cause; });
-        if (!persisted) { release?.(); return; }
+        }, issued);
+        if (!persisted) return;
         attempt.persisted = true;
-        if (!canEmit()) { release?.(); return; }
+        if (!canEmit()) return;
         if (terminalEvent.type === 'done' || terminalEvent.type === 'canceled') this.directoryTargets.delete(event.taskId);
-        if (terminalEvent.type === 'done' && terminalEvent.stagedFile) {
-          try {
-            this.handoffStagedFile(event.taskId, terminalEvent.stagedFile, terminalEvent.filename ?? 'download', release!);
-          } catch {
-            // Keep the staged bytes for Retry. The task lock still excludes
-            // removal/resume; retry only this correction, not the browser click.
-            const message = 'The browser could not start the download. Retry to hand off the staged file.';
-            await persistOwned(attempt, () => db.query(`UPDATE transfer_tasks SET status = 'failed', error_message = $2,
-              updated_at = NOW() WHERE id = $1 AND owner_id IS NULL AND status = 'completed'`, [event.taskId, message]));
-            emitted = { type: 'error', taskId: event.taskId, message };
-          }
-        }
         break;
       }
     }

@@ -37,11 +37,14 @@ class TestWorker extends EventTarget {
 }
 
 type Timing = 'before commit' | 'after commit';
-type Operation = 'checkpoint' | 'terminal';
+type Operation = 'checkpoint' | 'readiness' | 'terminal';
+const GRACE_MS = 30_000;
+const deadlineKey = (id: string) => `galiot-staging-deadline-${id}`;
 
 async function handoff(timing: Timing, operation: Operation, run: (test: {
   worker: TestWorker; observed: TransferEvent[]; released: Promise<void>;
   lockHeld: () => boolean; calls: () => number; downloads: () => string[];
+  storage: Map<string, string>; advance: (ms: number) => void;
 }) => Promise<void>, beforeRejection?: () => Promise<void>) {
   const globals = new Map<string, PropertyDescriptor | undefined>();
   function set(name: string, value: unknown) {
@@ -50,6 +53,11 @@ async function handoff(timing: Timing, operation: Operation, run: (test: {
   }
   let calls = 0;
   let lockHeld = false;
+  const storage = new Map<string, string>();
+  const setTimer = globalThis.setTimeout;
+  const handoffTimers = new Set<ReturnType<typeof setTimeout>>();
+  let now = Date.now();
+  const clock = spyOn(Date, 'now').mockImplementation(() => now);
   const released = Promise.withResolvers<void>();
   const browserDownloads: string[] = [];
   const observed: TransferEvent[] = [];
@@ -66,6 +74,11 @@ async function handoff(timing: Timing, operation: Operation, run: (test: {
   try {
     set('Worker', TestWorker);
     set('BroadcastChannel', undefined);
+    set('setTimeout', (...args: Parameters<typeof setTimeout>) => {
+      const timer = setTimer(...args);
+      if (args[1] === GRACE_MS) handoffTimers.add(timer);
+      return timer;
+    });
     set('navigator', { locks: {
       async request(name: string, options: unknown, callback?: (lock: { name: string }) => Promise<unknown>) {
         const run = callback ?? options as (lock: { name: string }) => Promise<unknown>;
@@ -75,7 +88,13 @@ async function handoff(timing: Timing, operation: Operation, run: (test: {
         finally { lockHeld = false; released.resolve(); }
       },
     } });
-    set('localStorage', { setItem() {}, getItem: () => null, removeItem() {} });
+    set('localStorage', {
+      get length() { return storage.size; },
+      key: (index: number) => [...storage.keys()][index] ?? null,
+      setItem: (key: string, value: string) => storage.set(key, value),
+      getItem: (key: string) => storage.get(key) ?? null,
+      removeItem: (key: string) => storage.delete(key),
+    });
     set('document', {
       body: { appendChild() {} },
       createElement: () => ({ download: '', click() { browserDownloads.push(this.download); }, remove() {} }),
@@ -85,7 +104,9 @@ async function handoff(timing: Timing, operation: Operation, run: (test: {
         // Recovery's startup scan is not part of the simulated attempt.
         if (sql.startsWith('SELECT id FROM transfer_tasks WHERE status IN')) return Promise.resolve({ rows: [] });
         const query = () => db.query(sql, params);
-        return operation === 'terminal' && sql.includes('owner_id = NULL, updated_at') ? interrupt(query) : query();
+        const terminal = sql.includes('error_message = $4, owner_id = NULL');
+        const readiness = sql.includes("SET status = 'transferring', bytes_transferred = $2");
+        return (operation === 'terminal' && terminal || operation === 'readiness' && readiness) ? interrupt(query) : query();
       },
       transaction: (fn: Parameters<PGlite['transaction']>[0]) => {
         const transaction = () => db.transaction(fn);
@@ -94,10 +115,14 @@ async function handoff(timing: Timing, operation: Operation, run: (test: {
       exec: async () => [], onNotification: () => () => {}, onLeaderChange: () => () => {},
     } as unknown as AppDB);
     await run({ worker: TestWorker.current, observed, released: released.promise,
-      lockHeld: () => lockHeld, calls: () => calls, downloads: () => browserDownloads });
+      lockHeld: () => lockHeld, calls: () => calls, downloads: () => browserDownloads,
+      storage, advance: ms => { now += ms; } });
   } finally {
+    now += GRACE_MS;
     try { await transferManager.withVaultDeletion(async () => {}); }
     finally {
+      for (const timer of handoffTimers) clearTimeout(timer);
+      clock.mockRestore();
       attach.mockRestore();
       unsubscribe();
       for (const [name, descriptor] of globals) {
@@ -108,19 +133,55 @@ async function handoff(timing: Timing, operation: Operation, run: (test: {
   }
 }
 
-test('a rejected browser handoff leaves a retryable download, not a false completion', async () => {
-  await handoff('after commit', 'terminal', async ({ worker, observed, released, downloads }) => {
+test('staging grace starts at click even after a 31s readiness retry', async () => {
+  const pending = Promise.withResolvers<void>();
+  const respond = Promise.withResolvers<void>();
+  await handoff('after commit', 'readiness', async ({ worker, released, calls, downloads, storage, advance }) => {
     const taskId = await transferManager.enqueueDownload(profile, 'object', 3);
-    const createUrl = spyOn(URL, 'createObjectURL').mockImplementation(() => { throw new Error('Browser refused'); });
+    worker.emit({ type: 'done', taskId, totalBytes: 3, stagedFile: new File(['abc'], 'object'), filename: 'object' });
+    worker.emit({ type: 'settled', taskId });
+    expect(await Promise.race([pending.promise.then(() => 'pending'), released.then(() => 'released')])).toBe('pending');
+    try {
+      expect((await db.query('SELECT status, bytes_transferred FROM transfer_tasks WHERE id = $1', [taskId])).rows[0])
+        .toEqual({ status: 'transferring', bytes_transferred: 3 });
+      expect(storage.size).toBe(0);
+      expect(downloads()).toEqual([]);
+      advance(31_000);
+    } finally { respond.resolve(); }
+    await released;
+    expect(calls()).toBe(2);
+    expect(downloads()).toEqual(['object']);
+    expect(Number(storage.get(deadlineKey(taskId)))).toBe(Date.now() + GRACE_MS);
+  }, async () => { pending.resolve(); await respond.promise; });
+});
+
+test('a rejected browser handoff leaves a retryable download, not a false completion', async () => {
+  await handoff('after commit', 'terminal', async ({ worker, observed, released, downloads, storage }) => {
+    const taskId = await transferManager.enqueueDownload(profile, 'object', 3);
+    const doc = Object.getOwnPropertyDescriptor(globalThis, 'document')!;
+    let armedDeadline: string | undefined;
+    Object.defineProperty(globalThis, 'document', { configurable: true, value: {
+      body: { appendChild() {} },
+      createElement: () => ({ click() {
+        armedDeadline = storage.get(deadlineKey(taskId));
+        throw new Error('Browser refused');
+      }, remove() {} }),
+    } });
+    const createUrl = spyOn(URL, 'createObjectURL');
     try {
       worker.emit({ type: 'done', taskId, totalBytes: 3, stagedFile: new File(['abc'], 'object') });
       worker.emit({ type: 'settled', taskId });
       await released;
       expect(createUrl).toHaveBeenCalledTimes(1);
       expect(downloads()).toEqual([]);
+      expect(Number(armedDeadline)).toBe(Date.now() + GRACE_MS);
+      expect(storage.size).toBe(0);
       expect(observed.map(event => event.type)).toEqual(['error']);
       expect((await db.query('SELECT status FROM transfer_tasks WHERE id = $1', [taskId])).rows[0]).toEqual({ status: 'failed' });
-    } finally { createUrl.mockRestore(); }
+    } finally {
+      createUrl.mockRestore();
+      Object.defineProperty(globalThis, 'document', doc);
+    }
   });
 });
 
@@ -168,25 +229,56 @@ for (const timing of ['before commit', 'after commit'] as const) {
     });
   });
 
-  test(`wipe suppresses a staged handoff with an in-flight write ${timing}`, async () => {
+  test(`failed wipe leaves a staged task parked when it suppresses click during readiness ${timing}`, async () => {
     const pending = Promise.withResolvers<void>();
     const respond = Promise.withResolvers<void>();
-    await handoff(timing, 'terminal', async ({ worker, observed, calls, downloads, lockHeld }) => {
+    await handoff(timing, 'readiness', async ({ worker, observed, calls, downloads, lockHeld, storage, released }) => {
       const taskId = await transferManager.enqueueDownload(profile, 'object', 3);
       worker.emit({ type: 'done', taskId, totalBytes: 3, stagedFile: new File(['abc'], 'object') });
       worker.emit({ type: 'settled', taskId });
-      await pending.promise;
+      // Race against release so a missing readiness write fails instead of hanging.
+      expect(await Promise.race([pending.promise.then(() => 'pending'), released.then(() => 'released')])).toBe('pending');
       const wipe = transferManager.withVaultDeletion(async () => {
         expect(lockHeld()).toBe(false);
-        await db.query('DELETE FROM transfer_tasks WHERE id = $1', [taskId]);
+        throw new Error('wipe refused');
       });
       try { expect(lockHeld()).toBe(true); }
-      finally { respond.resolve(); await wipe; }
+      finally { respond.resolve(); await expect(wipe).rejects.toThrow('wipe refused'); }
       expect(calls()).toBe(1);
-      expect(worker.jobs).toHaveLength(1);
       expect(observed).toEqual([]);
       expect(downloads()).toEqual([]);
-      expect((await db.query('SELECT id FROM transfer_tasks WHERE id = $1', [taskId])).rows).toEqual([]);
+      expect(storage.size).toBe(0);
+      expect((await db.query('SELECT status, owner_id FROM transfer_tasks WHERE id = $1', [taskId])).rows[0])
+        .toEqual({ status: 'paused', owner_id: null });
+    }, async () => { pending.resolve(); await respond.promise; });
+  });
+
+  test(`wipe refuses during terminal uncertainty ${timing} without undoing an issued click`, async () => {
+    const pending = Promise.withResolvers<void>();
+    const respond = Promise.withResolvers<void>();
+    await handoff(timing, 'terminal', async ({ worker, observed, calls, downloads, lockHeld, storage }) => {
+      const taskId = await transferManager.enqueueDownload(profile, 'object', 3);
+      const revoke = spyOn(URL, 'revokeObjectURL');
+      worker.emit({ type: 'done', taskId, totalBytes: 3, stagedFile: new File(['abc'], 'object'), filename: 'object' });
+      worker.emit({ type: 'settled', taskId });
+      await pending.promise;
+      const wipe = transferManager.withVaultDeletion(async () => { throw new Error('unexpected wipe'); });
+      try {
+        try {
+          expect(lockHeld()).toBe(true);
+          expect(downloads()).toEqual(['object']);
+          expect(Number(storage.get(deadlineKey(taskId)))).toBe(Date.now() + GRACE_MS);
+        } finally {
+          respond.resolve();
+          await expect(wipe).rejects.toThrow('still being handed off');
+        }
+        expect(revoke).not.toHaveBeenCalled();
+      } finally { revoke.mockRestore(); }
+      expect(calls()).toBe(2);
+      expect(downloads()).toEqual(['object']);
+      expect(observed).toEqual([]);
+      expect((await db.query('SELECT status, owner_id FROM transfer_tasks WHERE id = $1', [taskId])).rows[0])
+        .toEqual({ status: 'completed', owner_id: null });
     }, async () => { pending.resolve(); await respond.promise; });
   });
 
