@@ -77,6 +77,12 @@ gate
 {{/* "true" when the HTTPRoute pins each browser to one pod: the explicit
 gateway.sessionPersistence.enabled, otherwise on for more than one replica.
 Sessions and share links live in the pod that created them. */}}
+{{/* Who sets the pinning cookie: gatewayAPI (HTTPRoute sessionPersistence)
+or envoyGateway (BackendTrafficPolicy cookie hash). */}}
+{{- define "galiot.sessionPersistenceProvider" -}}
+{{- (.Values.gateway.sessionPersistence | default dict).provider | default "gatewayAPI" -}}
+{{- end }}
+
 {{- define "galiot.sessionPersistence" -}}
 {{- $enabled := (.Values.gateway.sessionPersistence | default dict).enabled -}}
 {{- if kindIs "bool" $enabled -}}
@@ -117,6 +123,25 @@ server's own refusal to start. Called from deployment.yaml and the test pod. */}
 {{- $name := $sp.sessionName | default "" | toString | trim -}}
 {{- if or (not $name) (gt (len $name) 128) -}}
 {{- fail "gateway.sessionPersistence.sessionName must be 1-128 characters." -}}
+{{- end -}}
+{{- end -}}
+{{- $provider := include "galiot.sessionPersistenceProvider" . -}}
+{{- if not (has $provider (list "gatewayAPI" "envoyGateway")) -}}
+{{- fail "gateway.sessionPersistence.provider must be gatewayAPI or envoyGateway." -}}
+{{- end -}}
+{{- if eq $provider "envoyGateway" -}}
+{{- $eg := $sp.envoyGateway | default dict -}}
+{{- if not (regexMatch "^([0-9]+(\\.[0-9]+)?(h|m|s|ms))+$" ($eg.cookieTTL | default "" | toString)) -}}
+{{- fail "gateway.sessionPersistence.envoyGateway.cookieTTL must be a duration such as 24h or 30m." -}}
+{{- end -}}
+{{- $extra := $eg.extraSpec | default dict -}}
+{{- if not (kindIs "map" $extra) -}}
+{{- fail "gateway.sessionPersistence.envoyGateway.extraSpec must be a map of BackendTrafficPolicy spec fields." -}}
+{{- end -}}
+{{- range list "targetRef" "targetRefs" "targetSelectors" "loadBalancer" -}}
+{{- if hasKey $extra . -}}
+{{- fail (printf "gateway.sessionPersistence.envoyGateway.extraSpec must not set %s: the chart sets it." .) -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- $valkey := (.Values.linkStore | default dict).valkey | default dict -}}

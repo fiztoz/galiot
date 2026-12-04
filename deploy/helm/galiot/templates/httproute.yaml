@@ -6,9 +6,13 @@ metadata:
   labels:
     {{- include "galiot.labels" . | nindent 4 }}
 spec:
+  # Fields the API server would default are written out, so GitOps diffs
+  # (Argo CD) do not show them as drift.
   parentRefs:
     {{- range .Values.gateway.parentRefs }}
-    - name: {{ .name }}
+    - group: {{ .group | default "gateway.networking.k8s.io" }}
+      kind: {{ .kind | default "Gateway" }}
+      name: {{ .name }}
       {{- with .namespace }}
       namespace: {{ . }}
       {{- end }}
@@ -29,10 +33,13 @@ spec:
             type: PathPrefix
             value: /
       backendRefs:
-        - name: {{ include "galiot.fullname" . }}
+        - group: ""
+          kind: Service
+          name: {{ include "galiot.fullname" . }}
           port: {{ .Values.service.port }}
-      {{- if include "galiot.sessionPersistence" . }}
-      # Sessions and share links live in the pod that created them.
+          weight: 1
+      {{- if and (include "galiot.sessionPersistence" .) (eq (include "galiot.sessionPersistenceProvider" .) "gatewayAPI") }}
+      # Sessions live in the pod that opened them.
       sessionPersistence:
         sessionName: {{ (.Values.gateway.sessionPersistence | default dict).sessionName | quote }}
         type: Cookie

@@ -312,6 +312,23 @@ assert_absent  "$WORK/gateway-unpinned.yaml" 'sessionPersistence:' "explicit fal
 tpl -f "$WORK/gateway-local-values.yaml" --set gateway.sessionPersistence.enabled=true \
   --set gateway.sessionPersistence.sessionName=acme-pod --show-only templates/httproute.yaml > "$WORK/gateway-forced.yaml"
 assert_contains "$WORK/gateway-forced.yaml" 'sessionName: "acme-pod"' "explicit true pins one replica with a custom cookie"
+assert_contains "$WORK/gateway-sticky.yaml" 'kind: Gateway$' "parentRef group and kind are explicit (no GitOps drift)"
+assert_contains "$WORK/gateway-sticky.yaml" '^          weight: 1$' "backendRef defaults are explicit (no GitOps drift)"
+assert_absent  "$WORK/gateway-sticky.yaml" 'BackendTrafficPolicy' "the gatewayAPI provider adds no Envoy policy"
+
+echo "== case 12d: Envoy Gateway pins browsers on standard-channel CRDs =="
+tpl -f "$WORK/gateway-local-values.yaml" --set replicaCount=2 --set linkStore.valkey.enabled=true \
+  --set gateway.sessionPersistence.provider=envoyGateway \
+  --set-json 'gateway.sessionPersistence.envoyGateway.extraSpec={"timeout":{"http":{"requestTimeout":"0s"}}}' > "$WORK/gateway-envoy.yaml"
+assert_contains "$WORK/gateway-envoy.yaml" '^kind: BackendTrafficPolicy' "envoyGateway provider renders a BackendTrafficPolicy"
+assert_absent  "$WORK/gateway-envoy.yaml" 'sessionPersistence:' "envoyGateway provider leaves the HTTPRoute without sessionPersistence"
+assert_contains "$WORK/gateway-envoy.yaml" 'type: ConsistentHash' "policy hashes consistently"
+assert_contains "$WORK/gateway-envoy.yaml" 'name: galiot-pod' "policy hashes on the pinning cookie"
+assert_contains "$WORK/gateway-envoy.yaml" 'ttl: 24h' "generated cookie has a TTL"
+assert_contains "$WORK/gateway-envoy.yaml" 'kind: HTTPRoute' "policy targets the chart's HTTPRoute"
+assert_contains "$WORK/gateway-envoy.yaml" 'requestTimeout: 0s' "extraSpec merges into the policy"
+tpl -f "$WORK/gateway-local-values.yaml" --set gateway.sessionPersistence.provider=envoyGateway > "$WORK/gateway-envoy-single.yaml"
+assert_absent  "$WORK/gateway-envoy-single.yaml" 'BackendTrafficPolicy' "one replica needs no Envoy policy"
 
 echo "== case 13: share links in Redis =="
 assert_absent  "$WORK/default.yaml" 'name: GALIOT_REDIS_URL' "links stay in memory by default"
@@ -427,6 +444,11 @@ assert_render_fails "fractional replicaCount" --set gate.value="$GATE" --set rep
 assert_render_fails "several replicas behind an unpinned ingress" -f "$WORK/ingress-values.yaml" --set replicaCount=2 --set linkStore.valkey.enabled=true
 assert_render_fails "string ingress.stickySessions" -f "$WORK/ingress-values.yaml" --set replicaCount=2 --set linkStore.valkey.enabled=true --set-string ingress.stickySessions=true
 assert_render_fails "string sessionPersistence.enabled" -f "$WORK/gateway-local-values.yaml" --set-string gateway.sessionPersistence.enabled=true
+assert_render_fails "unknown sessionPersistence provider" -f "$WORK/gateway-local-values.yaml" --set gateway.sessionPersistence.provider=nginx
+assert_render_fails "malformed Envoy cookie TTL" -f "$WORK/gateway-local-values.yaml" --set replicaCount=2 --set linkStore.valkey.enabled=true \
+  --set gateway.sessionPersistence.provider=envoyGateway --set gateway.sessionPersistence.envoyGateway.cookieTTL=forever
+assert_render_fails "extraSpec overriding the load balancer" -f "$WORK/gateway-local-values.yaml" --set replicaCount=2 --set linkStore.valkey.enabled=true \
+  --set gateway.sessionPersistence.provider=envoyGateway --set gateway.sessionPersistence.envoyGateway.extraSpec.loadBalancer.type=RoundRobin
 assert_render_fails "empty sessionName while pinning" -f "$WORK/gateway-local-values.yaml" --set replicaCount=2 --set linkStore.valkey.enabled=true --set gateway.sessionPersistence.sessionName=""
 assert_render_fails "empty Redis Secret key" --set gate.value="$GATE" --set linkStore.redis.existingSecret=galiot-redis --set linkStore.redis.existingSecretKey=""
 assert_render_fails "several replicas without a link store" --set gate.value="$GATE" --set replicaCount=2
@@ -448,8 +470,9 @@ if [[ -n "$KUBECONFORM" ]]; then
   for f in default hook-mirror existing ingress netpol netpol-legacy netpol-empty netpol-scoped pdb pdb2 open origins origins-wildcard origins-override origins-from r0 r3 ingress-sticky redis redis-key link-key-existing valkey valkey-pvc valkey-existing valkey-netpol port digest branded branded-existing preset; do
     "$KUBECONFORM" -strict -summary -kubernetes-version 1.31.0 "$WORK/$f.yaml"
   done
-  # Gateway API kinds are CRDs: validate against the community CRD schema catalog.
-  for f in gateway gateway-local gateway-sticky; do
+  # Gateway API and Envoy Gateway kinds are CRDs: validate against the
+  # community CRD schema catalog.
+  for f in gateway gateway-local gateway-sticky gateway-envoy; do
     "$KUBECONFORM" -strict -summary -kubernetes-version 1.31.0 \
       -schema-location default \
       -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/784ec895547a36e548e6810b41f27baade3a0890/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
