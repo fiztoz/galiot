@@ -1,0 +1,18 @@
+{{- if and .Values.gateway.enabled (include "galiot.sessionPersistence" .) (eq (include "galiot.sessionPersistenceProvider" .) "envoyGateway") }}
+{{- $sp := .Values.gateway.sessionPersistence | default dict }}
+{{- $eg := $sp.envoyGateway | default dict }}
+{{- $cookie := dict "name" ($sp.sessionName | toString | trim) "ttl" ($eg.cookieTTL | toString) }}
+{{- $chart := dict
+  "targetRefs" (list (dict "group" "gateway.networking.k8s.io" "kind" "HTTPRoute" "name" (include "galiot.fullname" .)))
+  "loadBalancer" (dict "type" "ConsistentHash" "consistentHash" (dict "type" "Cookie" "cookie" $cookie)) }}
+# Pins each browser to one pod: sessions live in the pod that opened them.
+# Envoy sets the cookie on the first response and hashes on it afterwards.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: {{ include "galiot.fullname" . }}
+  labels:
+    {{- include "galiot.labels" . | nindent 4 }}
+spec:
+  {{- mustMergeOverwrite (deepCopy ($eg.extraSpec | default dict)) $chart | toYaml | trim | nindent 2 }}
+{{- end }}

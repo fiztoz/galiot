@@ -218,20 +218,36 @@ gateway:
   hostnames:
     - galiot.example.com
   # -- Extra HTTPRoute rules (filters, timeouts, matches) appended after the
-  # default catch-all rule. Passthrough — rendered as-is; add your own
-  # sessionPersistence to them when replicaCount > 1.
+  # default catch-all rule. Passthrough — rendered as-is. With the
+  # gatewayAPI provider below, add your own sessionPersistence to them when
+  # replicaCount > 1; the envoyGateway provider covers every rule.
   extraRules: []
-  # -- Pin each browser to one pod with a gateway cookie on the default rule
-  # (Gateway API sessionPersistence, GEP-1619). This field is in the
-  # experimental channel: with standard-channel CRDs the API server may drop
-  # it. NOTES.txt prints a command to verify it.
+  # -- Pin each browser to one pod with a gateway cookie: sessions live in
+  # the pod that opened them. NOTES.txt prints a command to verify it.
   sessionPersistence:
     # -- Empty: on when replicaCount > 1. true or false: always on or off.
-    # Turn it off only if something else pins browsers, e.g. an Envoy
-    # Gateway BackendTrafficPolicy with a consistent-hash cookie.
+    # Turn it off only if something else pins browsers.
     enabled: null
     # -- Cookie name the gateway sets (max 128 characters).
     sessionName: galiot-pod
+    # -- Who sets the cookie:
+    #   gatewayAPI   - sessionPersistence on the HTTPRoute (GEP-1619). Needs
+    #                  the experimental-channel Gateway API CRDs: the
+    #                  standard channel silently drops the field.
+    #   envoyGateway - an Envoy Gateway BackendTrafficPolicy that hashes on
+    #                  the cookie. Works with the standard-channel CRDs.
+    # Check your CRDs with:
+    #   kubectl get crd httproutes.gateway.networking.k8s.io \
+    #     -o jsonpath='{.metadata.annotations.gateway\.networking\.k8s\.io/channel}'
+    provider: gatewayAPI
+    envoyGateway:
+      # -- Max-Age of the cookie Envoy sets, e.g. 24h.
+      cookieTTL: 24h
+      # -- More BackendTrafficPolicy spec, e.g. timeout or retry settings.
+      # Envoy Gateway applies one such policy per route, so put them here
+      # rather than in a second policy. The chart sets loadBalancer and
+      # targetRefs.
+      extraSpec: {}
   # -- ReferenceGrant for cross-namespace attachment. It is created in the
   # GATEWAY's namespace (not the release namespace), so the installer needs
   # permission there. Only needed when a parentRef.namespace is set.

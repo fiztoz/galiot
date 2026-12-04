@@ -234,7 +234,9 @@ boolean for `gate.open`. Leave it at `false` when using a token.
   `linkStore.redis.existingSecret` (your Redis), so every replica serves every
   share and upload link. For pinning, the chart adds a Gateway API
   `sessionPersistence` cookie to its HTTPRoute, because sessions live in the pod
-  that opened them. With an Ingress, you add the controller's affinity
+  that opened them. That field needs the experimental-channel CRDs; with the
+  standard channel and Envoy Gateway, set
+  `gateway.sessionPersistence.provider: envoyGateway`. With an Ingress, you add the controller's affinity
   annotations and set `ingress.stickySessions`. Rollouts then use
   `RollingUpdate`. See the chart README, "Two or more replicas".
 - **Allow DNS and the S3 endpoint** (§2). Enabling `networkPolicy.enabled`

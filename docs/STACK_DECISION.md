@@ -1657,6 +1657,36 @@ it returns) was checked with Bun's real client against a local RESP stand-in,
 not against a Redis server. Presigned link URLs were not yet run against a
 live S3 server; `bun run test:minio-server` covers them.
 
+## 42. Re-verification — pinning on standard-channel Gateway API (2026-12-04)
+
+The first two-replica deployment (chart 0.6.0, Envoy Gateway v1.9.2) ran
+unpinned. Its cluster has the **standard-channel** Gateway API CRDs (bundle
+v1.6.2), whose HTTPRoute schema has no `sessionPersistence`; the API server
+pruned the field without an error, and Argo CD showed it as permanent drift.
+§41 warned about this only in the install notes, which GitOps tools do not
+show.
+
+- **`gateway.sessionPersistence.provider: envoyGateway`** renders an Envoy
+  Gateway `BackendTrafficPolicy` that targets the chart's HTTPRoute with
+  `loadBalancer.type: ConsistentHash` on the same cookie. Envoy sets the
+  cookie on the first response when it is missing and a TTL is given
+  ([Envoy Gateway load balancing](https://gateway.envoyproxy.io/docs/tasks/traffic/load-balancing/)).
+  It needs only standard-channel CRDs. The default stays `gatewayAPI`.
+- **One policy per route.** Envoy Gateway applies one BackendTrafficPolicy per
+  target, so the chart merges operator settings from `envoyGateway.extraSpec`
+  into its policy and refuses `loadBalancer` and target fields there.
+- **Pod replacement.** A consistent hash maps a cookie to whichever pod now
+  owns that hash, so a replaced pod's browsers land on another pod and
+  reconnect, as with `sessionPersistence`.
+- **GitOps drift.** The HTTPRoute now writes `parentRefs` group/kind and
+  `backendRefs` group/kind/weight, which the API server otherwise defaults.
+
+Verified: `scripts/helm-check.sh` (196 assertions); the rendered policy passed
+`kubectl apply --dry-run=server` against the cluster's Envoy Gateway v1.9.2
+CRD. The live 0.6.0 pods reached the chart's Valkey with its password ("Redis
+is reachable"); one pod that started before Valkey was ready logged
+"not reachable" once, which the on-demand reconnect covers.
+
 ---
 
 *End of stack decision. Update this file when spikes close; do not edit the

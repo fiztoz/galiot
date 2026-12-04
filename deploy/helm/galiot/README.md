@@ -75,18 +75,45 @@ Two things are required, and the chart refuses to render `replicaCount` above
 The chart does not quietly drop to one replica when these are missing: a
 deployment smaller than the one you asked for would only surface under load.
 
-- **Gateway API:** when `replicaCount` is above 1, the chart adds
-  `sessionPersistence` to the HTTPRoute's default rule. The gateway then sets a
-  browser-session cookie (`gateway.sessionPersistence.sessionName`, default
-  `galiot-pod`) that pins the browser to its pod. Set
-  `gateway.sessionPersistence.enabled` to `true` or `false` to override the
-  automatic choice. Turn it off only if something else pins browsers, such as
-  an Envoy Gateway `BackendTrafficPolicy` with a consistent-hash cookie. Rules
-  in `gateway.extraRules` need their own `sessionPersistence`.
-- `sessionPersistence` is in the Gateway API experimental channel
-  ([GEP-1619](https://gateway-api.sigs.k8s.io/geps/gep-1619/)). With
-  standard-channel CRDs, the API server may drop the field. The install notes
-  print a `kubectl` command that confirms the field is present.
+- **Gateway API:** when `replicaCount` is above 1, the gateway sets a cookie
+  (`gateway.sessionPersistence.sessionName`, default `galiot-pod`) that pins
+  the browser to its pod. Set `gateway.sessionPersistence.enabled` to `true` or
+  `false` to override the automatic choice. Turn it off only if something else
+  pins browsers. `gateway.sessionPersistence.provider` picks who sets the
+  cookie, and depends on your Gateway API CRDs. Check them first:
+
+  ```bash
+  kubectl get crd httproutes.gateway.networking.k8s.io \
+    -o jsonpath='{.metadata.annotations.gateway\.networking\.k8s\.io/channel}'
+  ```
+
+  - `experimental`: keep `provider: gatewayAPI` (default). The chart adds
+    `sessionPersistence` to the HTTPRoute's default rule
+    ([GEP-1619](https://gateway-api.sigs.k8s.io/geps/gep-1619/)). Rules in
+    `gateway.extraRules` need their own `sessionPersistence`.
+  - `standard`: the API server silently drops `sessionPersistence`, and
+    browsers are not pinned. With Envoy Gateway, set
+    `provider: envoyGateway`. The chart then adds a `BackendTrafficPolicy`
+    that hashes on the cookie, which Envoy sets on the first response
+    ([Envoy Gateway load balancing](https://gateway.envoyproxy.io/docs/tasks/traffic/load-balancing/)).
+    It covers every rule of the route.
+
+    ```yaml
+    gateway:
+      sessionPersistence:
+        provider: envoyGateway
+        envoyGateway:
+          cookieTTL: 24h        # Max-Age of the cookie
+          extraSpec: {}         # e.g. timeout settings for this route
+    ```
+
+    Envoy Gateway applies one `BackendTrafficPolicy` per route, so put other
+    settings for this route (timeouts, retries) in `extraSpec`, not in a
+    second policy. When a pod is replaced, Envoy re-pins its browsers to
+    another pod; they reconnect as on any pod replacement.
+
+  The install notes print a `kubectl` command that confirms the pinning is in
+  place for the provider you chose.
 - **Ingress:** the chart cannot pin browsers for an arbitrary controller. Add
   your controller's cookie-affinity annotations, then set
   `ingress.stickySessions: true`. Until you do, the chart refuses to render with
@@ -300,9 +327,9 @@ gateway:
 - Requires the Gateway API CRDs (standard channel) in the cluster. Kinds:
   `HTTPRoute` (`gateway.networking.k8s.io/v1`, GA) and optionally
   `ReferenceGrant` (`v1beta1`). Galiot is HTTP-only, so no TCP/TLS routes.
-  With more than one replica, the route also uses `sessionPersistence`, which
-  needs the experimental channel. See
-  [Two or more replicas](#two-or-more-replicas).
+  With more than one replica, browsers are pinned either by
+  `sessionPersistence` on the route (experimental channel) or by an Envoy
+  Gateway policy. See [Two or more replicas](#two-or-more-replicas).
 - TLS terminates on the Gateway listener, not in this chart.
 - The ReferenceGrant is created in the **Gateway's namespace** (not the
   release namespace): it permits HTTPRoutes from the release namespace to
@@ -464,6 +491,8 @@ if the mirror requires credentials. [Bun Docker images](https://bun.com/docs/ins
 | `ingress.stickySessions` | `false` | Set `true` after adding cookie-affinity annotations; required when `replicaCount` > 1 |
 | `gateway.enabled` | `false` | Gateway API HTTPRoute (+ optional ReferenceGrant) |
 | `gateway.sessionPersistence.enabled` / `.sessionName` | empty / `galiot-pod` | Empty: cookie pinning on when `replicaCount` > 1; `true`/`false` override |
+| `gateway.sessionPersistence.provider` | `gatewayAPI` | `gatewayAPI` (needs experimental-channel CRDs) or `envoyGateway` (BackendTrafficPolicy) |
+| `gateway.sessionPersistence.envoyGateway.cookieTTL` / `.extraSpec` | `24h` / `{}` | Envoy cookie Max-Age; more policy spec for this route |
 | `linkStore.valkey.enabled` | `false` | Run one Valkey for share links; enables `replicaCount` > 1 |
 | `linkStore.valkey.persistence.enabled` / `.size` / `.storageClass` | `false` / `1Gi` / `""` | Keep links across Valkey restarts |
 | `linkStore.valkey.auth.existingSecret` / `.existingSecretKey` | `""` / `password` | Your Valkey password Secret (needed for Argo CD) |

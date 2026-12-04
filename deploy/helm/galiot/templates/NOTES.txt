@@ -18,7 +18,15 @@ Share and upload links are in Valkey ({{ include "galiot.valkeyName" . }}), so e
 {{- else }}
 Share and upload links are in your Redis (Secret "{{ .Values.linkStore.redis.existingSecret }}"), so every replica serves them.
 {{- end }}
-{{- if and .Values.gateway.enabled (include "galiot.sessionPersistence" .) }}
+{{- if and .Values.gateway.enabled (include "galiot.sessionPersistence" .) (eq (include "galiot.sessionPersistenceProvider" .) "envoyGateway") }}
+
+Envoy Gateway pins each browser with the "{{ (.Values.gateway.sessionPersistence | default dict).sessionName }}" cookie
+(BackendTrafficPolicy "{{ include "galiot.fullname" . }}"). Confirm Envoy Gateway accepted it:
+
+   kubectl --namespace {{ .Release.Namespace }} get backendtrafficpolicy {{ include "galiot.fullname" . }} -o jsonpath='{.status.ancestors[*].conditions[?(@.type=="Accepted")].status}'
+
+It prints True when the policy is applied.
+{{- else if and .Values.gateway.enabled (include "galiot.sessionPersistence" .) }}
 
 The HTTPRoute pins each browser with the "{{ (.Values.gateway.sessionPersistence | default dict).sessionName }}" cookie (Gateway API
 sessionPersistence, experimental channel). Confirm the API server kept it:
@@ -26,7 +34,8 @@ sessionPersistence, experimental channel). Confirm the API server kept it:
    kubectl --namespace {{ .Release.Namespace }} get httproute {{ include "galiot.fullname" . }} -o jsonpath='{.spec.rules[0].sessionPersistence}'
 
 Empty output means the HTTPRoute CRD is the standard channel and dropped the
-field. Install the experimental-channel CRDs, or pin browsers another way.
+field. Install the experimental-channel CRDs, or with Envoy Gateway set
+gateway.sessionPersistence.provider=envoyGateway.
 {{- else if .Values.gateway.enabled }}
 
 WARNING: gateway.sessionPersistence.enabled=false. Make sure something else
