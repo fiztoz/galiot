@@ -41,9 +41,29 @@ written; where they conflict with this section, this section wins.*
   transfer, edit, and preview run through the server and need no bucket CORS
   policy. §6's bucket-CORS guidance is relevant only for the explicit presigned
   "Direct S3" share option, whose loads use the recipient's network.
-- **Share links:** default are revocable, expiring server-streamed grants;
-  upload grants cover one key with a byte cap; presigned S3 URLs are the
-  explicit "Direct S3" option and cannot be revoked.
+- **Share links:** default are revocable, expiring server-streamed links;
+  upload links cover one key with a byte cap and are single-use; presigned S3
+  URLs are the explicit "Direct S3" option and cannot be revoked.
+- **Server links hold no S3 keys (2026-12).** A through-server share or upload
+  link stores presigned URLs for its one object, sealed with AES-256-GCM. The
+  record key and record ID are derived from the link token together with the
+  link key (`GALIOT_LINK_KEY`), which only the Galiot pods hold. The server
+  keeps only the derived record ID and the ciphertext: in memory, or in Redis
+  when `GALIOT_REDIS_URL` is set so that every replica can serve the link. A
+  store dump or backup opens nothing without the link, even with the link key.
+  Writing to the store does not create a link Galiot serves, because sealing an
+  accepted record needs the link key. A store writer can still delete records,
+  or put back a record it copied earlier, which revives a revoked or used link
+  until its own expiry. In-app previews remain session-bound grants that die
+  with the session. No server-side copy of the S3 keys outlives the session.
+- **Who can still see S3 keys.** The server signs requests, so whoever controls
+  the Galiot process (exec, memory, image, code) can read the keys of active
+  sessions and the presigned URLs of links while it serves them. A
+  TLS-terminating proxy in front of it sees the session-open request body,
+  which carries the keys, and the link token in every link URL. Treat the
+  server and that proxy as trusted with the keys. Exclude `/api/s3/media/` and
+  `/api/s3/upload/` paths from proxy access logs. Sealing protects link
+  records at rest, not against the server's operator.
 
 ---
 

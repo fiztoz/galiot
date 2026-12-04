@@ -1599,6 +1599,64 @@ transport are synthetic; a component pointer sequence stubs hardware capture.
 Standalone headless-browser clicks additionally verified the native checkbox
 and the PDF destination. No external link, download or S3 request was needed.
 
+## 41. Re-verification — replicas and link storage (2026-12-04)
+
+The chart accepted one replica because sessions, share grants and revocations
+lived in the issuing process. It now accepts more than one:
+
+- **Sessions stay in pod memory, pinned by the gateway.** With `replicaCount`
+  above 1, the HTTPRoute gets Gateway API `sessionPersistence` (a cookie). That
+  field is in the experimental channel
+  ([GEP-1619](https://gateway-api.sigs.k8s.io/geps/gep-1619/)); Envoy Gateway
+  implements it ([session persistence task](https://gateway.envoyproxy.io/docs/tasks/traffic/session-persistence/)).
+  An Ingress requires the operator's controller annotations and
+  `ingress.stickySessions`. A browser whose pod disappears reopens its session
+  through the existing "session expired" retry.
+- **Share and upload links no longer hold S3 keys.** A link record holds
+  presigned URLs for one object (GET and HEAD, or PUT), with the connection's
+  custom headers signed in because the server sends them. The record is sealed
+  with AES-256-GCM under an HKDF-SHA256 key and stored under a second derived
+  ID. Before this change, each share grant kept a credential copy for up to 7
+  days after the vault locked.
+- **Optional Redis for links (`GALIOT_REDIS_URL`).** One instance, 6.2+ for
+  `GETDEL`, which makes an upload link single-use across replicas. Bun's
+  built-in `RedisClient` runs with the offline queue and its own reconnect
+  loop off. With auto-reconnect on, `connect()` to an unreachable server was
+  still pending after 12 s (Bun 1.4.5); off, it rejects at once and the next
+  request reconnects. An outage therefore fails fast (503 for links only).
+  Not a dependency: the factory reads `globalThis.Bun` because `vite` dev runs
+  under Node.
+- **Rejected: sessions in Redis.** That would put the full S3 keys outside the
+  process for every request. The sticky cookie suffices for sessions.
+- **The chart requires a link store for more than one replica**, and can run
+  one: `linkStore.valkey.enabled` adds a single-pod Valkey StatefulSet
+  (`valkey/valkey:9.0.8-alpine`, digest-pinned) with a generated password kept
+  across upgrades by `lookup`, `noeviction`, and optional AOF persistence.
+  Rejected: silently clamping `replicaCount` to 1 without a store, which would
+  deploy less capacity than requested with no error.
+- **Two secrets per record: the link token and a pod-held link key.** Keyed
+  by the token alone, a process that could write to the store could add records
+  under tokens it chose and get ungated links (still bounded by the target
+  policy). The derivation is now HKDF-SHA256 with the token as input keying
+  material and the link key (`GALIOT_LINK_KEY`) as salt, so extraction is
+  HMAC(link key, token). RFC 5869 allows a secret salt and notes it gives a
+  stronger guarantee ([§3.1](https://www.rfc-editor.org/rfc/rfc5869#section-3.1)).
+  Without the link key a store writer cannot compute a record ID or seal a
+  record that the AES-GCM tag check accepts. Without the token, a store dump
+  plus the link key opens nothing. `GALIOT_LINK_KEY` is required with Redis
+  (at least 32 characters, checked before the client is created); a memory
+  store makes a random one per process. The chart generates it into its own
+  Secret, kept by `lookup` like the Valkey password, which only the Galiot pods
+  mount. Remaining limit: a store writer can delete records or put back a copy
+  of one, reviving a revoked or used link until its sealed expiry.
+
+Verified: `bun test` (701 pass), `tsc --noEmit`, `scripts/helm-check.sh`
+(182 assertions). The Redis wire behavior (`SET … PX … NX`, `GET`, `GETDEL`,
+`DEL`, one winner for concurrent claims, fail-fast while down, recovery when
+it returns) was checked with Bun's real client against a local RESP stand-in,
+not against a Redis server. Presigned link URLs were not yet run against a
+live S3 server; `bun run test:minio-server` covers them.
+
 ---
 
 *End of stack decision. Update this file when spikes close; do not edit the

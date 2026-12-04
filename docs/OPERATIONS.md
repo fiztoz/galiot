@@ -104,6 +104,8 @@ browser vault; server sessions are memory-only.
 | `GALIOT_PRESET_REGION` | Pre-fills the region field. Empty keeps `us-east-1`. |
 | `GALIOT_PRESET_PATH_STYLE` | `1` starts new connections with path-style addressing (most on-premises gateways). |
 | `GALIOT_S3_CONDITIONS` | JSON map of private gateway bucket URLs to verified conditional operations. See below. |
+| `GALIOT_REDIS_URL` | Optional `redis://`, `rediss://`, `valkey://` or `valkeys://` URL (Redis or Valkey 6.2+, one instance). Stores through-server share and upload links so every replica serves them and they survive restarts. Redis holds sealed records only, never S3 credentials. Unset keeps links in this process's memory. Needs `GALIOT_LINK_KEY`. A malformed value refuses startup; an unreachable Redis does not, and only links answer 503. |
+| `GALIOT_LINK_KEY` | Required with `GALIOT_REDIS_URL`: a secret of at least 32 characters (`openssl rand -base64 32`), the same on every replica, never stored in Redis. It is mixed into every link record, so the Redis contents alone neither open a link nor create one that Galiot serves. Changing it ends every live link. Without Redis, each process makes its own. |
 
 A non-loopback bind refuses to start without a gate. On loopback no gate is
 needed, because only this machine can reach the listener.
@@ -220,12 +222,21 @@ Enter the gate in the app's **Server access** panel. The chart requires a
 boolean for `gate.open`. Leave it at `false` when using a token.
 
 - **Schedule downtime for pod replacements.** A revocation has to reach the pod
-  that issued the link. The chart accepts one replica, or zero for maintenance.
-  A `Recreate` rollout stops the old pod before starting the new one. The service
-  is unavailable until the replacement is ready. Active transfers can be
-  interrupted, and stopping the pod ends its sessions and through-server links.
-  Reconnect and issue fresh links as needed. Scale capacity with `resources`.
+  that issued the link. With one replica (the default), a `Recreate` rollout
+  stops the old pod before starting the new one. The service is unavailable
+  until the replacement is ready. Active transfers can be interrupted, and
+  stopping the pod ends its sessions and through-server links. Reconnect and
+  issue fresh links as needed. Scale capacity with `resources`.
   [Kubernetes Deployment strategies](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#recreate-deployment)
+- **Two or more replicas need a link store and pinned browsers.** The chart
+  refuses to render more than one replica without both. For the link store,
+  set `linkStore.valkey.enabled` (the chart runs one Valkey) or
+  `linkStore.redis.existingSecret` (your Redis), so every replica serves every
+  share and upload link. For pinning, the chart adds a Gateway API
+  `sessionPersistence` cookie to its HTTPRoute, because sessions live in the pod
+  that opened them. With an Ingress, you add the controller's affinity
+  annotations and set `ingress.stickySessions`. Rollouts then use
+  `RollingUpdate`. See the chart README, "Two or more replicas".
 - **Allow DNS and the S3 endpoint** (§2). Enabling `networkPolicy.enabled`
   creates an ingress-only policy by default. Upgrading removes the old chart's
   allow-all egress rule. Check existing cluster policies for DNS and S3 access.
@@ -301,6 +312,14 @@ either case: the browser never calls S3.
 - In use: the vault worker sends them to your own server once per session. The
   server keeps them in memory, wipes them when the vault locks or the session
   idles out (15 minutes), and never writes them to disk.
+- Share and upload links through this server hold no S3 credentials. Each
+  holds presigned URLs for its one object, encrypted under a key that only the
+  link carries. In-app previews are bound to the session and end with it.
+- Whoever runs the server, or a TLS-terminating proxy in front of it, can still
+  see the credentials of active sessions: the server needs them to sign, and the
+  proxy sees the request that opens a session. Run both on infrastructure you
+  trust with the keys, and keep link paths (`/api/s3/media/`,
+  `/api/s3/upload/`) out of proxy access logs.
 - The access gate is separate from S3 credentials. It protects the server API
   on a public bind; it is not a key and grants nothing in S3.
 
@@ -320,12 +339,17 @@ either case: the browser never calls S3.
 | Upload link, "Direct S3" (presigned PUT) | recipient → S3 directly |
 
 A server share link works for people who cannot reach S3 themselves, and can be
-revoked in the share dialog: the grant is deleted and the URL stops working at
-once. An issued link keeps its own expiring credential snapshot in server
-memory, so it survives the operator locking the vault; it dies at its expiry,
-at revocation, or at server restart. A presigned S3 link cannot be revoked; it
-stays valid until it expires, and the recipient must be able to reach the
-bucket.
+revoked in the share dialog: the record is deleted and the URL stops working at
+once. An issued link holds presigned URLs for its one object, not your keys, so
+it survives the operator locking the vault. It dies at its expiry or at
+revocation. Without Redis it also dies when the server restarts. With
+`GALIOT_REDIS_URL` (and `GALIOT_LINK_KEY`), links live in Redis, survive
+restarts, and every replica serves them. Revocation removes the server's record; the presigned URL inside
+it never leaves the server, but it stays valid at S3 until its expiry. To cut
+off every link at the storage side at once, rotate the access key. A presigned
+S3 link cannot be revoked; it stays valid until it expires, and the recipient
+must be able to reach the bucket. A link made with temporary (STS) credentials
+stops working when they expire.
 
 ### Upgrading to encrypted link history
 
