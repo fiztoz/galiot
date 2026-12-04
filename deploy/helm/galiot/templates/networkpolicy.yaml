@@ -36,6 +36,12 @@ spec:
       {{- end }}
       {{- end }}
   {{- if $manageEgress }}
-  egress: {{- toYaml $egress | nindent 4 }}
+  {{- $rules := $egress }}
+  {{- if include "galiot.valkey" . }}
+  {{- /* The chart-run Valkey is part of the release: allow it alongside the operator's rules. */}}
+  {{- $valkeyPods := dict "podSelector" (dict "matchLabels" (include "galiot.valkeySelectorLabels" . | fromYaml)) }}
+  {{- $rules = append $rules (dict "to" (list $valkeyPods) "ports" (list (dict "protocol" "TCP" "port" 6379))) }}
+  {{- end }}
+  egress: {{- toYaml $rules | nindent 4 }}
   {{- end }}
 {{- end }}

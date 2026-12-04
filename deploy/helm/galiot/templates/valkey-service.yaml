@@ -1,0 +1,17 @@
+{{- if include "galiot.valkey" . }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "galiot.valkeyName" . }}
+  labels:
+    {{- include "galiot.valkeyLabels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  ports:
+    - name: valkey
+      port: 6379
+      targetPort: valkey
+      protocol: TCP
+  selector:
+    {{- include "galiot.valkeySelectorLabels" . | nindent 4 }}
+{{- end }}

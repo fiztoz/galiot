@@ -44,13 +44,13 @@ kubectl port-forward svc/galiot 8788:8788
 # open http://127.0.0.1:8788
 ```
 
-## Upgrades and downtime
+## Replicas, upgrades and downtime
 
-The chart accepts one serving replica, or zero for maintenance. Sessions,
-share grants and revocations live in the issuing pod. Keep a single issuer
-behind the Service and scale capacity with `resources`.
+Sessions, share grants and revocations live in the pod that created them.
 
-During a pod-template upgrade, `Recreate` waits for the old pod to terminate
+### One replica (default)
+
+Scale capacity with `resources`. During a pod-template upgrade, `Recreate` waits for the old pod to terminate
 before starting its replacement. Schedule downtime until the replacement is
 ready. Active transfers can be interrupted. Reconnect and reissue any
 through-server links that recipients still need. Direct S3 presigned links
@@ -58,6 +58,143 @@ retain their original expiry. For a planned restart, use
 `kubectl rollout restart deployment/<name>`. Manually deleting a pod can
 start its replacement while the old pod is terminating.
 [Kubernetes Deployment strategies](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#recreate-deployment)
+
+### Two or more replicas
+
+Two things are required, and the chart refuses to render `replicaCount` above
+1 without them:
+
+1. **A link store**, so every replica serves every share and upload link. A
+   recipient has no affinity cookie, so without a shared store they would reach
+   a pod that never issued their link. Use the chart's Valkey or your own Redis:
+   see [Share links across replicas](#share-links-across-replicas).
+2. **Each browser pinned to one pod**, because a session lives in the pod that
+   opened it. Without that, a request that reaches another pod gets
+   "session expired".
+
+The chart does not quietly drop to one replica when these are missing: a
+deployment smaller than the one you asked for would only surface under load.
+
+- **Gateway API:** when `replicaCount` is above 1, the chart adds
+  `sessionPersistence` to the HTTPRoute's default rule. The gateway then sets a
+  browser-session cookie (`gateway.sessionPersistence.sessionName`, default
+  `galiot-pod`) that pins the browser to its pod. Set
+  `gateway.sessionPersistence.enabled` to `true` or `false` to override the
+  automatic choice. Turn it off only if something else pins browsers, such as
+  an Envoy Gateway `BackendTrafficPolicy` with a consistent-hash cookie. Rules
+  in `gateway.extraRules` need their own `sessionPersistence`.
+- `sessionPersistence` is in the Gateway API experimental channel
+  ([GEP-1619](https://gateway-api.sigs.k8s.io/geps/gep-1619/)). With
+  standard-channel CRDs, the API server may drop the field. The install notes
+  print a `kubectl` command that confirms the field is present.
+- **Ingress:** the chart cannot pin browsers for an arbitrary controller. Add
+  your controller's cookie-affinity annotations, then set
+  `ingress.stickySessions: true`. Until you do, the chart refuses to render with
+  more than one replica. For ingress-nginx:
+
+  ```yaml
+  ingress:
+    stickySessions: true
+    annotations:
+      nginx.ingress.kubernetes.io/affinity: cookie
+      nginx.ingress.kubernetes.io/session-cookie-name: galiot-pod
+  ```
+
+- Upgrades use `RollingUpdate`. Browsers on a replaced pod reconnect to
+  another pod automatically. Transfers running on that pod are interrupted.
+
+### Share links across replicas
+
+Pick one link store. Either way, every replica serves, revokes and claims every
+link, and links survive Galiot pod restarts and rollouts. An upload link stays
+single-use: the store claims it atomically, so two replicas cannot both accept
+it.
+
+**Option A: Valkey run by this chart.** One Valkey pod (a StatefulSet) with a
+generated password, reachable as `<release>-valkey:6379` inside the cluster.
+
+```yaml
+linkStore:
+  valkey:
+    enabled: true
+    persistence:
+      enabled: true     # keep links across Valkey restarts (needs a StorageClass)
+      size: 1Gi
+```
+
+- The image is `valkey/valkey` pinned by digest. Set `linkStore.valkey.image`
+  to a mirror if needed.
+- **Password:** generated into Secret `<release>-valkey` and kept across
+  upgrades. GitOps tools that render with `helm template` (Argo CD) cannot
+  read that Secret, so the chart would generate a new password on every
+  render. There, create the Secret yourself with letters and digits only, and
+  set `linkStore.valkey.auth.existingSecret`.
+- **Persistence off (default):** links live in Valkey's memory and end if the
+  Valkey pod restarts. On: an append-only file on a PersistentVolume keeps
+  them. The volume size cannot change after install (StatefulSet claim).
+- **Memory:** `maxMemory` (default `200mb`) bounds the records; each is a few
+  KB. When it is full, new links fail with 503; live links are never evicted.
+- With `networkPolicy.enabled`, a second policy admits only this release's
+  Galiot pods to Valkey, and managed Galiot egress gains a rule for it.
+- Traffic to it is plain `redis://` inside the cluster. It carries sealed
+  records and the password. For TLS, use your own Redis (option B) with
+  `rediss://`.
+
+**Option B: your own Redis or Valkey.**
+
+```bash
+kubectl create secret generic galiot-redis \
+  --from-literal=url='rediss://:PASSWORD@redis.example.com:6379/0'
+```
+
+```yaml
+linkStore:
+  redis:
+    existingSecret: galiot-redis
+    existingSecretKey: url        # default
+```
+
+- **Needs one Redis or Valkey 6.2+ instance** (it uses `GETDEL`). Redis
+  Cluster is not needed or supported. Use a separate database number per
+  Galiot release, for example `/1` in the URL.
+- **Network:** the pods must reach Redis. With `networkPolicy.egress` set,
+  add a rule for the Redis port. Prefer `rediss://` (TLS) across nodes.
+
+**Both options:**
+
+- **What the store holds:** one sealed record per link, never S3 keys. A
+  record holds presigned URLs for one object, encrypted with AES-256-GCM. Its
+  key and its record ID come from two secrets: the link token, which only the
+  link holder has, and the link key, which only the Galiot pods have. A dump or
+  backup of the store opens nothing, even together with the link key.
+- **The link key:** generated into Secret `<release>-link-key` and kept across
+  upgrades. Only the Galiot pods read it, never Valkey or your Redis. Because
+  of it, someone who can write to the store cannot add a link that Galiot
+  serves. For Argo CD, create it yourself as you would the Valkey password:
+
+  ```bash
+  kubectl create secret generic galiot-link-key \
+    --from-literal=key="$(openssl rand -base64 32)"
+  ```
+
+  ```yaml
+  linkStore:
+    key:
+      existingSecret: galiot-link-key
+  ```
+
+  Changing the key ends every live link. Restart the Galiot pods after you
+  change it (`kubectl rollout restart deployment/<release>`), so all replicas
+  use the same key.
+- **Restrict who can write to the store anyway.** A writer cannot add or open
+  links, but can delete them, and can put back a record it copied earlier, so
+  a revoked or used link works again until its own expiry. Keep the password
+  secret and the store reachable only from Galiot.
+- **If the store is down,** browsing, transfers and previews keep working.
+  Share and upload links answer 503 until it is back. The Galiot pods stay
+  ready.
+- A link created with temporary (STS) credentials stops working when those
+  credentials expire, even if the link's own expiry is later.
 
 ## Custom name and logo (white-label)
 
@@ -163,6 +300,9 @@ gateway:
 - Requires the Gateway API CRDs (standard channel) in the cluster. Kinds:
   `HTTPRoute` (`gateway.networking.k8s.io/v1`, GA) and optionally
   `ReferenceGrant` (`v1beta1`). Galiot is HTTP-only, so no TCP/TLS routes.
+  With more than one replica, the route also uses `sessionPersistence`, which
+  needs the experimental channel. See
+  [Two or more replicas](#two-or-more-replicas).
 - TLS terminates on the Gateway listener, not in this chart.
 - The ReferenceGrant is created in the **Gateway's namespace** (not the
   release namespace): it permits HTTPRoutes from the release namespace to
@@ -311,7 +451,7 @@ if the mirror requires credentials. [Bun Docker images](https://bun.com/docs/ins
 
 | Value | Default | Meaning |
 |---|---|---|
-| `replicaCount` | `1` | One serving replica, or zero for maintenance |
+| `replicaCount` | `1` | Pods; 0 stops serving. Above 1 needs a link store and pinned browsers (see [Two or more replicas](#two-or-more-replicas)) |
 | `image.repository` / `image.tag` / `image.digest` | `ghcr.io/fiztoz/galiot` / appVersion / `""` | Image; digest wins over tag |
 | `gate.value` | `""` | Chart-managed gate Secret |
 | `gate.existingSecret` / `gate.existingSecretKey` | `""` / `gate` | Bring-your-own gate Secret |
@@ -321,9 +461,17 @@ if the mirror requires credentials. [Bun Docker images](https://bun.com/docs/ins
 | `preset.endpoint` / `preset.region` / `preset.pathStyle` | `""` / `""` / `false` | Pre-fill new connection forms |
 | `service.port` | `8788` | Service + container listen port (≥1024) |
 | `ingress.enabled` | `false` | Ingress with hosts/TLS |
+| `ingress.stickySessions` | `false` | Set `true` after adding cookie-affinity annotations; required when `replicaCount` > 1 |
 | `gateway.enabled` | `false` | Gateway API HTTPRoute (+ optional ReferenceGrant) |
+| `gateway.sessionPersistence.enabled` / `.sessionName` | empty / `galiot-pod` | Empty: cookie pinning on when `replicaCount` > 1; `true`/`false` override |
+| `linkStore.valkey.enabled` | `false` | Run one Valkey for share links; enables `replicaCount` > 1 |
+| `linkStore.valkey.persistence.enabled` / `.size` / `.storageClass` | `false` / `1Gi` / `""` | Keep links across Valkey restarts |
+| `linkStore.valkey.auth.existingSecret` / `.existingSecretKey` | `""` / `password` | Your Valkey password Secret (needed for Argo CD) |
+| `linkStore.valkey.maxMemory` / `.resources` | `200mb` / 50m/64Mi req, 256Mi limit | Valkey memory bound |
+| `linkStore.redis.existingSecret` / `.existingSecretKey` | `""` / `url` | Your own Redis URL Secret instead of the chart's Valkey |
+| `linkStore.key.existingSecret` / `.existingSecretKey` | `""` / `key` | Your link key Secret (needed for Argo CD); generated when empty |
 | `networkPolicy.enabled` | `false` | Enable the ingress policy |
 | `networkPolicy.egress` | `null` | Optional list of outbound rules |
-| `pdb.create` | `false` | PDB; with 1 replica prefer `maxUnavailable: 1` |
+| `pdb.create` | `false` | PDB; with 1 replica prefer `maxUnavailable: 1`; with 2+ `minAvailable: 1` works |
 | `resources` | 100m/128Mi req, 512Mi limit | No CPU limit by design |
 | `extraEnv` / `extraVolumes` / `extraVolumeMounts` | `[]` | Escape hatches |

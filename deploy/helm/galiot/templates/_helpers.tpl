@@ -74,6 +74,18 @@ gate
 {{- end -}}
 {{- end }}
 
+{{/* "true" when the HTTPRoute pins each browser to one pod: the explicit
+gateway.sessionPersistence.enabled, otherwise on for more than one replica.
+Sessions and share links live in the pod that created them. */}}
+{{- define "galiot.sessionPersistence" -}}
+{{- $enabled := (.Values.gateway.sessionPersistence | default dict).enabled -}}
+{{- if kindIs "bool" $enabled -}}
+{{- if $enabled }}true{{ end -}}
+{{- else if gt (int .Values.replicaCount) 1 -}}
+true
+{{- end -}}
+{{- end }}
+
 {{/* Fail the render on ambiguous or impossible configuration, mirroring the
 server's own refusal to start. Called from deployment.yaml and the test pod. */}}
 {{- define "galiot.validateConfig" -}}
@@ -94,8 +106,60 @@ server's own refusal to start. Called from deployment.yaml and the test pod. */}
 {{- if and $g.existingSecret (not ($g.existingSecretKey | toString | trim)) -}}
 {{- fail "gate.existingSecretKey must not be empty when gate.existingSecret is set." -}}
 {{- end -}}
-{{- if not (has (toString .Values.replicaCount) (list "0" "1")) -}}
-{{- fail "replicaCount must be 0 or 1 because sessions and share revocations are pod-local." -}}
+{{- if not (regexMatch "^[0-9]+$" (toString .Values.replicaCount)) -}}
+{{- fail "replicaCount must be a whole number (0 stops serving)." -}}
+{{- end -}}
+{{- $sp := .Values.gateway.sessionPersistence | default dict -}}
+{{- if not (or (kindIs "invalid" $sp.enabled) (kindIs "bool" $sp.enabled)) -}}
+{{- fail "gateway.sessionPersistence.enabled must be empty (on when replicaCount > 1), true or false." -}}
+{{- end -}}
+{{- if and .Values.gateway.enabled (include "galiot.sessionPersistence" .) -}}
+{{- $name := $sp.sessionName | default "" | toString | trim -}}
+{{- if or (not $name) (gt (len $name) 128) -}}
+{{- fail "gateway.sessionPersistence.sessionName must be 1-128 characters." -}}
+{{- end -}}
+{{- end -}}
+{{- $valkey := (.Values.linkStore | default dict).valkey | default dict -}}
+{{- if not (or (kindIs "invalid" $valkey.enabled) (kindIs "bool" $valkey.enabled)) -}}
+{{- fail "linkStore.valkey.enabled must be a boolean (true or false)." -}}
+{{- end -}}
+{{- if and (include "galiot.externalRedis" .) (include "galiot.valkey" .) -}}
+{{- fail "Set only one link store: linkStore.redis.existingSecret (your Redis) or linkStore.valkey.enabled (Valkey run by this chart)." -}}
+{{- end -}}
+{{- if include "galiot.externalRedis" . -}}
+{{- if not (.Values.linkStore.redis.existingSecretKey | default "" | toString | trim) -}}
+{{- fail "linkStore.redis.existingSecretKey must not be empty when linkStore.redis.existingSecret is set." -}}
+{{- end -}}
+{{- end -}}
+{{- if include "galiot.valkey" . -}}
+{{- $auth := $valkey.auth | default dict -}}
+{{- $persistence := $valkey.persistence | default dict -}}
+{{- if and $auth.existingSecret (not ($auth.existingSecretKey | default "" | toString | trim)) -}}
+{{- fail "linkStore.valkey.auth.existingSecretKey must not be empty when linkStore.valkey.auth.existingSecret is set." -}}
+{{- end -}}
+{{- if not (regexMatch "^[0-9]+([kKmMgG][bB]?)?$" ($valkey.maxMemory | default "" | toString)) -}}
+{{- fail "linkStore.valkey.maxMemory must be a size such as 200mb or 1gb." -}}
+{{- end -}}
+{{- if and $persistence.enabled (not ($persistence.size | default "" | toString | trim)) -}}
+{{- fail "linkStore.valkey.persistence.size is required when persistence is enabled." -}}
+{{- end -}}
+{{- end -}}
+{{- $linkKey := (.Values.linkStore | default dict).key | default dict -}}
+{{- if not (kindIs "map" $linkKey) -}}
+{{- fail "linkStore.key takes existingSecret and existingSecretKey. Put the key itself in a Secret, or leave linkStore.key.existingSecret empty and the chart generates one." -}}
+{{- end -}}
+{{- if and $linkKey.existingSecret (not ($linkKey.existingSecretKey | default "" | toString | trim)) -}}
+{{- fail "linkStore.key.existingSecretKey must not be empty when linkStore.key.existingSecret is set." -}}
+{{- end -}}
+{{- if and (gt (int .Values.replicaCount) 1) (not (include "galiot.sharedLinks" .)) -}}
+{{- fail "replicaCount above 1 needs a link store, so every replica serves every share link: set linkStore.valkey.enabled=true (Valkey run by this chart) or linkStore.redis.existingSecret (your Redis). Without one, keep replicaCount at 1." -}}
+{{- end -}}
+{{- $sticky := .Values.ingress.stickySessions -}}
+{{- if not (or (kindIs "invalid" $sticky) (kindIs "bool" $sticky)) -}}
+{{- fail "ingress.stickySessions must be a boolean (true or false)." -}}
+{{- end -}}
+{{- if and (gt (int .Values.replicaCount) 1) .Values.ingress.enabled (not $sticky) -}}
+{{- fail "With replicaCount above 1, each browser must stay on one pod: sessions and share links live in the pod that created them. Add your Ingress controller's cookie-affinity annotations (ingress-nginx: nginx.ingress.kubernetes.io/affinity: cookie), then set ingress.stickySessions=true." -}}
 {{- end -}}
 {{- $port := int .Values.service.port -}}
 {{- if or (lt $port 1024) (gt $port 65535) -}}
@@ -149,6 +213,122 @@ source of truth so the two can never disagree. Emits a YAML list fragment. */}}
     secretKeyRef:
       name: {{ include "galiot.gateSecretName" . }}
       key: {{ include "galiot.gateSecretKey" . }}
+{{- end }}
+{{- end }}
+
+{{/* "true" when the operator's own Redis stores share links. */}}
+{{- define "galiot.externalRedis" -}}
+{{- if ((.Values.linkStore | default dict).redis | default dict).existingSecret }}true{{ end -}}
+{{- end }}
+
+{{/* "true" when this chart runs Valkey for share links. */}}
+{{- define "galiot.valkey" -}}
+{{- if eq (toString ((.Values.linkStore | default dict).valkey | default dict).enabled) "true" }}true{{ end -}}
+{{- end }}
+
+{{/* "true" when every replica reads the same share links. */}}
+{{- define "galiot.sharedLinks" -}}
+{{- if or (include "galiot.externalRedis" .) (include "galiot.valkey" .) }}true{{ end -}}
+{{- end }}
+
+{{/* Valkey resources get their own name label, so the Galiot Service,
+PodDisruptionBudget and NetworkPolicy selectors never match the Valkey pod. */}}
+{{- define "galiot.valkeyName" -}}
+{{- printf "%s-valkey" (include "galiot.fullname" .) | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{- define "galiot.valkeySelectorLabels" -}}
+app.kubernetes.io/name: {{ printf "%s-valkey" (include "galiot.name" .) | trunc 63 | trimSuffix "-" }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
+
+{{- define "galiot.valkeyLabels" -}}
+helm.sh/chart: {{ include "galiot.chart" . }}
+{{ include "galiot.valkeySelectorLabels" . }}
+app.kubernetes.io/component: link-store
+app.kubernetes.io/part-of: {{ include "galiot.name" . }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+{{- end }}
+
+{{/* valkey/valkey 9.0.8-alpine, multi-architecture index digest (Docker Hub). */}}
+{{- define "galiot.valkeyImage" -}}
+{{- .Values.linkStore.valkey.image | default "valkey/valkey:9.0.8-alpine@sha256:139d21c97b1a956e42e29b1e4ede4752a6ff52d1a0db9ef0ff4954a570f23976" }}
+{{- end }}
+
+{{- define "galiot.valkeySecretName" -}}
+{{- (.Values.linkStore.valkey.auth | default dict).existingSecret | default (include "galiot.valkeyName" .) }}
+{{- end }}
+
+{{- define "galiot.valkeySecretKey" -}}
+{{- if (.Values.linkStore.valkey.auth | default dict).existingSecret -}}
+{{- (.Values.linkStore.valkey.auth | default dict).existingSecretKey -}}
+{{- else -}}
+password
+{{- end -}}
+{{- end }}
+
+{{/* The chart-generated Valkey password, kept across upgrades. `lookup` reads
+the live Secret on install and upgrade; `helm template` cannot, which is why
+GitOps renders need auth.existingSecret. */}}
+{{- define "galiot.valkeyPassword" -}}
+{{- $existing := lookup "v1" "Secret" .Release.Namespace (include "galiot.valkeyName" .) -}}
+{{- if and $existing $existing.data (index $existing.data "password") -}}
+{{- index $existing.data "password" | b64dec -}}
+{{- else -}}
+{{- randAlphaNum 32 -}}
+{{- end -}}
+{{- end }}
+
+{{/* The link key: mixed into every link record, so writing to the store does
+not create a working link. Only the Galiot pods read this Secret. */}}
+{{- define "galiot.linkKeySecretName" -}}
+{{- ((.Values.linkStore | default dict).key | default dict).existingSecret | default (printf "%s-link-key" (include "galiot.fullname" .) | trunc 63 | trimSuffix "-") }}
+{{- end }}
+
+{{- define "galiot.linkKeySecretKey" -}}
+{{- $linkKey := (.Values.linkStore | default dict).key | default dict -}}
+{{- if $linkKey.existingSecret -}}
+{{- $linkKey.existingSecretKey -}}
+{{- else -}}
+key
+{{- end -}}
+{{- end }}
+
+{{/* The chart-generated link key, kept across upgrades like the Valkey
+password (and with the same `helm template` limit). */}}
+{{- define "galiot.linkKey" -}}
+{{- $existing := lookup "v1" "Secret" .Release.Namespace (include "galiot.linkKeySecretName" .) -}}
+{{- if and $existing $existing.data (index $existing.data "key") -}}
+{{- index $existing.data "key" | b64dec -}}
+{{- else -}}
+{{- randAlphaNum 64 -}}
+{{- end -}}
+{{- end }}
+
+{{/* Link store connection for the Galiot container. For Valkey, Kubernetes
+expands $(GALIOT_VALKEY_PASSWORD) from the env entry defined just before. */}}
+{{- define "galiot.linkStoreEnv" -}}
+{{- if include "galiot.sharedLinks" . -}}
+- name: GALIOT_LINK_KEY
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "galiot.linkKeySecretName" . }}
+      key: {{ include "galiot.linkKeySecretKey" . }}
+{{- end }}
+{{- if include "galiot.externalRedis" . }}
+- name: GALIOT_REDIS_URL
+  valueFrom:
+    secretKeyRef:
+      name: {{ .Values.linkStore.redis.existingSecret }}
+      key: {{ .Values.linkStore.redis.existingSecretKey }}
+{{- else if include "galiot.valkey" . }}
+- name: GALIOT_VALKEY_PASSWORD
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "galiot.valkeySecretName" . }}
+      key: {{ include "galiot.valkeySecretKey" . }}
+- name: GALIOT_REDIS_URL
+  value: "redis://default:$(GALIOT_VALKEY_PASSWORD)@{{ include "galiot.valkeyName" . }}:6379/0"
 {{- end }}
 {{- end }}
 

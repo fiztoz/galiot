@@ -31,6 +31,14 @@ spec:
       backendRefs:
         - name: {{ include "galiot.fullname" . }}
           port: {{ .Values.service.port }}
+      {{- if include "galiot.sessionPersistence" . }}
+      # Sessions and share links live in the pod that created them.
+      sessionPersistence:
+        sessionName: {{ (.Values.gateway.sessionPersistence | default dict).sessionName | quote }}
+        type: Cookie
+        cookieConfig:
+          lifetimeType: Session
+      {{- end }}
     {{- with .Values.gateway.extraRules }}
     {{- toYaml . | nindent 4 }}
     {{- end }}

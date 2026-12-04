@@ -9,7 +9,13 @@ spec:
   replicas: {{ .Values.replicaCount }}
   revisionHistoryLimit: {{ .Values.revisionHistoryLimit }}
   strategy:
+    {{- if gt (int .Values.replicaCount) 1 }}
+    # Pinned browsers on a replaced pod reconnect to another one.
+    type: RollingUpdate
+    {{- else }}
+    # One issuer at a time: the old pod stops before its replacement starts.
     type: Recreate
+    {{- end }}
   selector:
     matchLabels:
       {{- include "galiot.selectorLabels" . | nindent 6 }}
@@ -70,6 +76,9 @@ spec:
             {{- end }}
             {{- include "galiot.brandingEnv" . | nindent 12 }}
             {{- include "galiot.presetEnv" . | nindent 12 }}
+            {{- with include "galiot.linkStoreEnv" . }}
+            {{- . | nindent 12 }}
+            {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
