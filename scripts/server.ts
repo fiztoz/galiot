@@ -19,6 +19,7 @@ import {
   injectBranding,
   logoResponseHeaders,
 } from '../src/server/branding';
+import { linkStoreFromEnv } from '../src/server/links';
 import { BRANDING_LOGO_PATH, isAppApiPath } from '../src/server/protocol';
 import { injectPresets, presetsFromEnv } from '../src/server/presets';
 import { proxyListenConfig, publicOrigins } from '../src/server/proxy';
@@ -31,6 +32,10 @@ const { hostname, port, gate, open } = proxyListenConfig();
 const origins = publicOrigins(process.env);
 const targetPolicy = proxyTargetPolicyFromEnv();
 const forward = s3UpstreamFromEnv();
+// A bad GALIOT_REDIS_URL fails fast. An unreachable Redis does not: the app
+// keeps working and only share and upload links answer 503 until it is back.
+const linkStore = linkStoreFromEnv();
+const links = linkStore.links;
 const root = resolve(import.meta.dir, '../dist');
 
 // Branding is read once at startup; a bad logo path fails fast, like a missing
@@ -55,7 +60,7 @@ const server = Bun.serve({
     const url = new URL(request.url);
     if (isAppApiPath(url.pathname)) {
       return handleAppRequest(request, {
-        expectedToken: gate, open, listenerPort: port, listenerHost: hostname, publicOrigins: origins, targetPolicy, forward,
+        expectedToken: gate, open, listenerPort: port, listenerHost: hostname, publicOrigins: origins, targetPolicy, forward, links,
       });
     }
 
@@ -127,10 +132,16 @@ Galiot server listening on http://${server.hostname}:${server.port}
   Access gate:  ${gateLabel}
   Branding:     ${brandLabel}
   Preset endpoint: ${presets.endpoint || 'none'}
+  Share links:  ${linkStore.label}
 
 This process signs S3 requests and opens the connection. The machine running
 it must be able to reach the bucket. Credentials stay in memory for the session.
 `);
+
+linkStore.check?.().then(
+  () => console.log('Share links: Redis is reachable.'),
+  () => console.warn('Share links: Redis is not reachable. Share and upload links answer 503 until it is.'),
+);
 
 // As PID 1 in the container, default-action signals are ignored by the kernel:
 // without handlers every pod termination waits out the grace period and then

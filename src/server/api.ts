@@ -5,14 +5,15 @@ import { readBoundedText } from '../lib/boundedBody.ts';
 import { assertConnectionEndpoint } from '../s3/endpoint.ts';
 import { AwsClient } from '../lib/aws4fetch.ts';
 import { parseStoredHeaders } from '../s3/customHeaders.ts';
-import { presignGetUrl, presignPutUrl } from '../s3/presign.ts';
+import { presignGetUrl, presignProxiedUrl, presignPutUrl } from '../s3/presign.ts';
 import { assertSafeObjectKey, buildS3Url } from '../s3/url.ts';
 import { S3RequestError, type PartInfo, type ProbeResult } from '../s3/client.ts';
 import { isStrongETag } from '../s3/clientHeaders.ts';
 import { isValidListingToken } from '../s3/listingToken.ts';
 import { xmlBlocks, xmlFirst } from '../s3/xml.ts';
-import { clientForSession } from './engine.ts';
+import { clientForSession, pinnedDispatch } from './engine.ts';
 import { probeEditorWrites } from './editorWriteProbe.ts';
+import { isLinkToken, LinkStore, LinkStoreUnavailableError, MemoryLinkBackend, type LinkRecord } from './links.ts';
 import {
   S3_ACCESS_TOKEN_HEADER,
   S3_API_PREFIX,
@@ -51,10 +52,16 @@ export interface AppApiOptions {
   targetPolicy?: ProxyTargetPolicy;
   forward?: typeof forwardRequest;
   sessions?: SessionStore;
+  /** Share and upload links. Memory by default; Redis to share them across replicas. */
+  links?: LinkStore;
 }
 
 function storeOf(options: AppApiOptions): SessionStore {
   return options.sessions ?? defaultStore;
+}
+
+function linksOf(options: AppApiOptions): LinkStore {
+  return options.links ?? defaultLinks;
 }
 
 function policyOf(options: AppApiOptions): ProxyTargetPolicy {
@@ -62,6 +69,7 @@ function policyOf(options: AppApiOptions): ProxyTargetPolicy {
 }
 
 const defaultStore = new SessionStore();
+const defaultLinks = new LinkStore(new MemoryLinkBackend());
 
 /** Caller mistake, not an upstream failure. Surfaced as 400, not 502. */
 class BadRequestError extends Error {}
@@ -124,6 +132,62 @@ function trustedControlRequest(request: Request, options: AppApiOptions): boolea
 function linkFailure(err: unknown): Response {
   console.error('Share link request failed:', err);
   return json({ ok: false, error: 'The storage server could not be reached. Try again later.' }, 502);
+}
+
+/** The link store (Redis) failed. The cause stays in the server log. */
+function linkStoreFailure(err: unknown): Response {
+  console.error('Link store request failed:', err);
+  return json({ ok: false, error: new LinkStoreUnavailableError().message, reason: 'links-unavailable' }, 503);
+}
+
+async function revokeLink(links: LinkStore, token: string): Promise<Response> {
+  try {
+    return json({ ok: true, result: { revoked: await links.revoke(token) } }, 200);
+  } catch (err) {
+    return linkStoreFailure(err);
+  }
+}
+
+/** Shared part of a link record: the object and how to reach it. */
+function linkTarget(session: SessionView, key: string) {
+  return { key, endpoint: session.endpoint, headers: { ...session.headers } };
+}
+
+/** A presigned URL for one object. The link record stores this, never the keys. */
+function linkUrl(session: SessionView, key: string, method: 'GET' | 'HEAD' | 'PUT', expiresIn: number): Promise<string> {
+  session.signal?.throwIfAborted();
+  return presignProxiedUrl(signer(session), targetOf(session), key, method, session.headers, expiresIn);
+}
+
+/** Sends a presigned request through the same address checks as signed requests. */
+function sendLink(
+  record: LinkRecord,
+  method: string,
+  url: string,
+  headers: Record<string, string>,
+  options: AppApiOptions,
+  signal: AbortSignal,
+  body?: ReadableStream<Uint8Array> | null,
+): Promise<Response> {
+  const dispatch = pinnedDispatch(options.lookup, options.forward ?? forwardRequest, policyOf(options), new URL(record.endpoint));
+  const request = new Request(url, {
+    method,
+    headers: { ...record.headers, ...headers },
+    body: body ?? undefined,
+    signal,
+    duplex: 'half',
+  } as RequestInit);
+  return dispatch(request, signal);
+}
+
+async function streamLink(request: Request, record: LinkRecord, options: AppApiOptions): Promise<Response> {
+  const headers: Record<string, string> = {};
+  const range = request.headers.get('range');
+  if (range && /^bytes=\d+-\d*$/.test(range)) headers.range = range;
+  // The signature covers the method, so HEAD has its own presigned URL.
+  const head = request.method === 'HEAD';
+  const upstream = await sendLink(record, head ? 'HEAD' : 'GET', (head ? record.head : record.get) ?? '', headers, options, request.signal);
+  return relay(upstream, request.method, record.key, request.headers.get('sec-fetch-dest'));
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -430,18 +494,28 @@ async function handleCall(
           'Review each source before removing it explicitly.' }, 200);
       }
       case 'share': {
+        // The link outlives the session and the vault lock by design, so it
+        // holds presigned URLs for this one object, not the session's keys.
         const key = grantKey(body.key);
-        const expiresIn = Math.min(SHARE_MAX_SECONDS, Math.max(SHARE_MIN_SECONDS, numberOr(body.expiresIn, 3600)));
-        const token = sessions.mintMedia(sessionId, key, { ttlMs: expiresIn * 1000 });
-        if (!token) return json({ ok: false, error: 'S3 session expired or unknown.' }, 404);
+        const expiresIn = shareSeconds(body.expiresIn);
+        const token = await linksOf(options).create({
+          kind: 'read',
+          ...linkTarget(session, key),
+          get: await linkUrl(session, key, 'GET', expiresIn),
+          head: await linkUrl(session, key, 'HEAD', expiresIn),
+        }, expiresIn * 1000);
         return json({ ok: true, result: { url: `/api/s3/media/${token}`, expiresIn } }, 200);
       }
       case 'shareWrite': {
         const key = grantKey(body.key);
-        const expiresIn = Math.min(SHARE_MAX_SECONDS, Math.max(SHARE_MIN_SECONDS, numberOr(body.expiresIn, 3600)));
+        const expiresIn = shareSeconds(body.expiresIn);
         const maxBytes = Math.min(UPLOAD_CAP_MAX, Math.max(1, numberOr(body.maxBytes, UPLOAD_CAP_DEFAULT)));
-        const token = sessions.mintMedia(sessionId, key, { ttlMs: expiresIn * 1000, kind: 'write', maxBytes });
-        if (!token) return json({ ok: false, error: 'S3 session expired or unknown.' }, 404);
+        const token = await linksOf(options).create({
+          kind: 'write',
+          ...linkTarget(session, key),
+          put: await linkUrl(session, key, 'PUT', expiresIn),
+          maxBytes,
+        }, expiresIn * 1000);
         return json({ ok: true, result: { url: `/api/s3/upload/${token}`, expiresIn, maxBytes } }, 200);
       }
       case 'presignGet': {
@@ -477,7 +551,7 @@ async function handleCall(
         const key = grantKey(body.key);
         // Preview grants are session-bound: they die with the session and can
         // be handed back early by the preview itself (op mediaRevoke).
-        const token = sessions.mintMedia(sessionId, key, { versionId: asString(body.versionId, 1024), bound: true });
+        const token = sessions.mintMedia(sessionId, key, { versionId: asString(body.versionId, 1024) });
         if (!token) return json({ ok: false, error: 'S3 session expired or unknown.' }, 404);
         return json({ ok: true, result: { url: `/api/s3/media/${token}` } }, 200);
       }
@@ -500,6 +574,11 @@ async function handleCall(
 
 function numberOr(value: unknown, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+/** Link lifetime: 1 minute to 7 days, in whole seconds (it is also the presigned expiry). */
+function shareSeconds(value: unknown): number {
+  return Math.trunc(Math.min(SHARE_MAX_SECONDS, Math.max(SHARE_MIN_SECONDS, numberOr(value, 3600))));
 }
 
 /** SigV4 presigned URLs accept 1 second to 7 days, in whole seconds. */
@@ -706,22 +785,43 @@ export async function handleAppRequest(request: Request, options: AppApiOptions)
 
   if (request.method === 'OPTIONS') return new Response(null, { status: 204 });
 
+  const links = linksOf(options);
+  const expiredLink = () => json({ ok: false, error: 'This link expired or was revoked.' }, 404);
+
   const media = /^\/api\/s3\/media\/([A-Za-z0-9_-]{32,128})$/.exec(url.pathname);
   if (media) {
     const token = media[1] ?? '';
+    // Share links live in the link store; session-bound preview grants live
+    // in this process. The token format says which.
+    const shareLink = isLinkToken(token);
     // Revoking needs the operator gate, not the bearer token: anyone holding
     // the link can read it, but only the operator can cut it off early.
     if (request.method === 'DELETE') {
       if (!trustedControlRequest(request, options)) {
         return json({ ok: false, error: 'Missing or incorrect server access token.', reason: 'bad-token' }, 403);
       }
+      if (shareLink) return revokeLink(links, token);
       return json({ ok: true, result: { revoked: sessions.revokeMedia(token) } }, 200);
     }
     if (request.method === 'GET' || request.method === 'HEAD') {
-      const grant = sessions.useMedia(token);
-      if (!grant || grant.kind !== 'read') return json({ ok: false, error: 'This link expired or was revoked.' }, 404);
+      if (!shareLink) {
+        const grant = sessions.useMedia(token);
+        if (!grant) return expiredLink();
+        try {
+          return await streamObject(request, grant.session, grant.key, options, grant.versionId);
+        } catch (err) {
+          return linkFailure(err);
+        }
+      }
+      let record: LinkRecord | null;
       try {
-        return await streamObject(request, grant.session, grant.key, options, grant.versionId);
+        record = await links.open(token);
+      } catch (err) {
+        return linkStoreFailure(err);
+      }
+      if (!record || record.kind !== 'read') return expiredLink();
+      try {
+        return await streamLink(request, record, options);
       } catch (err) {
         return linkFailure(err);
       }
@@ -736,13 +836,18 @@ export async function handleAppRequest(request: Request, options: AppApiOptions)
       if (!trustedControlRequest(request, options)) {
         return json({ ok: false, error: 'Missing or incorrect server access token.', reason: 'bad-token' }, 403);
       }
-      return json({ ok: true, result: { revoked: sessions.revokeMedia(token) } }, 200);
+      return revokeLink(links, token);
     }
     if (request.method !== 'PUT') {
       return json({ ok: false, error: 'Upload links accept PUT only.' }, 405);
     }
-    const grant = sessions.useMedia(token);
-    if (!grant || grant.kind !== 'write') return json({ ok: false, error: 'This link expired or was revoked.' }, 404);
+    let grant: LinkRecord | null;
+    try {
+      grant = await links.open(token);
+    } catch (err) {
+      return linkStoreFailure(err);
+    }
+    if (!grant || grant.kind !== 'write') return expiredLink();
     const length = uploadLength(request);
     if (!length.ok) {
       return json(
@@ -755,25 +860,23 @@ export async function handleAppRequest(request: Request, options: AppApiOptions)
       return json({ ok: false, error: `This link accepts at most ${cap} bytes.` }, 413);
     }
     if (!request.body && length.length !== '0') return json({ ok: false, error: 'Upload body is empty.' }, 400);
-    // All local checks passed. Claim synchronously before dispatch: the outcome
-    // of a disconnected PUT cannot safely be retried with the same authority.
-    sessions.revokeMedia(token);
+    // All local checks passed. Claim atomically before dispatch: the outcome
+    // of a disconnected PUT cannot safely be retried with the same authority,
+    // and with a shared store only one replica may win the claim.
+    let claimed: LinkRecord | null;
+    try {
+      claimed = await links.claim(token);
+    } catch (err) {
+      return linkStoreFailure(err);
+    }
+    if (!claimed || claimed.kind !== 'write' || !claimed.put) return expiredLink();
     const counted = request.body ? countedBody(request.body, cap) : null;
-    const headers: Record<string, string> = {
-      'x-amz-content-sha256': 'UNSIGNED-PAYLOAD',
-      'content-length': length.length,
-    };
+    // A presigned PUT carries its authority in the URL: no payload-hash header.
+    const headers: Record<string, string> = { 'content-length': length.length };
     const type = request.headers.get('content-type');
     if (type) headers['content-type'] = type;
     try {
-      const s3 = client(grant.session, options);
-      const upstream = await s3.send(s3.objectUrl(grant.key), {
-        method: 'PUT',
-        headers,
-        body: counted?.body,
-        signal: request.signal,
-        duplex: 'half',
-      } as RequestInit);
+      const upstream = await sendLink(claimed, 'PUT', claimed.put, headers, options, request.signal, counted?.body);
       return relay(upstream, 'PUT');
     } catch (err) {
       if (counted?.exceeded()) return json({ ok: false, error: `This link accepts at most ${cap} bytes.` }, 413);
@@ -922,6 +1025,7 @@ export async function handleAppRequest(request: Request, options: AppApiOptions)
   } catch (err) {
     if (err instanceof BlockedProxyTargetError) return json({ ok: false, error: err.message, reason: 'bad-target' }, 400);
     if (err instanceof SessionStoreCapacityError) return json({ ok: false, error: err.message, reason: 'capacity' }, 503);
+    if (err instanceof LinkStoreUnavailableError) return linkStoreFailure(err);
     if (err instanceof SyntaxError) return json({ ok: false, error: 'Request body is not JSON.' }, 400);
     if (err instanceof BadRequestError) return json({ ok: false, error: err.message }, 400);
     const message = err instanceof Error ? err.message : String(err);
