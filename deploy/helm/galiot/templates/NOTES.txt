@@ -7,7 +7,68 @@ Galiot {{ .Chart.AppVersion }} is installed as release "{{ .Release.Name }}" in 
 ############################################################################
 {{ end }}
 
+{{- $replicas := int .Values.replicaCount }}
+{{- $sharedLinks := include "galiot.sharedLinks" . }}
+{{- if gt $replicas 1 }}
+Running {{ $replicas }} replicas. Sessions live in the pod that created them, so
+each browser must stay on one pod. Browsers on a replaced pod reconnect
+automatically; transfers on it are interrupted.
+{{- if include "galiot.valkey" . }}
+Share and upload links are in Valkey ({{ include "galiot.valkeyName" . }}), so every replica serves them.
+{{- else }}
+Share and upload links are in your Redis (Secret "{{ .Values.linkStore.redis.existingSecret }}"), so every replica serves them.
+{{- end }}
+{{- if and .Values.gateway.enabled (include "galiot.sessionPersistence" .) }}
+
+The HTTPRoute pins each browser with the "{{ (.Values.gateway.sessionPersistence | default dict).sessionName }}" cookie (Gateway API
+sessionPersistence, experimental channel). Confirm the API server kept it:
+
+   kubectl --namespace {{ .Release.Namespace }} get httproute {{ include "galiot.fullname" . }} -o jsonpath='{.spec.rules[0].sessionPersistence}'
+
+Empty output means the HTTPRoute CRD is the standard channel and dropped the
+field. Install the experimental-channel CRDs, or pin browsers another way.
+{{- else if .Values.gateway.enabled }}
+
+WARNING: gateway.sessionPersistence.enabled=false. Make sure something else
+pins each browser to one pod, or requests will fail with "session expired".
+{{- end }}
+{{- if not (or .Values.gateway.enabled .Values.ingress.enabled) }}
+
+WARNING: neither gateway nor ingress is enabled. Whatever routes traffic to
+the Service must pin each browser to one pod.
+{{- end }}
+{{- else if $sharedLinks }}
+Pod replacements interrupt service and expire sessions. Share and upload links
+are in the link store and survive them.
+{{- else }}
 Pod replacements interrupt service and expire sessions and server-issued share links.
+{{- end }}
+
+{{- if include "galiot.valkey" . }}
+{{- if not (eq (toString (.Values.linkStore.valkey.persistence | default dict).enabled) "true") }}
+
+Valkey runs without persistence: share and upload links end if the Valkey pod
+restarts. Set linkStore.valkey.persistence.enabled=true to keep them.
+{{- end }}
+{{- end }}
+
+{{- $generated := list }}
+{{- if and (include "galiot.valkey" .) (not (.Values.linkStore.valkey.auth | default dict).existingSecret) }}
+{{- $generated = append $generated (printf "%q (Valkey password; your own: linkStore.valkey.auth.existingSecret)" (include "galiot.valkeyName" .)) }}
+{{- end }}
+{{- if and (include "galiot.sharedLinks" .) (not ((.Values.linkStore | default dict).key | default dict).existingSecret) }}
+{{- $generated = append $generated (printf "%q (link key; your own: linkStore.key.existingSecret)" (include "galiot.linkKeySecretName" .)) }}
+{{- end }}
+{{- if $generated }}
+
+The chart generated these Secrets and keeps them across upgrades:
+{{- range $generated }}
+   - {{ . }}
+{{- end }}
+If a GitOps tool renders this chart with `helm template` (Argo CD), create
+these Secrets yourself and set those values: the chart cannot read existing
+Secrets there and would change them on every render.
+{{- end }}
 
 1. Reach the app:
 

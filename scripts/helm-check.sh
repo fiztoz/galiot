@@ -205,9 +205,15 @@ for f in origins-override origins-from; do
 done
 
 echo "== case 7: replicas edge values =="
-assert_render_fails "multiple grant issuers" --set gate.value="$GATE" --set replicaCount=2
 tpl --set gate.value="$GATE" --set replicaCount=0 > "$WORK/r0.yaml"
 assert_contains "$WORK/r0.yaml" 'replicas: 0' "can scale down for maintenance"
+assert_contains "$WORK/r0.yaml" '^    type: Recreate$' "zero replicas keep Recreate"
+tpl --set gate.value="$GATE" --set replicaCount=3 --set linkStore.valkey.enabled=true > "$WORK/r3.yaml"
+assert_contains "$WORK/r3.yaml" 'replicas: 3' "several replicas render"
+assert_contains "$WORK/r3.yaml" '^    type: RollingUpdate$' "several replicas upgrade without downtime"
+assert_absent  "$WORK/r3.yaml" '^    type: Recreate$' "no Recreate with several replicas"
+tpl -f "$WORK/ingress-values.yaml" --set replicaCount=2 --set ingress.stickySessions=true --set linkStore.valkey.enabled=true > "$WORK/ingress-sticky.yaml"
+assert_contains "$WORK/ingress-sticky.yaml" 'replicas: 2' "pinned ingress allows several replicas"
 
 echo "== case 8: custom port + digest pin =="
 tpl --set gate.value="$GATE" --set service.port=9000 > "$WORK/port.yaml"
@@ -293,6 +299,85 @@ assert_absent  "$WORK/gateway-local.yaml" '^kind: ReferenceGrant' "no grant for 
 assert_absent  "$WORK/gateway-local.yaml" 'hostnames:' "empty hostnames list is omitted"
 assert_contains "$WORK/gateway-local.yaml" 'name: corp-gateway' "parentRef still renders"
 
+echo "== case 12c: Gateway API pins browsers with several replicas =="
+assert_absent  "$WORK/gateway-local.yaml" 'sessionPersistence:' "one replica needs no pinning"
+tpl -f "$WORK/gateway-local-values.yaml" --set replicaCount=2 --set linkStore.valkey.enabled=true > "$WORK/gateway-sticky.yaml"
+assert_contains "$WORK/gateway-sticky.yaml" '^      sessionPersistence:$' "several replicas pin browsers by default"
+assert_contains "$WORK/gateway-sticky.yaml" 'sessionName: "galiot-pod"' "default cookie name renders"
+assert_contains "$WORK/gateway-sticky.yaml" 'type: Cookie' "pinning uses a gateway cookie"
+assert_contains "$WORK/gateway-sticky.yaml" 'lifetimeType: Session' "cookie lasts for the browser session"
+tpl -f "$WORK/gateway-local-values.yaml" --set replicaCount=2 --set linkStore.valkey.enabled=true --set gateway.sessionPersistence.enabled=false \
+  --show-only templates/httproute.yaml > "$WORK/gateway-unpinned.yaml"
+assert_absent  "$WORK/gateway-unpinned.yaml" 'sessionPersistence:' "explicit false turns pinning off"
+tpl -f "$WORK/gateway-local-values.yaml" --set gateway.sessionPersistence.enabled=true \
+  --set gateway.sessionPersistence.sessionName=acme-pod --show-only templates/httproute.yaml > "$WORK/gateway-forced.yaml"
+assert_contains "$WORK/gateway-forced.yaml" 'sessionName: "acme-pod"' "explicit true pins one replica with a custom cookie"
+
+echo "== case 13: share links in Redis =="
+assert_absent  "$WORK/default.yaml" 'name: GALIOT_REDIS_URL' "links stay in memory by default"
+tpl --set gate.value="$GATE" --set replicaCount=2 --set linkStore.redis.existingSecret=galiot-redis > "$WORK/redis.yaml"
+assert_contains "$WORK/redis.yaml" 'name: GALIOT_REDIS_URL' "Redis URL env renders"
+assert_contains "$WORK/redis.yaml" 'name: galiot-redis' "Redis URL comes from the operator's Secret"
+assert_contains "$WORK/redis.yaml" 'key: url' "Redis Secret key defaults to url"
+tpl --set gate.value="$GATE" --set linkStore.redis.existingSecret=galiot-redis --set linkStore.redis.existingSecretKey=connection \
+  --show-only templates/deployment.yaml > "$WORK/redis-key.yaml"
+assert_contains "$WORK/redis-key.yaml" 'key: connection' "custom Redis Secret key renders"
+assert_absent  "$WORK/redis.yaml" '^kind: StatefulSet' "your own Redis starts no Valkey"
+assert_contains "$WORK/redis.yaml" 'name: GALIOT_LINK_KEY' "Galiot gets the link key with your Redis"
+assert_contains "$WORK/redis.yaml" 'name: galiot-link-key$' "chart generates the link key Secret"
+assert_contains "$WORK/redis.yaml" '^  key: "' "link key Secret holds a generated key"
+assert_absent  "$WORK/default.yaml" 'GALIOT_LINK_KEY' "memory links need no link key"
+assert_absent  "$WORK/default.yaml" 'link-key' "no link key Secret with memory links"
+tpl --set gate.value="$GATE" --set linkStore.redis.existingSecret=galiot-redis \
+  --set linkStore.key.existingSecret=my-link-key --set linkStore.key.existingSecretKey=secret > "$WORK/link-key-existing.yaml"
+assert_absent  "$WORK/link-key-existing.yaml" 'name: galiot-link-key$' "existing link key Secret replaces the generated one"
+assert_contains "$WORK/link-key-existing.yaml" 'name: my-link-key$' "Galiot reads the operator's link key Secret"
+assert_contains "$WORK/link-key-existing.yaml" 'key: secret$' "custom link key Secret key renders"
+
+echo "== case 14: Valkey run by the chart =="
+assert_absent  "$WORK/default.yaml" 'valkey' "no Valkey by default"
+tpl --set gate.value="$GATE" --set replicaCount=2 --set linkStore.valkey.enabled=true > "$WORK/valkey.yaml"
+assert_contains "$WORK/valkey.yaml" '^kind: StatefulSet' "Valkey StatefulSet renders"
+assert_contains "$WORK/valkey.yaml" '^  replicas: 1$' "exactly one Valkey pod"
+assert_contains "$WORK/valkey.yaml" 'image: "valkey/valkey:[0-9.]*-alpine@sha256:[0-9a-f]\{64\}"' "Valkey image is digest-pinned"
+assert_contains "$WORK/valkey.yaml" 'name: galiot-valkey$' "Valkey Service and Secret render"
+assert_contains "$WORK/valkey.yaml" '^  password: "' "chart generates a Valkey password"
+assert_contains "$WORK/valkey.yaml" '- \$(VALKEY_PASSWORD)$' "Valkey requires the password"
+assert_contains "$WORK/valkey.yaml" '- noeviction$' "Valkey never evicts a live link"
+assert_contains "$WORK/valkey.yaml" 'emptyDir: {}' "no PersistentVolume by default"
+assert_absent  "$WORK/valkey.yaml" 'volumeClaimTemplates' "no claim without persistence"
+assert_contains "$WORK/valkey.yaml" 'name: GALIOT_VALKEY_PASSWORD' "Galiot reads the Valkey password from the Secret"
+assert_contains "$WORK/valkey.yaml" 'value: "redis://default:\$(GALIOT_VALKEY_PASSWORD)@galiot-valkey:6379/0"' "Galiot connects to the chart's Valkey"
+assert_contains "$WORK/valkey.yaml" 'app.kubernetes.io/name: galiot-valkey' "Valkey has its own selector"
+assert_contains "$WORK/valkey.yaml" 'readOnlyRootFilesystem: true' "Valkey root filesystem read-only"
+assert_contains "$WORK/valkey.yaml" 'name: GALIOT_LINK_KEY' "Galiot gets the link key with Valkey"
+tpl --set gate.value="$GATE" --set linkStore.valkey.enabled=true --show-only templates/valkey-statefulset.yaml > "$WORK/valkey-pod.yaml"
+assert_absent  "$WORK/valkey-pod.yaml" 'link-key' "the Valkey pod never reads the link key"
+tpl --set gate.value="$GATE" --set linkStore.valkey.enabled=true --set linkStore.valkey.persistence.enabled=true \
+  --set linkStore.valkey.persistence.size=5Gi --set linkStore.valkey.persistence.storageClass=fast \
+  --show-only templates/valkey-statefulset.yaml > "$WORK/valkey-pvc.yaml"
+assert_contains "$WORK/valkey-pvc.yaml" 'volumeClaimTemplates' "persistence adds a claim"
+assert_contains "$WORK/valkey-pvc.yaml" 'storage: "5Gi"' "claim size renders"
+assert_contains "$WORK/valkey-pvc.yaml" 'storageClassName: "fast"' "claim StorageClass renders"
+assert_absent  "$WORK/valkey-pvc.yaml" 'emptyDir' "persistence replaces the emptyDir"
+assert_contains "$WORK/valkey-pvc.yaml" '"yes"' "persistence turns on the append-only file"
+tpl --set gate.value="$GATE" --set linkStore.valkey.enabled=true \
+  --set linkStore.valkey.auth.existingSecret=my-valkey --set linkStore.valkey.auth.existingSecretKey=pw > "$WORK/valkey-existing.yaml"
+[[ "$(grep -c '^kind: Secret' "$WORK/valkey-existing.yaml")" == 2 ]] || { echo "FAIL: existingSecret should leave only the gate and link key Secrets"; exit 1; }
+ok "existingSecret leaves only the gate and link key Secrets"
+[[ "$(grep -c 'name: my-valkey' "$WORK/valkey-existing.yaml")" == 2 ]] || { echo "FAIL: Valkey and Galiot must both read my-valkey"; exit 1; }
+ok "Valkey and Galiot both read the operator's password Secret"
+assert_contains "$WORK/valkey-existing.yaml" 'key: pw' "custom password key renders"
+tpl --set gate.value="$GATE" --set linkStore.valkey.enabled=true --set networkPolicy.enabled=true \
+  --set-json 'networkPolicy.egress=[{"to":[{"ipBlock":{"cidr":"10.0.0.5/32"}}],"ports":[{"protocol":"TCP","port":443}]}]' > "$WORK/valkey-netpol.yaml"
+[[ "$(grep -c '^kind: NetworkPolicy' "$WORK/valkey-netpol.yaml")" == 2 ]] || { echo "FAIL: expected Galiot and Valkey NetworkPolicies"; exit 1; }
+ok "Valkey gets its own NetworkPolicy"
+assert_contains "$WORK/valkey-netpol.yaml" 'cidr: 10.0.0.5/32' "operator egress rules are kept"
+assert_contains "$WORK/valkey-netpol.yaml" 'port: 6379' "Galiot may reach Valkey when egress is managed"
+tpl --set gate.value="$GATE" --set linkStore.valkey.enabled=true --set networkPolicy.enabled=true \
+  --show-only templates/networkpolicy.yaml > "$WORK/valkey-netpol-open.yaml"
+assert_absent  "$WORK/valkey-netpol-open.yaml" '- Egress' "unmanaged egress stays unmanaged with Valkey"
+
 echo "== negative renders (must fail) =="
 assert_render_fails "no gate configured"
 assert_render_fails "boolean false needs a token" --set gate.open=false
@@ -337,15 +422,34 @@ gateway:
     create: true
 EOF
 assert_render_fails "referenceGrant.create without namespace" -f "$WORK/gateway-nograntns-values.yaml"
+assert_render_fails "negative replicaCount" --set gate.value="$GATE" --set replicaCount=-1
+assert_render_fails "fractional replicaCount" --set gate.value="$GATE" --set replicaCount=1.5
+assert_render_fails "several replicas behind an unpinned ingress" -f "$WORK/ingress-values.yaml" --set replicaCount=2 --set linkStore.valkey.enabled=true
+assert_render_fails "string ingress.stickySessions" -f "$WORK/ingress-values.yaml" --set replicaCount=2 --set linkStore.valkey.enabled=true --set-string ingress.stickySessions=true
+assert_render_fails "string sessionPersistence.enabled" -f "$WORK/gateway-local-values.yaml" --set-string gateway.sessionPersistence.enabled=true
+assert_render_fails "empty sessionName while pinning" -f "$WORK/gateway-local-values.yaml" --set replicaCount=2 --set linkStore.valkey.enabled=true --set gateway.sessionPersistence.sessionName=""
+assert_render_fails "empty Redis Secret key" --set gate.value="$GATE" --set linkStore.redis.existingSecret=galiot-redis --set linkStore.redis.existingSecretKey=""
+assert_render_fails "several replicas without a link store" --set gate.value="$GATE" --set replicaCount=2
+assert_render_fails "both link stores" --set gate.value="$GATE" --set linkStore.valkey.enabled=true --set linkStore.redis.existingSecret=galiot-redis
+assert_render_fails "string linkStore.valkey.enabled" --set gate.value="$GATE" --set-string linkStore.valkey.enabled=true
+assert_render_fails "malformed Valkey maxMemory" --set gate.value="$GATE" --set linkStore.valkey.enabled=true --set linkStore.valkey.maxMemory=lots
+assert_render_fails "empty Valkey password key" --set gate.value="$GATE" --set linkStore.valkey.enabled=true \
+  --set linkStore.valkey.auth.existingSecret=my-valkey --set linkStore.valkey.auth.existingSecretKey=""
+assert_render_fails "link key given as a value" --set gate.value="$GATE" --set linkStore.valkey.enabled=true \
+  --set-string linkStore.key="$(openssl rand -hex 32)"
+assert_render_fails "empty link key Secret key" --set gate.value="$GATE" --set linkStore.valkey.enabled=true \
+  --set linkStore.key.existingSecret=my-link-key --set linkStore.key.existingSecretKey=""
+assert_render_fails "Valkey persistence without a size" --set gate.value="$GATE" --set linkStore.valkey.enabled=true \
+  --set linkStore.valkey.persistence.enabled=true --set linkStore.valkey.persistence.size=""
 
 KUBECONFORM="${KUBECONFORM:-$(command -v kubeconform || true)}"
 if [[ -n "$KUBECONFORM" ]]; then
   echo "== kubeconform schema validation =="
-  for f in default hook-mirror existing ingress netpol netpol-legacy netpol-empty netpol-scoped pdb pdb2 open origins origins-wildcard origins-override origins-from r0 port digest branded branded-existing preset; do
+  for f in default hook-mirror existing ingress netpol netpol-legacy netpol-empty netpol-scoped pdb pdb2 open origins origins-wildcard origins-override origins-from r0 r3 ingress-sticky redis redis-key link-key-existing valkey valkey-pvc valkey-existing valkey-netpol port digest branded branded-existing preset; do
     "$KUBECONFORM" -strict -summary -kubernetes-version 1.31.0 "$WORK/$f.yaml"
   done
   # Gateway API kinds are CRDs: validate against the community CRD schema catalog.
-  for f in gateway gateway-local; do
+  for f in gateway gateway-local gateway-sticky; do
     "$KUBECONFORM" -strict -summary -kubernetes-version 1.31.0 \
       -schema-location default \
       -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/784ec895547a36e548e6810b41f27baade3a0890/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \

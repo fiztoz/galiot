@@ -41,6 +41,29 @@ export async function presignGetUrl(
 }
 
 /**
+ * Presigned URL that the server itself sends, for a through-server link.
+ *
+ * Unlike the browser-facing URLs in this file, the connection's custom headers
+ * are signed in: the server adds them to every request, so an endpoint that
+ * requires one keeps working. The URL never leaves the server. `Content-Type`
+ * stays unsigned, so an upload link accepts whatever type the uploader sends.
+ */
+export async function presignProxiedUrl(
+  client: AwsClient,
+  target: PresignTarget,
+  key: string,
+  method: 'GET' | 'HEAD' | 'PUT',
+  headers: Record<string, string>,
+  expiresIn: number,
+): Promise<string> {
+  assertSafeObjectKey(key);
+  const url = buildS3Url(target, key);
+  url.searchParams.set('X-Amz-Expires', expiresIn.toString());
+  const req = await client.sign(url, { method, headers, aws: { signQuery: true } });
+  return req.url;
+}
+
+/**
  * Presigned PUT (upload) URL. Callers must send exactly the same
  * `Content-Type` header that was signed with.
  */

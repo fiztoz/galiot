@@ -67,13 +67,14 @@ interface SessionRecord {
 }
 
 /**
- * An issued link owns its own credential snapshot. It must outlive the session
- * that minted it: the operator's vault auto-locks after 15 idle minutes, and a
- * share link that died with the lock would be useless. The snapshot is wiped
- * when the grant expires or is revoked.
+ * A preview grant: a same-origin URL that an <img>, <video> or PDF viewer can
+ * load. It is bound to the issuing session and dies with it (vault lock,
+ * idle-out, explicit close), so its credential copy never outlives the
+ * session. Share and upload links are a separate store (links.ts) that holds
+ * presigned URLs, never these keys.
  */
 interface MediaGrant {
-  readAbort?: AbortController;
+  abort: AbortController;
   endpoint: string;
   region: string;
   bucket: string;
@@ -84,16 +85,8 @@ interface MediaGrant {
   sessionToken?: Uint8Array;
   key: string;
   versionId?: string;
-  /** Read grants stream bytes out; write grants accept one bounded PUT. */
-  kind: 'read' | 'write';
-  maxBytes?: number;
   expiresAt: number;
-  /**
-   * Preview grants are bound to the issuing session and die with it (vault
-   * lock, idle-out, explicit close). Share grants leave this undefined: they
-   * are delegated authority that must outlive the vault by design.
-   */
-  sessionId?: string;
+  sessionId: string;
 }
 
 function encode(value: string): Uint8Array {
@@ -217,8 +210,7 @@ export class SessionStore {
     wipe(record.secretAccessKey);
     wipe(record.sessionToken);
     this.sessions.delete(id);
-    // Session-bound preview grants must not outlive the session that minted
-    // them; unbound share grants keep their delegated lifetime.
+    // Preview grants must not outlive the session that minted them.
     for (const [token, grant] of this.media) {
       if (grant.sessionId === id) this.revokeMedia(token);
     }
@@ -234,7 +226,7 @@ export class SessionStore {
   mintMedia(
     sessionId: string,
     key: string,
-    opts: { ttlMs?: number; versionId?: string; kind?: 'read' | 'write'; maxBytes?: number; bound?: boolean } = {},
+    opts: { ttlMs?: number; versionId?: string } = {},
   ): string | null {
     this.sweep();
     const session = this.use(sessionId);
@@ -244,9 +236,7 @@ export class SessionStore {
     const token = this.issuer + '_' + newCapabilityId();
     const expiresAt = this.now() + ttlMs;
     this.media.set(token, {
-      // Write grants are consumed before their single PUT; consumption must
-      // not abort that accepted upload. Read grants own their stream lifetime.
-      readAbort: opts.kind === 'write' ? undefined : new AbortController(),
+      abort: new AbortController(),
       endpoint: session.endpoint,
       region: session.region,
       bucket: session.bucket,
@@ -257,10 +247,8 @@ export class SessionStore {
       sessionToken: session.sessionToken ? encode(session.sessionToken) : undefined,
       key,
       versionId: opts.versionId,
-      kind: opts.kind ?? 'read',
-      maxBytes: opts.maxBytes,
       expiresAt,
-      sessionId: opts.bound ? sessionId : undefined,
+      sessionId,
     });
     this.scheduleExpiry(expiresAt);
     return token;
@@ -271,7 +259,7 @@ export class SessionStore {
     // Only this process can confirm that a previously consumed or revoked
     // capability it issued is already inactive.
     if (!grant) return token.startsWith(this.issuer + '_');
-    grant.readAbort?.abort();
+    grant.abort.abort();
     wipe(grant.accessKeyId);
     wipe(grant.secretAccessKey);
     wipe(grant.sessionToken);
@@ -279,7 +267,7 @@ export class SessionStore {
     return true;
   }
 
-  useMedia(token: string): { session: SessionView; key: string; versionId?: string; kind: 'read' | 'write'; maxBytes?: number } | null {
+  useMedia(token: string): { session: SessionView; key: string; versionId?: string } | null {
     const grant = this.media.get(token);
     if (!grant || grant.expiresAt <= this.now()) {
       this.revokeMedia(token);
@@ -287,7 +275,7 @@ export class SessionStore {
     }
     return {
       session: {
-        signal: grant.readAbort?.signal,
+        signal: grant.abort.signal,
         endpoint: grant.endpoint,
         region: grant.region,
         bucket: grant.bucket,
@@ -299,8 +287,6 @@ export class SessionStore {
       },
       key: grant.key,
       versionId: grant.versionId,
-      kind: grant.kind,
-      maxBytes: grant.maxBytes,
     };
   }
 

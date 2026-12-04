@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { handleAppRequest } from './api';
+import { LinkStore, MemoryLinkBackend, RedisLinkBackend } from './links';
+import { FakeRedis } from './redis.fixture';
 import { SessionStore } from './sessions';
 import { publicOrigins } from './proxy';
 import {
@@ -9,6 +11,8 @@ import {
 } from './target';
 
 const GATE = 'alpha-gate';
+/** Shared by every replica in the cross-replica tests. */
+const LINK_KEY = 'pod-link-key-for-tests-0123456789abcdef';
 
 function sessionBody(extra: Record<string, unknown> = {}) {
   return JSON.stringify({
@@ -641,7 +645,7 @@ describe('server-side file operations', () => {
 
   test('a server share link reads without the gate and is cut off by a gated revoke', async () => {
     const sessions = new SessionStore();
-    const { forward } = scripted([{ body: 'object bytes' }, { body: 'still readable' }]);
+    const { calls, forward } = scripted([{ body: 'object bytes' }, { body: 'still readable' }]);
     const options = { expectedToken: GATE, sessions, lookup: LOOKUP, forward };
     const created = await open(options);
     const sessionId = ((await created.json()) as { result: { sessionId: string } }).result.sessionId;
@@ -653,6 +657,10 @@ describe('server-side file operations', () => {
     const read = await handleAppRequest(new Request(`http://127.0.0.1${url}`), options);
     expect(read.status).toBe(200);
     expect(await read.text()).toBe('object bytes');
+    // The link holds a presigned URL for this object, not keys to sign with.
+    expect(calls[0]?.url).toStartWith('https://s3.example.com/archive/a.txt?');
+    expect(calls[0]?.url).toContain('X-Amz-Signature=');
+    expect(calls[0]?.headers.authorization).toBeUndefined();
 
     // The operator's vault locks and the session dies; an issued link must not.
     const closed = await handleAppRequest(new Request(`http://127.0.0.1/api/s3/sessions/${sessionId}`, {
@@ -840,8 +848,10 @@ describe('server-side file operations', () => {
     expect(results.map(result => result.status).sort()).toEqual([200, 404]);
     expect(calls).toHaveLength(1);
     expect(calls[0]?.method).toBe('PUT');
-    expect(calls[0]?.url).toBe('https://s3.example.com/archive/inbox/a.bin');
+    expect(calls[0]?.url).toStartWith('https://s3.example.com/archive/inbox/a.bin?');
+    expect(calls[0]?.url).toContain('X-Amz-Signature=');
     expect(calls[0]?.headers['content-length']).toBe('5');
+    expect(calls[0]?.headers['x-amz-content-sha256']).toBeUndefined();
 
     const wrongMethod = await handleAppRequest(new Request(`http://127.0.0.1${grant.url}`), options);
     expect(wrongMethod.status).toBe(405);
@@ -866,8 +876,11 @@ describe('server-side file operations', () => {
     const { calls, forward } = scripted([{ status: 503 }]);
     const options = { expectedToken: GATE, sessions, lookup: LOOKUP, forward };
     const { result: { sessionId } } = await (await open(options)).json() as { result: { sessionId: string } };
-    const token = sessions.mintMedia(sessionId, 'empty.txt', { kind: 'write', maxBytes: 16 });
-    const put = () => handleAppRequest(new Request('http://localhost/api/s3/upload/' + token, {
+    const granted = await handleAppRequest(callRequest(sessionId, {
+      op: 'shareWrite', key: 'empty.txt', expiresIn: 3600, maxBytes: 16,
+    }), options);
+    const { url } = ((await granted.json()) as { result: { url: string } }).result;
+    const put = () => handleAppRequest(new Request('http://localhost' + url, {
       method: 'PUT', headers: { 'content-length': '0' },
     }), options);
     expect((await put()).status).toBe(503);
@@ -1101,20 +1114,22 @@ describe('allocation capacity', () => {
     expect(store.use(retained)?.bucket).toBe('archive');
   });
 
-  test('a full grant table rejects a new grant without revoking another session’s link', async () => {
+  test('a full link table rejects a new link without revoking another session’s link', async () => {
     const store = new SessionStore();
+    const links = new LinkStore(new MemoryLinkBackend(3));
+    const { forward } = scripted([{ body: 'still shared' }]);
+    const options = { expectedToken: GATE, sessions: store, links, lookup: LOOKUP, forward };
     const victim = store.create(JSON.parse(sessionBody()));
     const attacker = store.create(JSON.parse(sessionBody()));
-    const share = store.mintMedia(victim, 'shared.txt', { ttlMs: 60_000 })!;
-    for (let i = 0; i < 499; i++) {
-      store.mintMedia(attacker, `attacker-${i}.txt`, { ttlMs: 7 * 24 * 3600 * 1000 });
-    }
-    const response = await handleAppRequest(callRequest(attacker, {
-      op: 'share', key: 'overflow.txt', expiresIn: 7 * 24 * 3600,
-    }), { expectedToken: GATE, sessions: store });
+    const share = (session: string, key: string) => handleAppRequest(callRequest(session, {
+      op: 'share', key, expiresIn: 7 * 24 * 3600,
+    }), options);
+    const kept = ((await (await share(victim, 'shared.txt')).json()) as { result: { url: string } }).result.url;
+    for (let i = 0; i < 2; i++) expect((await share(attacker, `attacker-${i}.txt`)).status).toBe(200);
+    const response = await share(attacker, 'overflow.txt');
     expect(response.status).toBe(503);
     expect(await response.json()).toMatchObject({ ok: false, reason: 'capacity' });
-    expect(store.useMedia(share)?.key).toBe('shared.txt');
+    expect(await (await handleAppRequest(new Request(`http://127.0.0.1${kept}`), options)).text()).toBe('still shared');
   });
 });
 
@@ -1123,16 +1138,121 @@ describe('share link failures', () => {
     const forward = async (): Promise<Response> => { throw new Error('connect ECONNREFUSED 10.0.0.5:9000'); };
     const options = { expectedToken: GATE, sessions: new SessionStore(), lookup: LOOKUP, forward };
     const { result: { sessionId } } = await (await open(options)).json() as { result: { sessionId: string } };
-    const token = options.sessions.mintMedia(sessionId, 'shared.txt')!;
+    const shared = await handleAppRequest(callRequest(sessionId, { op: 'share', key: 'shared.txt', expiresIn: 3600 }), options);
+    const { url } = ((await shared.json()) as { result: { url: string } }).result;
+    const preview = options.sessions.mintMedia(sessionId, 'shared.txt')!;
     const original = console.error;
     console.error = () => {};
     try {
-      const response = await handleAppRequest(new Request(`http://127.0.0.1/api/s3/media/${token}`), options);
-      expect(response.status).toBe(502);
-      expect(await response.text()).not.toContain('10.0.0.5');
+      for (const path of [url, `/api/s3/media/${preview}`]) {
+        const response = await handleAppRequest(new Request(`http://127.0.0.1${path}`), options);
+        expect(response.status).toBe(502);
+        expect(await response.text()).not.toContain('10.0.0.5');
+      }
     } finally {
       console.error = original;
     }
+  });
+
+  test('an unreachable link store answers 503 without detail, and the app keeps working', async () => {
+    const redis = new FakeRedis();
+    const { forward } = scripted([{ body: '<ListBucketResult></ListBucketResult>' }]);
+    const options = { expectedToken: GATE, sessions: new SessionStore(), links: new LinkStore(new RedisLinkBackend(redis), { key: LINK_KEY }), lookup: LOOKUP, forward };
+    const { result: { sessionId } } = await (await open(options)).json() as { result: { sessionId: string } };
+    const shared = await handleAppRequest(callRequest(sessionId, { op: 'share', key: 'a.txt', expiresIn: 3600 }), options);
+    const { url } = ((await shared.json()) as { result: { url: string } }).result;
+    redis.down = true;
+    const original = console.error;
+    console.error = () => {};
+    try {
+      const read = await handleAppRequest(new Request(`http://127.0.0.1${url}`), options);
+      expect(read.status).toBe(503);
+      expect(await read.text()).not.toContain('10.0.0.5');
+      const again = await handleAppRequest(callRequest(sessionId, { op: 'share', key: 'a.txt', expiresIn: 3600 }), options);
+      expect(again.status).toBe(503);
+      expect(await again.json()).toMatchObject({ ok: false, reason: 'links-unavailable' });
+      const revoke = await handleAppRequest(new Request(`http://127.0.0.1${url}`, {
+        method: 'DELETE', headers: { 'x-galiot-access-token': GATE },
+      }), options);
+      expect(revoke.status).toBe(503);
+    } finally {
+      console.error = original;
+    }
+    const listed = await handleAppRequest(callRequest(sessionId, { op: 'list', prefix: '' }), options);
+    expect(listed.status).toBe(200);
+  });
+});
+
+describe('share links across replicas', () => {
+  /** One replica: its own sessions, and the Redis that every replica shares. */
+  function replica(redis: FakeRedis, forward: ReturnType<typeof scripted>['forward']) {
+    return { expectedToken: GATE, sessions: new SessionStore(), links: new LinkStore(new RedisLinkBackend(redis), { key: LINK_KEY }), lookup: LOOKUP, forward };
+  }
+
+  test('a link issued on one replica is served, revoked and claimed on another', async () => {
+    const redis = new FakeRedis();
+    const { calls, forward } = scripted([{ body: 'served by b' }, { headers: { etag: '"u"' } }]);
+    const a = replica(redis, forward);
+    const b = replica(redis, forward);
+    const { result: { sessionId } } = await (await open(a)).json() as { result: { sessionId: string } };
+    const call = async (body: Record<string, unknown>) =>
+      ((await (await handleAppRequest(callRequest(sessionId, body), a)).json()) as { result: { url: string } }).result.url;
+
+    const read = await call({ op: 'share', key: 'a.txt', expiresIn: 3600 });
+    expect(await (await handleAppRequest(new Request(`http://127.0.0.1${read}`), b)).text()).toBe('served by b');
+    const revoke = await handleAppRequest(new Request(`http://127.0.0.1${read}`, {
+      method: 'DELETE', headers: { 'x-galiot-access-token': GATE },
+    }), b);
+    expect(((await revoke.json()) as { result: { revoked: boolean } }).result.revoked).toBe(true);
+    expect((await handleAppRequest(new Request(`http://127.0.0.1${read}`), a)).status).toBe(404);
+
+    const upload = await call({ op: 'shareWrite', key: 'inbox/a.bin', expiresIn: 3600, maxBytes: 16 });
+    const put = (options: typeof a) => handleAppRequest(new Request(`http://127.0.0.1${upload}`, {
+      method: 'PUT', headers: { 'content-length': '5' }, body: 'hello',
+    }), options);
+    const results = await Promise.all([put(a), put(b)]);
+    expect(results.map(result => result.status).sort()).toEqual([200, 404]);
+    expect(calls.filter(entry => entry.method === 'PUT')).toHaveLength(1);
+  });
+
+  test('the shared store holds sealed presigned URLs, never the S3 keys', async () => {
+    const redis = new FakeRedis();
+    const { forward } = scripted([]);
+    const options = replica(redis, forward);
+    const secret = 'wJalrXUtnFEMI-K7MDENG-bPxRfiCYEXAMPLEKEY';
+    const created = await open(options, sessionBody({ secretAccessKey: secret }));
+    const { result: { sessionId } } = await created.json() as { result: { sessionId: string } };
+    const shared = await handleAppRequest(callRequest(sessionId, { op: 'share', key: 'reports/q3.pdf', expiresIn: 3600 }), options);
+    const { url } = ((await shared.json()) as { result: { url: string } }).result;
+
+    const dump = JSON.stringify([...redis.data]);
+    for (const plain of [secret, 'reports/q3.pdf', 'X-Amz-Signature']) expect(dump).not.toContain(plain);
+    const record = await options.links.open(url.split('/').pop()!);
+    expect(JSON.stringify(record)).not.toContain(secret);
+    expect(record?.get).toContain('X-Amz-Expires=3600');
+    expect(record?.get).toContain('X-Amz-Signature=');
+    expect(record?.head).toContain('X-Amz-Signature=');
+    expect(record?.get).not.toBe(record?.head);
+  });
+
+  test('custom headers are signed into the link and sent with it; HEAD has its own URL', async () => {
+    const redis = new FakeRedis();
+    const { calls, forward } = scripted([{ headers: { 'content-length': '10' } }, { body: '0123456789' }]);
+    const options = replica(redis, forward);
+    const created = await open(options, sessionBody({ headers: { 'x-tenant': 'blue' } }));
+    const { result: { sessionId } } = await created.json() as { result: { sessionId: string } };
+    const shared = await handleAppRequest(callRequest(sessionId, { op: 'share', key: 'a.txt', expiresIn: 3600 }), options);
+    const { url } = ((await shared.json()) as { result: { url: string } }).result;
+
+    expect((await handleAppRequest(new Request(`http://127.0.0.1${url}`, { method: 'HEAD' }), options)).status).toBe(200);
+    await handleAppRequest(new Request(`http://127.0.0.1${url}`, { headers: { range: 'bytes=0-9' } }), options);
+    expect(calls.map(entry => entry.method)).toEqual(['HEAD', 'GET']);
+    expect(calls[0]?.url).not.toBe(calls[1]?.url);
+    for (const entry of calls) {
+      expect(entry.headers['x-tenant']).toBe('blue');
+      expect(new URL(entry.url).searchParams.get('X-Amz-SignedHeaders')).toBe('host;x-tenant');
+    }
+    expect(calls[1]?.headers.range).toBe('bytes=0-9');
   });
 });
 

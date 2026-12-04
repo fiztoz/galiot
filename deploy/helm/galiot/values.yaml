@@ -14,8 +14,13 @@
 #   kubectl create secret generic galiot-gate --from-literal=gate="$(openssl rand -hex 24)"
 #   helm install galiot deploy/helm/galiot --set gate.existingSecret=galiot-gate
 
-# -- Run one pod, or set to 0 to stop serving. Recreate upgrades end the old
-# pod's sessions and share grants before the replacement starts.
+# -- Number of pods; 0 stops serving. One pod upgrades with Recreate: the old
+# pod stops before its replacement starts. Two or more upgrade with
+# RollingUpdate and need (1) a link store, linkStore.valkey or linkStore.redis,
+# so every pod serves every share link, and (2) each browser pinned to one pod,
+# because sessions live in the pod that opened them: the HTTPRoute does this by
+# default (gateway.sessionPersistence); an Ingress needs ingress.stickySessions.
+# The chart refuses to render 2+ replicas without them. See the chart README.
 replicaCount: 1
 
 image:
@@ -89,6 +94,71 @@ preset:
   # (GALIOT_PRESET_PATH_STYLE=1). Most on-premises gateways need this.
   pathStyle: false
 
+# Share and upload links that stream through the server. By default they live
+# in the pod that issued them, which allows only one replica. With a link store,
+# every replica serves every link and links survive Galiot pod restarts. The
+# store holds only sealed records: presigned URLs for one object, encrypted
+# under a key that exists only in the link. It never holds S3 keys. Pick ONE of
+# redis (your own) or valkey (run by this chart). replicaCount > 1 needs one.
+linkStore:
+  # Your own Redis or Valkey 6.2+, one instance (not Redis Cluster). Use a
+  # separate database number per Galiot release.
+  redis:
+    # -- Secret holding the connection URL (GALIOT_REDIS_URL), e.g.
+    #   kubectl create secret generic galiot-redis \
+    #     --from-literal=url='rediss://:PASSWORD@redis.example.com:6379/0'
+    existingSecret: ""
+    existingSecretKey: url
+  # One Valkey pod run by this chart (StatefulSet), reachable only inside the
+  # cluster, with a password.
+  valkey:
+    enabled: false
+    # -- Full image reference. Empty uses the chart's digest-pinned
+    # multi-architecture Valkey image. Set this to your mirror if needed.
+    image: ""
+    auth:
+      # -- Secret holding the Valkey password, letters and digits only (it is
+      # placed in a URL). Empty: the chart generates one and keeps it across
+      # upgrades. Set this if a GitOps tool renders the chart with
+      # `helm template` (Argo CD): the chart cannot read the existing Secret
+      # there and would generate a new password on every render.
+      existingSecret: ""
+      existingSecretKey: password
+    persistence:
+      # -- Off: links live in Valkey's memory and end if the Valkey pod
+      # restarts. On: an append-only file on a PersistentVolume keeps them.
+      # The file holds sealed records only. The size cannot change after install.
+      enabled: false
+      size: 1Gi
+      # -- Empty uses the cluster's default StorageClass.
+      storageClass: ""
+    # -- Memory Valkey may use for links (maxmemory, e.g. 200mb). A link
+    # record is a few KB. When full, new links fail with 503; live links are
+    # never evicted. Keep this below resources.limits.memory.
+    maxMemory: 200mb
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        memory: 256Mi
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
+  # The link key, used with either store above. It is mixed into every link
+  # record, so the store alone cannot open a link and writing to it does not
+  # create one. Only the Galiot pods read it, never Valkey or your Redis.
+  key:
+    # -- Secret holding the key, at least 32 characters, e.g.
+    #   kubectl create secret generic galiot-link-key \
+    #     --from-literal=key="$(openssl rand -base64 32)"
+    # Empty: the chart generates one and keeps it across upgrades. Set this
+    # with a GitOps tool that renders with `helm template` (Argo CD), for the
+    # same reason as valkey.auth. Changing the key ends every live link;
+    # restart the Galiot pods after you change it.
+    existingSecret: ""
+    existingSecretKey: key
+
 serviceAccount:
   create: true
   # -- Name override. Defaults to the release fullname.
@@ -124,9 +194,16 @@ ingress:
     # - secretName: galiot-tls
     #   hosts:
     #     - galiot.example.com
+  # -- Required as true when replicaCount > 1. The chart cannot pin browsers
+  # for an arbitrary controller: add its cookie-affinity annotations above,
+  # then set this to true. ingress-nginx example:
+  #   nginx.ingress.kubernetes.io/affinity: cookie
+  #   nginx.ingress.kubernetes.io/session-cookie-name: galiot-pod
+  stickySessions: false
 
 # Gateway API (the Ingress successor). Requires the Gateway API CRDs
-# (standard channel) installed in the cluster: https://gateway-api.sigs.k8s.io
+# installed in the cluster: https://gateway-api.sigs.k8s.io — standard channel,
+# or experimental when sessionPersistence is on (replicaCount > 1).
 # Renders an HTTPRoute attaching to your existing Gateway(s). TLS is the
 # Gateway listener's job. Can be used instead of or alongside ingress above.
 gateway:
@@ -141,8 +218,20 @@ gateway:
   hostnames:
     - galiot.example.com
   # -- Extra HTTPRoute rules (filters, timeouts, matches) appended after the
-  # default catch-all rule. Passthrough — rendered as-is.
+  # default catch-all rule. Passthrough — rendered as-is; add your own
+  # sessionPersistence to them when replicaCount > 1.
   extraRules: []
+  # -- Pin each browser to one pod with a gateway cookie on the default rule
+  # (Gateway API sessionPersistence, GEP-1619). This field is in the
+  # experimental channel: with standard-channel CRDs the API server may drop
+  # it. NOTES.txt prints a command to verify it.
+  sessionPersistence:
+    # -- Empty: on when replicaCount > 1. true or false: always on or off.
+    # Turn it off only if something else pins browsers, e.g. an Envoy
+    # Gateway BackendTrafficPolicy with a consistent-hash cookie.
+    enabled: null
+    # -- Cookie name the gateway sets (max 128 characters).
+    sessionName: galiot-pod
   # -- ReferenceGrant for cross-namespace attachment. It is created in the
   # GATEWAY's namespace (not the release namespace), so the installer needs
   # permission there. Only needed when a parentRef.namespace is set.
@@ -200,6 +289,7 @@ revisionHistoryLimit: 3
 pdb:
   # -- With replicaCount 1, minAvailable 1 BLOCKS node drains. For a
   # single replica use maxUnavailable: 1 instead, or leave this disabled.
+  # With 2+ replicas, minAvailable 1 keeps one pod serving during drains.
   create: false
   minAvailable: 1
   # -- Overrides minAvailable when set (e.g. 1).

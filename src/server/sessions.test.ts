@@ -11,53 +11,43 @@ const MATERIAL: SessionMaterial = {
   secretAccessKey: 'secret-example',
 };
 
-test('session-bound preview grants die with the session; share grants outlive it', () => {
+test('preview grants and their credential copies die with the session', () => {
   const store = new SessionStore(() => 1_000_000);
   const session = store.create(MATERIAL);
-  const preview = store.mintMedia(session, 'object', { bound: true });
-  const share = store.mintMedia(session, 'object');
+  const preview = store.mintMedia(session, 'object');
   expect(preview).not.toBeNull();
-  expect(share).not.toBeNull();
   const previewView = store.useMedia(preview!)!.session;
-  const shareView = store.useMedia(share!)!.session;
 
   store.destroy(session);
   expect(previewView.signal?.aborted).toBe(true);
-  expect(shareView.signal?.aborted).toBe(false);
   expect(store.useMedia(preview!)).toBeNull();
-  expect(store.useMedia(share!)).not.toBeNull();
 });
 
-test('a session can revoke only its own bound grants', () => {
+test('a session can revoke only its own preview grants', () => {
   const store = new SessionStore(() => 1_000_000);
   const owner = store.create(MATERIAL);
   const other = store.create(MATERIAL);
-  const bound = store.mintMedia(owner, 'object', { bound: true })!;
-  const share = store.mintMedia(owner, 'object')!;
+  const preview = store.mintMedia(owner, 'object')!;
 
-  expect(store.revokeMediaForSession(other, bound)).toBe(false);
-  expect(store.useMedia(bound)).not.toBeNull();
-  expect(store.revokeMediaForSession(owner, share)).toBe(false);
-  expect(store.useMedia(share)).not.toBeNull();
-  expect(store.revokeMediaForSession(owner, bound)).toBe(true);
-  expect(store.useMedia(bound)).toBeNull();
-  expect(store.revokeMediaForSession(owner, bound)).toBe(false);
+  expect(store.revokeMediaForSession(other, preview)).toBe(false);
+  expect(store.useMedia(preview)).not.toBeNull();
+  expect(store.revokeMediaForSession(owner, preview)).toBe(true);
+  expect(store.useMedia(preview)).toBeNull();
+  expect(store.revokeMediaForSession(owner, preview)).toBe(false);
 });
 
-test('expiry frees session and media capacity without revoking a live unbound share', () => {
+test('expiry frees session and preview capacity', () => {
   let now = 1_000_000;
   const store = new SessionStore(() => now);
   const expiring = store.create(MATERIAL);
   const retained = store.create(MATERIAL);
-  const preview = store.mintMedia(expiring, 'preview', { bound: true })!;
-  const share = store.mintMedia(expiring, 'share')!;
-  const shortShare = store.mintMedia(retained, 'short share', { ttlMs: 60_000 })!;
+  const preview = store.mintMedia(expiring, 'preview')!;
+  const shortPreview = store.mintMedia(retained, 'short preview', { ttlMs: 60_000 })!;
   const previewSignal = store.useMedia(preview)!.session.signal;
-  const shareSignal = store.useMedia(share)!.session.signal;
   store.touch(expiring, 60_000); // Minting itself refreshes the session TTL.
 
   for (let i = 2; i < 200; i++) store.create(MATERIAL);
-  for (let i = 3; i < 500; i++) store.mintMedia(retained, 'fixture');
+  for (let i = 2; i < 500; i++) store.mintMedia(retained, 'fixture');
   expect(() => store.create(MATERIAL)).toThrow(SessionStoreCapacityError);
   expect(() => store.mintMedia(retained, 'fixture')).toThrow(SessionStoreCapacityError);
 
@@ -71,9 +61,7 @@ test('expiry frees session and media capacity without revoking a live unbound sh
 
   expect(previewSignal?.aborted).toBe(true);
   expect(store.useMedia(preview)).toBeNull();
-  expect(store.useMedia(shortShare)).toBeNull();
-  expect(shareSignal?.aborted).toBe(false);
-  expect(store.useMedia(share)?.key).toBe('share');
+  expect(store.useMedia(shortPreview)).toBeNull();
 });
 
 test('destroy aborts views that were already issued', () => {
