@@ -630,6 +630,99 @@ describe('upgrade channel', () => {
     }
   }, SLOW);
 
+  /** A stand-in for the old database: a seeded database of the current engine, which opens in milliseconds. */
+  async function seededStandIn(): Promise<LegacyDb> {
+    const db = await newDatabase();
+    await db.exec(SEED);
+    return db as unknown as LegacyDb;
+  }
+
+  /** `newDb` whose every statement in the copy takes `delayMs`, and that can be made to hang after `hangAfter` of them. */
+  function slowCopy(real: PGlite, delayMs: number, hang?: { after: number; gate: Promise<void> }): MigrationDb {
+    let statements = 0;
+    const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+    return {
+      query: (sql, params) => real.query(sql, params),
+      exec: (sql) => real.exec(sql),
+      transaction: (callback) => real.transaction((tx) => callback({
+        query: async (sql, params) => {
+          statements++;
+          if (hang && statements > hang.after) await hang.gate;
+          await sleep(delayMs);
+          return tx.query(sql, params);
+        },
+        exec: (sql) => tx.exec(sql),
+      })),
+    };
+  }
+
+  test('a migration that keeps making progress is not timed out, however long it takes in total', async () => {
+    const real = await newDatabase();
+    const channel = workerChannel();
+    try {
+      const timeoutMs = 400;
+      // Every statement of the copy takes timeoutMs / 8: far under the limit each time.
+      const newDb = slowCopy(real, timeoutMs / 8);
+      const started = Date.now();
+      const run = runLegacyUpgrade({
+        legacyDataDir: 'opfs-ahp://galiot', openLegacy: seededStandIn, newDb, channel, timeoutMs,
+      });
+      // After a (wrong) timeout the worker waits for a request, so stop waiting on a failure.
+      const outcome = await Promise.race([
+        run,
+        new Promise<string>((resolve) => {
+          const poll = setInterval(() => {
+            if (channel.posted.some((event) => event.phase === 'failed')) resolve('failed');
+          }, 5);
+          void run.finally(() => clearInterval(poll));
+        }),
+      ]);
+      expect(Date.now() - started).toBeGreaterThan(timeoutMs);
+      expect(outcome).toBe('migrated');
+      expect(channel.posted).toEqual([{ phase: 'migrating' }, { phase: 'done' }]);
+      expect(await metaValue(real, LEGACY_MIGRATED_AT)).not.toBeNull();
+      expect(await count(real, 'transfer_parts')).toBe(450);
+    } finally {
+      await real.close();
+    }
+  }, SLOW);
+
+  test('a migration whose progress stops is timed out after the quiet period, and nothing is committed', async () => {
+    const real = await newDatabase();
+    const channel = workerChannel();
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    try {
+      const timeoutMs = 400;
+      // Progress arrives for a while, then the copy hangs mid-way.
+      const newDb = slowCopy(real, 10, { after: 6, gate });
+      const started = Date.now();
+      runLegacyUpgrade({
+        legacyDataDir: 'opfs-ahp://galiot', openLegacy: seededStandIn, newDb, channel, timeoutMs,
+      }).catch(() => {});
+      await until(() => channel.posted.some((event) => event.phase === 'failed'), 1_000);
+      // The deadline counted from the last progress, so it is not the first one.
+      expect(Date.now() - started).toBeGreaterThanOrEqual(timeoutMs);
+      expect(channel.posted).toEqual([
+        { phase: 'migrating' },
+        {
+          phase: 'failed',
+          reason: 'The upgrade did not finish in time. Close your other Galiot tabs, then retry.',
+          detail: 'timeout',
+        },
+      ]);
+      release();
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      // The abandoned copy stopped and rolled back.
+      expect(await metaValue(real, LEGACY_MIGRATED_AT)).toBeNull();
+      expect(await count(real, 'profiles')).toBe(0);
+      expect(channel.posted.map((event) => event.phase)).toEqual(['migrating', 'failed']);
+    } finally {
+      release();
+      await real.close();
+    }
+  }, SLOW);
+
   test('an attempt that settles after its timeout posts nothing and changes nothing', async () => {
     const legacyDir = legacyCopy();
     const newDb = await newDatabase();
