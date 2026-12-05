@@ -14,6 +14,9 @@ const SESSION_TTL_MS = 15 * 60 * 1000;
 const MEDIA_TTL_MS = 60 * 60 * 1000;
 const MAX_SESSIONS = 200;
 const MAX_MEDIA = 500;
+/** One session cannot take the whole process-wide table. */
+export const MAX_MEDIA_PER_SESSION = 50;
+export const MAX_LINKS_PER_SESSION = 50;
 
 export class SessionStoreCapacityError extends Error {
   constructor(readonly resource: 'sessions' | 'media') {
@@ -64,6 +67,8 @@ interface SessionRecord {
   secretAccessKey: Uint8Array;
   sessionToken?: Uint8Array;
   expiresAt: number;
+  /** Share and upload links created through this session. Never decremented. */
+  linksCreated: number;
 }
 
 /**
@@ -135,6 +140,7 @@ export class SessionStore {
       secretAccessKey: encode(material.secretAccessKey),
       sessionToken: material.sessionToken ? encode(material.sessionToken) : undefined,
       expiresAt,
+      linksCreated: 0,
     });
     this.scheduleExpiry(expiresAt);
     return id;
@@ -216,6 +222,18 @@ export class SessionStore {
     }
   }
 
+  /**
+   * Counts one link creation against the session. False when the session is
+   * gone or has used its allowance; the caller then must not create the link.
+   */
+  noteLinkCreated(sessionId: string): boolean {
+    const record = this.sessions.get(sessionId);
+    if (!record || record.expiresAt <= this.now()) return false;
+    if (record.linksCreated >= MAX_LINKS_PER_SESSION) return false;
+    record.linksCreated++;
+    return true;
+  }
+
   /** Revokes a preview grant from its own session, without the operator gate. */
   revokeMediaForSession(sessionId: string, token: string): boolean {
     const grant = this.media.get(token);
@@ -233,6 +251,9 @@ export class SessionStore {
     if (!session) return null;
     const ttlMs = opts.ttlMs ?? MEDIA_TTL_MS;
     if (this.media.size >= MAX_MEDIA) throw new SessionStoreCapacityError('media');
+    let live = 0;
+    for (const grant of this.media.values()) if (grant.sessionId === sessionId) live++;
+    if (live >= MAX_MEDIA_PER_SESSION) throw new SessionStoreCapacityError('media');
     const token = this.issuer + '_' + newCapabilityId();
     const expiresAt = this.now() + ttlMs;
     this.media.set(token, {

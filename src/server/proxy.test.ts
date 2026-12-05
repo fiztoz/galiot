@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { assertBindAllowed, checkProxyTarget, isBlockedProxyHost } from './proxy';
+import { assertBindAllowed, checkProxyTarget, isBlockedProxyHost, proxyListenConfig } from './proxy';
 import { proxyTargetPolicyFromEnv, S3_PRIVATE_ORIGINS_ENV } from './target';
 
 describe('proxy target policy', () => {
@@ -31,5 +31,14 @@ describe('proxy target policy', () => {
     expect(() => assertBindAllowed('127.0.0.1', null, false)).not.toThrow();
     expect(() => assertBindAllowed('0.0.0.0', 'alpha-gate', false)).not.toThrow();
     expect(() => assertBindAllowed('0.0.0.0', null, true)).not.toThrow();
+  });
+
+  test('public origins without a gate are refused unless the gate or open mode is set', () => {
+    const base = { GALIOT_PUBLIC_ORIGINS: 'https://galiot.example.com' };
+    expect(() => proxyListenConfig(base)).toThrow('GALIOT_PUBLIC_ORIGINS without a gate');
+    expect(proxyListenConfig({ ...base, GALIOT_GATE: 'alpha-gate-0123456789-abcdefghij' }).origins).toEqual(['https://galiot.example.com']);
+    expect(proxyListenConfig({ ...base, GALIOT_GATE_OPEN: '1' }).origins).toEqual(['https://galiot.example.com']);
+    expect(proxyListenConfig({ ...base, GALIOT_PROXY_OPEN: '1' }).open).toBe(true);
+    expect(proxyListenConfig({}).origins).toEqual([]);
   });
 });

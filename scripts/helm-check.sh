@@ -95,6 +95,26 @@ assert_absent  "$WORK/default.yaml" 'rollingUpdate:' "no surge settings on a Rec
 assert_absent  "$WORK/default.yaml" 'name: GALIOT_BRAND_NAME' "no branding env by default"
 assert_absent  "$WORK/default.yaml" 'name: GALIOT_PRESET_ENDPOINT' "no preset env by default"
 
+echo "== case 1b: session rate limit =="
+assert_contains "$WORK/default.yaml" 'name: GALIOT_SESSION_RATE_LIMIT$' "session rate limit renders by default"
+[[ "$(grep -A1 'name: GALIOT_SESSION_RATE_LIMIT$' "$WORK/default.yaml" | tail -1 | tr -d ' ')" == 'value:"50"' ]] \
+  || { echo "FAIL: default session rate limit is not 50"; exit 1; }
+ok "default session rate limit is 50"
+for limit in 0 120; do
+  tpl --set gate.value="$GATE" --set rateLimit.sessionsPerMinute="$limit" > "$WORK/rate-$limit.yaml"
+  [[ "$(grep -A1 'name: GALIOT_SESSION_RATE_LIMIT$' "$WORK/rate-$limit.yaml" | tail -1 | tr -d ' ')" == "value:\"$limit\"" ]] \
+    || { echo "FAIL: session rate limit $limit did not render"; exit 1; }
+  ok "session rate limit $limit renders"
+done
+assert_render_fails "negative session rate limit" --set gate.value="$GATE" --set rateLimit.sessionsPerMinute=-1
+assert_render_fails "fractional session rate limit" --set gate.value="$GATE" --set rateLimit.sessionsPerMinute=1.5
+assert_render_fails "non-numeric session rate limit" --set gate.value="$GATE" --set rateLimit.sessionsPerMinute=abc
+tpl --set gate.value="$GATE" --set-json 'extraEnv=[{"name":"GALIOT_SESSION_RATE_LIMIT","value":"7"}]' > "$WORK/rate-extra.yaml"
+[[ "$(grep -c 'name: GALIOT_SESSION_RATE_LIMIT$' "$WORK/rate-extra.yaml")" == 1 ]] \
+  || { echo "FAIL: expected one session rate limit entry with extraEnv"; exit 1; }
+assert_contains "$WORK/rate-extra.yaml" 'value: "7"' "extraEnv replaces the chart value instead of duplicating it"
+ok "extraEnv session rate limit appears once"
+
 echo "== case 2: existingSecret =="
 tpl --set gate.existingSecret=my-gate --set gate.existingSecretKey=token > "$WORK/existing.yaml"
 assert_absent  "$WORK/existing.yaml" '^kind: Secret' "no chart Secret when existingSecret is set"

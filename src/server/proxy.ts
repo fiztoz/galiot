@@ -53,6 +53,14 @@ export function assertBindAllowed(hostname: string, token: string | null, open: 
   );
 }
 
+/** Public origins without a gate are served only when the operator accepts an open proxy. */
+export function assertPublicOriginsGuarded(origins: readonly string[], token: string | null, open: boolean): void {
+  if (origins.length === 0 || token || open) return;
+  throw new Error(
+    'GALIOT_PUBLIC_ORIGINS without a gate exposes the S3 API to every client the reverse proxy forwards. Set GALIOT_GATE, or set GALIOT_GATE_OPEN=1 only if the proxy authenticates every request.',
+  );
+}
+
 export function checkProxyTarget(
   target: string,
   policy: ProxyTargetPolicy = DEFAULT_PROXY_TARGET_POLICY,
@@ -81,12 +89,15 @@ export function proxyListenConfig(env: NodeJS.ProcessEnv = process.env): {
   port: number;
   gate: string | null;
   open: boolean;
+  origins: string[];
 } {
   const hostname = env[PROXY_HOST_ENV] || '127.0.0.1';
   const port = Number(env[PROXY_PORT_ENV] || S3_PROXY_DEFAULT_PORT);
   const gate = accessGate(env);
   assertBindAllowed(hostname, gate.token, gate.open);
-  return { hostname, port, gate: gate.token, open: gate.open };
+  const origins = publicOrigins(env);
+  assertPublicOriginsGuarded(origins, gate.token, gate.open);
+  return { hostname, port, gate: gate.token, open: gate.open, origins };
 }
 
 /** Gate for a non-loopback bind. The previous proxy env names still work. */

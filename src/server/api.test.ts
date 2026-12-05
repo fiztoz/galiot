@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { handleAppRequest } from './api';
 import { LinkStore, MemoryLinkBackend, RedisLinkBackend } from './links';
 import { FakeRedis } from './redis.fixture';
+import { SessionRateLimiter } from './rateLimit';
 import { SessionStore } from './sessions';
 import { publicOrigins } from './proxy';
 import {
@@ -79,6 +80,69 @@ describe('browser control and share boundaries', () => {
     expect((await submit('example.com:8788', 'http://example.com:8788')).status).toBe(403);
     expect((await submit('localhost:8080', 'http://localhost:8080')).status).toBe(403);
     expect((await submit('localhost:8788', 'http://localhost:8788', 'text/plain')).status).toBe(400);
+  });
+
+  test('public origins count only in explicit open mode', async () => {
+    const origins = publicOrigins({ GALIOT_PUBLIC_ORIGINS: 'https://galiot.example.com' });
+    const submit = (open: boolean | undefined) => handleAppRequest(
+      new Request('http://galiot.example.com/api/s3/sessions', {
+        method: 'POST', headers: { host: 'galiot.example.com', 'content-type': 'application/json' }, body: sessionBody(),
+      }),
+      { expectedToken: null, open, publicOrigins: origins, sessions: new SessionStore(), lookup: LOOKUP, listenerPort: 8788 },
+    );
+    expect((await submit(undefined)).status).toBe(403);
+    expect((await submit(true)).status).toBe(200);
+  });
+
+  test('a gate-free loopback request that a proxy forwarded is refused', async () => {
+    const options = { expectedToken: null, sessions: new SessionStore(), lookup: LOOKUP, listenerPort: 8788 };
+    const submit = (headers: Record<string, string> = {}) => handleAppRequest(
+      new Request('http://localhost:8788/api/s3/sessions', {
+        method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: sessionBody(),
+      }), options,
+    );
+    expect((await submit()).status).toBe(200);
+    expect((await submit({ 'x-forwarded-for': '198.51.100.7' })).status).toBe(403);
+    expect((await submit({ forwarded: 'for=198.51.100.7' })).status).toBe(403);
+    expect((await submit({ 'x-forwarded-host': 'galiot.example.com' })).status).toBe(403);
+    expect((await submit({ 'x-real-ip': '198.51.100.7' })).status).toBe(403);
+  });
+
+  test('new sessions open at a limited rate when a limiter is configured', async () => {
+    let now = 0;
+    const sessionRateLimiter = new SessionRateLimiter(2, () => now);
+    const limited = { expectedToken: GATE, sessions: new SessionStore(), lookup: LOOKUP, sessionRateLimiter };
+    expect((await open(limited)).status).toBe(200);
+    expect((await open(limited)).status).toBe(200);
+    const refused = await open(limited);
+    expect(refused.status).toBe(429);
+    expect(Number(refused.headers.get('retry-after'))).toBeGreaterThan(0);
+    expect(refused.headers.get('cache-control')).toBe('no-store');
+    const body = await refused.json() as { ok: boolean; reason: string; error: string };
+    expect(body.reason).toBe('capacity');
+    expect(body.error).toContain('Too many new sessions');
+    now += 30_000;
+    expect((await open(limited)).status).toBe(200);
+
+    const unlimited = { expectedToken: GATE, sessions: new SessionStore(), lookup: LOOKUP };
+    for (let index = 0; index < 10; index++) expect((await open(unlimited)).status).toBe(200);
+  });
+
+  test('one session cannot create more than its allowance of share links', async () => {
+    const options = { expectedToken: GATE, sessions: new SessionStore(), lookup: LOOKUP, forward: scripted([]).forward };
+    const created = await open(options);
+    const { result: { sessionId } } = await created.json() as { result: { sessionId: string } };
+    const other = await open(options);
+    const { result: { sessionId: otherId } } = await other.json() as { result: { sessionId: string } };
+    for (let index = 0; index < 50; index++) {
+      expect((await handleAppRequest(callRequest(sessionId, { op: 'share', key: `file-${index}.pdf` }), options)).status).toBe(200);
+    }
+    const refused = await handleAppRequest(callRequest(sessionId, { op: 'share', key: 'one-too-many.pdf' }), options);
+    expect(refused.status).toBe(503);
+    expect(((await refused.json()) as { reason: string }).reason).toBe('capacity');
+    const refusedWrite = await handleAppRequest(callRequest(sessionId, { op: 'shareWrite', key: 'upload.bin' }), options);
+    expect(refusedWrite.status).toBe(503);
+    expect((await handleAppRequest(callRequest(otherId, { op: 'share', key: 'file.pdf' }), options)).status).toBe(200);
   });
 
   test('open listeners allow configured TLS authorities and literal addresses', async () => {

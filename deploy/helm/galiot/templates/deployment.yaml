@@ -74,6 +74,9 @@ spec:
             - name: GALIOT_PUBLIC_ORIGINS
               value: {{ . | quote }}
             {{- end }}
+            {{- with include "galiot.sessionRateLimitEnv" . }}
+            {{- . | nindent 12 }}
+            {{- end }}
             {{- include "galiot.brandingEnv" . | nindent 12 }}
             {{- include "galiot.presetEnv" . | nindent 12 }}
             {{- with include "galiot.linkStoreEnv" . }}

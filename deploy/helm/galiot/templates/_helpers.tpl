@@ -112,6 +112,10 @@ server's own refusal to start. Called from deployment.yaml and the test pod. */}
 {{- if and $g.existingSecret (not ($g.existingSecretKey | toString | trim)) -}}
 {{- fail "gate.existingSecretKey must not be empty when gate.existingSecret is set." -}}
 {{- end -}}
+{{- $rate := .Values.rateLimit | default dict -}}
+{{- if not (regexMatch "^[0-9]+$" (toString (kindIs "invalid" $rate.sessionsPerMinute | ternary 50 $rate.sessionsPerMinute))) -}}
+{{- fail "rateLimit.sessionsPerMinute must be a whole number of new sessions per minute (0 turns the limit off)." -}}
+{{- end -}}
 {{- if not (regexMatch "^[0-9]+$" (toString .Values.replicaCount)) -}}
 {{- fail "replicaCount must be a whole number (0 stops serving)." -}}
 {{- end -}}
@@ -254,6 +258,25 @@ source of truth so the two can never disagree. Emits a YAML list fragment. */}}
       name: {{ include "galiot.gateSecretName" . }}
       key: {{ include "galiot.gateSecretKey" . }}
 {{- end }}
+{{- end }}
+
+{{/* Session rate limit. An explicit env entry takes precedence, so the name
+never appears twice. Emits a YAML list fragment, or nothing. */}}
+{{- define "galiot.sessionRateLimitEnv" -}}
+{{- $emit := true -}}
+{{- range .Values.extraEnv -}}
+{{- if eq .name "GALIOT_SESSION_RATE_LIMIT" -}}
+{{- $emit = false -}}
+{{- end -}}
+{{- end -}}
+{{- $rate := (.Values.rateLimit | default dict).sessionsPerMinute -}}
+{{- if kindIs "invalid" $rate -}}
+{{- $rate = 50 -}}
+{{- end -}}
+{{- if $emit -}}
+- name: GALIOT_SESSION_RATE_LIMIT
+  value: {{ $rate | toString | quote }}
+{{- end -}}
 {{- end }}
 
 {{/* "true" when the operator's own Redis stores share links. */}}

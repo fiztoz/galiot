@@ -92,7 +92,7 @@ async function readCall<T>(response: Response, operation: string): Promise<T> {
   }
   if (!response.ok || body.ok === false) {
     const message = body.error || response.statusText || `The ${BRAND.name} server rejected the request.`;
-    if (response.status === 503 && body.reason === 'capacity') throw new ServerCapacityError(message);
+    if ((response.status === 503 || response.status === 429) && body.reason === 'capacity') throw new ServerCapacityError(message);
     if (typeof body.status === 'number') {
       throw new RemoteS3Error(operation, body.status, body.code || `HTTP ${body.status}`, message);
     }

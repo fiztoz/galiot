@@ -565,6 +565,7 @@ if the mirror requires credentials. [Bun Docker images](https://bun.com/docs/ins
 | `gateway.sessionPersistence.enabled` / `.sessionName` | empty / `galiot-pod` | Empty: cookie pinning on when `replicaCount` > 1; `true`/`false` override |
 | `gateway.sessionPersistence.provider` | `gatewayAPI` | `gatewayAPI` (needs experimental-channel CRDs) or `envoyGateway` (BackendTrafficPolicy) |
 | `gateway.sessionPersistence.envoyGateway.cookieTTL` / `.extraSpec` | `24h` / `{}` | Envoy cookie Max-Age; more policy spec for this route |
+| `rateLimit.sessionsPerMinute` | `50` | New S3 sessions per minute, per pod (`GALIOT_SESSION_RATE_LIMIT`). With N replicas the cluster-wide ceiling is N times this. `0` turns the limit off; a negative or non-integer value fails the render. An `extraEnv` entry of the same name replaces it |
 | `linkStore.valkey.enabled` | `false` | Run one Valkey for share links; enables `replicaCount` > 1 |
 | `linkStore.valkey.persistence.enabled` / `.size` / `.storageClass` | `false` / `1Gi` / `""` | Keep links across Valkey restarts |
 | `linkStore.valkey.auth.existingSecret` / `.existingSecretKey` | `""` / `password` | Your Valkey password Secret (needed for Argo CD) |

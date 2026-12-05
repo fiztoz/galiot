@@ -22,14 +22,16 @@ import {
 import { linkStoreFromEnv } from '../src/server/links';
 import { BRANDING_LOGO_PATH, isAppApiPath, SERVER_MAX_REQUEST_BODY_BYTES } from '../src/server/protocol';
 import { injectPresets, presetsFromEnv } from '../src/server/presets';
-import { proxyListenConfig, publicOrigins } from '../src/server/proxy';
+import { proxyListenConfig } from '../src/server/proxy';
+import { SessionRateLimiter, sessionRateLimitFromEnv } from '../src/server/rateLimit';
 import { headersForPath } from '../src/server/securityHeaders';
 import { CompressedAssets, contentTypeFor, isCompressible, pickEncoding, resolveStaticPath } from '../src/server/static';
 import { proxyTargetPolicyFromEnv } from '../src/server/target';
 import { s3UpstreamFromEnv } from '../src/server/upstream';
 
-const { hostname, port, gate, open } = proxyListenConfig();
-const origins = publicOrigins(process.env);
+const { hostname, port, gate, open, origins } = proxyListenConfig();
+const sessionRateLimit = sessionRateLimitFromEnv();
+const sessionRateLimiter = sessionRateLimit > 0 ? new SessionRateLimiter(sessionRateLimit) : undefined;
 const targetPolicy = proxyTargetPolicyFromEnv();
 const forward = s3UpstreamFromEnv();
 // A bad GALIOT_REDIS_URL fails fast. An unreachable Redis does not: the app
@@ -79,7 +81,7 @@ const server = Bun.serve({
     const url = new URL(request.url);
     if (isAppApiPath(url.pathname)) {
       return handleAppRequest(request, {
-        expectedToken: gate, open, listenerPort: port, listenerHost: hostname, publicOrigins: origins, targetPolicy, forward, links,
+        expectedToken: gate, open, listenerPort: port, listenerHost: hostname, publicOrigins: origins, targetPolicy, forward, links, sessionRateLimiter,
       });
     }
 

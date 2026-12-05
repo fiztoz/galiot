@@ -21,6 +21,7 @@ import {
   S3_PROXY_TOKEN_HEADER,
   SERVER_MAX_REQUEST_BODY_BYTES,
 } from './protocol.ts';
+import { SessionRateLimiter } from './rateLimit.ts';
 import { SessionStore, SessionStoreCapacityError, type SessionView } from './sessions.ts';
 import {
   BlockedProxyTargetError,
@@ -54,6 +55,8 @@ export interface AppApiOptions {
   targetPolicy?: ProxyTargetPolicy;
   forward?: typeof forwardRequest;
   sessions?: SessionStore;
+  /** Limits how fast new sessions open. Unset means no limit. */
+  sessionRateLimiter?: SessionRateLimiter;
   /** Share and upload links. Memory by default; Redis to share them across replicas. */
   links?: LinkStore;
 }
@@ -110,6 +113,8 @@ function authorized(request: Request, expected: string | null): boolean {
   return tokenMatches(presentedToken(request), expected);
 }
 
+const FORWARDED_HEADERS = ['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-real-ip'] as const;
+
 /** Browser control calls without a gate must originate at this listener. */
 function trustedControlRequest(request: Request, options: AppApiOptions): boolean {
   if (options.expectedToken) return authorized(request, options.expectedToken);
@@ -123,12 +128,17 @@ function trustedControlRequest(request: Request, options: AppApiOptions): boolea
   const origin = request.headers.get('origin');
   // A TLS-terminating proxy must preserve Host. Forwarded headers cannot add
   // an authority to this operator-configured list.
+  // Without a gate, a public origin counts only in explicit open mode: the
+  // operator then states that the reverse proxy authenticates every request.
   const publicMatch = options.publicOrigins?.some(allowed => {
     const external = new URL(allowed);
     return (external.host === url.host || external.host === host?.toLowerCase()) &&
       (origin === null || origin === allowed);
   });
-  if (publicMatch) return true;
+  if (options.open && publicMatch) return true;
+  // A request that a proxy forwarded did not necessarily start on this
+  // machine, so a loopback listener address is no proof of a local caller.
+  if (!options.publicOrigins?.length && FORWARDED_HEADERS.some(name => request.headers.has(name))) return false;
   const literal = isIP(url.hostname.replace(/^\[|\]$/g, '')) !== 0;
   const onListener = !options.listenerPort || options.listenerPort === Number(port);
   const knownHost = isLoopbackHost(url.hostname) ||
@@ -638,6 +648,7 @@ async function handleCall(
         // holds presigned URLs for this one object, not the session's keys.
         const key = grantKey(body.key);
         const expiresIn = shareSeconds(body.expiresIn);
+        if (!sessions.noteLinkCreated(sessionId)) return linkQuota();
         const token = await linksOf(options).create({
           kind: 'read',
           ...linkTarget(session, key),
@@ -650,6 +661,7 @@ async function handleCall(
         const key = grantKey(body.key);
         const expiresIn = shareSeconds(body.expiresIn);
         const maxBytes = Math.min(UPLOAD_CAP_MAX, Math.max(1, numberOr(body.maxBytes, UPLOAD_CAP_DEFAULT)));
+        if (!sessions.noteLinkCreated(sessionId)) return linkQuota();
         const token = await linksOf(options).create({
           kind: 'write',
           ...linkTarget(session, key),
@@ -710,6 +722,11 @@ async function handleCall(
     if (failed) return failed;
     throw err;
   }
+}
+
+/** Answer when one session has used its allowance of share and upload links. */
+function linkQuota(): Response {
+  return json({ ok: false, error: 'This session has created its limit of share and upload links. Open a new session to create more.', reason: 'capacity' }, 503);
 }
 
 function numberOr(value: unknown, fallback: number): number {
@@ -1120,6 +1137,12 @@ export async function handleAppRequest(request: Request, options: AppApiOptions)
       const built = sessionMaterial(await readJson(request), policyOf(options));
       if (!built.ok) return json({ ok: false, error: built.detail, reason: 'bad-target' }, 400);
       await resolveProxyAddresses(new URL(built.material.endpoint), options.lookup, policyOf(options));
+      const taken = options.sessionRateLimiter?.take();
+      if (taken && !taken.ok) {
+        const refused = json({ ok: false, error: 'Too many new sessions on this server right now. Try again in a minute.', reason: 'capacity' }, 429);
+        refused.headers.set('retry-after', String(taken.retryAfterSeconds));
+        return refused;
+      }
       const id = sessions.create(built.material);
       return json({ ok: true, result: { sessionId: id } }, 200);
     }
