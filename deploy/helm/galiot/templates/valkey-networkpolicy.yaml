@@ -1,4 +1,5 @@
-{{- if and .Values.networkPolicy.enabled (include "galiot.valkey" .) }}
+{{- $valkeyPolicy := ((.Values.linkStore.valkey | default dict).networkPolicy | default dict).enabled }}
+{{- if and (include "galiot.valkey" .) (or $valkeyPolicy .Values.networkPolicy.enabled) }}
 # Only Galiot pods of this release may reach Valkey. A process that can write
 # to the link store could add link records of its own.
 apiVersion: networking.k8s.io/v1

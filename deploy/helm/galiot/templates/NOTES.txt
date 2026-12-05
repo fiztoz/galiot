@@ -43,8 +43,8 @@ pins each browser to one pod, or requests will fail with "session expired".
 {{- end }}
 {{- if not (or .Values.gateway.enabled .Values.ingress.enabled) }}
 
-WARNING: neither gateway nor ingress is enabled. Whatever routes traffic to
-the Service must pin each browser to one pod.
+WARNING: neither gateway nor ingress is enabled. Browsers are pinned to a pod
+only by {{ if eq (.Values.service.sessionAffinity | default "") "ClientIP" }}service.sessionAffinity=ClientIP (by client address){{ else }}externalPinning=true (you said your own load balancer or route pins them){{ end }}.
 {{- end }}
 {{- else if $sharedLinks }}
 Pod replacements interrupt service and expire sessions. Share and upload links
@@ -75,8 +75,9 @@ The chart generated these Secrets and keeps them across upgrades:
    - {{ . }}
 {{- end }}
 If a GitOps tool renders this chart with `helm template` (Argo CD), create
-these Secrets yourself and set those values: the chart cannot read existing
-Secrets there and would change them on every render.
+these Secrets yourself and set those values, or tell Argo CD to ignore their
+/data: the chart cannot read existing Secrets there and would change them on
+every render. See the chart README, "GitOps (Argo CD)".
 {{- end }}
 
 1. Reach the app:

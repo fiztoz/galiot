@@ -1,4 +1,6 @@
-{{- if .Values.pdb.create }}
+{{- $create := .Values.pdb.create }}
+{{- $auto := and (kindIs "invalid" $create) (gt (int .Values.replicaCount) 1) }}
+{{- if or $auto (and (kindIs "bool" $create) $create) }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -9,6 +11,8 @@ spec:
   {{- $maxUnavailable := .Values.pdb.maxUnavailable }}
   {{- if and (not (kindIs "invalid" $maxUnavailable)) (ne (toString $maxUnavailable) "") }}
   maxUnavailable: {{ $maxUnavailable }}
+  {{- else if $auto }}
+  maxUnavailable: 1
   {{- else }}
   minAvailable: {{ .Values.pdb.minAvailable }}
   {{- end }}

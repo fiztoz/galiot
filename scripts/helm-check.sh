@@ -208,12 +208,40 @@ echo "== case 7: replicas edge values =="
 tpl --set gate.value="$GATE" --set replicaCount=0 > "$WORK/r0.yaml"
 assert_contains "$WORK/r0.yaml" 'replicas: 0' "can scale down for maintenance"
 assert_contains "$WORK/r0.yaml" '^    type: Recreate$' "zero replicas keep Recreate"
-tpl --set gate.value="$GATE" --set replicaCount=3 --set linkStore.valkey.enabled=true > "$WORK/r3.yaml"
+tpl --set gate.value="$GATE" --set replicaCount=3 --set linkStore.valkey.enabled=true --set externalPinning=true > "$WORK/r3.yaml"
 assert_contains "$WORK/r3.yaml" 'replicas: 3' "several replicas render"
 assert_contains "$WORK/r3.yaml" '^    type: RollingUpdate$' "several replicas upgrade without downtime"
 assert_absent  "$WORK/r3.yaml" '^    type: Recreate$' "no Recreate with several replicas"
 tpl -f "$WORK/ingress-values.yaml" --set replicaCount=2 --set ingress.stickySessions=true --set linkStore.valkey.enabled=true > "$WORK/ingress-sticky.yaml"
 assert_contains "$WORK/ingress-sticky.yaml" 'replicas: 2' "pinned ingress allows several replicas"
+tpl --set gate.value="$GATE" --set replicaCount=2 --set linkStore.valkey.enabled=true --set service.sessionAffinity=ClientIP \
+  --show-only templates/service.yaml > "$WORK/service-affinity.yaml"
+assert_contains "$WORK/service-affinity.yaml" 'sessionAffinity: ClientIP' "ClientIP affinity pins browsers at the Service"
+assert_contains "$WORK/service-affinity.yaml" 'timeoutSeconds: 10800' "ClientIP affinity keeps the three-hour default"
+tpl --set gate.value="$GATE" --set replicaCount=2 --set linkStore.valkey.enabled=true --set service.sessionAffinity=ClientIP > "$WORK/affinity-replicas.yaml"
+assert_contains "$WORK/affinity-replicas.yaml" 'replicas: 2' "ClientIP affinity allows several replicas"
+tpl --set gate.value="$GATE" --show-only templates/service.yaml > "$WORK/service-default.yaml"
+assert_absent  "$WORK/service-default.yaml" 'sessionAffinity' "no Service affinity by default"
+
+echo "== case 7b: PodDisruptionBudget and spreading follow replicaCount =="
+tpl --set gate.value="$GATE" --set replicaCount=2 --set linkStore.valkey.enabled=true --set externalPinning=true > "$WORK/pdb-auto.yaml"
+assert_contains "$WORK/pdb-auto.yaml" '^kind: PodDisruptionBudget' "several replicas get a PDB automatically"
+assert_contains "$WORK/pdb-auto.yaml" 'maxUnavailable: 1' "the automatic PDB allows one pod down"
+tpl --set gate.value="$GATE" --set replicaCount=2 --set linkStore.valkey.enabled=true --set externalPinning=true --set pdb.create=false > "$WORK/pdb-off.yaml"
+assert_absent  "$WORK/pdb-off.yaml" '^kind: PodDisruptionBudget' "pdb.create=false renders no PDB with several replicas"
+tpl --set gate.value="$GATE" --set replicaCount=2 --set linkStore.valkey.enabled=true --set externalPinning=true \
+  --show-only templates/deployment.yaml > "$WORK/spread-auto.yaml"
+assert_contains "$WORK/spread-auto.yaml" 'topologySpreadConstraints:' "several replicas spread by default"
+assert_contains "$WORK/spread-auto.yaml" 'topologyKey: kubernetes.io/hostname' "spreading is per node"
+assert_contains "$WORK/spread-auto.yaml" 'whenUnsatisfiable: ScheduleAnyway' "spreading is soft"
+tpl --set gate.value="$GATE" --set replicaCount=2 --set linkStore.valkey.enabled=true --set externalPinning=true \
+  --set-json 'topologySpreadConstraints=[]' --show-only templates/deployment.yaml > "$WORK/spread-off.yaml"
+assert_absent  "$WORK/spread-off.yaml" 'topologySpreadConstraints' "an empty list turns spreading off"
+tpl --set gate.value="$GATE" --show-only templates/deployment.yaml > "$WORK/spread-one.yaml"
+assert_absent  "$WORK/spread-one.yaml" 'topologySpreadConstraints' "one replica needs no spreading"
+tpl --set gate.value="$GATE" --set-json 'topologySpreadConstraints=[{"maxSkew":2,"topologyKey":"topology.kubernetes.io/zone","whenUnsatisfiable":"DoNotSchedule"}]' \
+  --show-only templates/deployment.yaml > "$WORK/spread-custom.yaml"
+assert_contains "$WORK/spread-custom.yaml" 'topology.kubernetes.io/zone' "operator constraints render as given"
 
 echo "== case 8: custom port + digest pin =="
 tpl --set gate.value="$GATE" --set service.port=9000 > "$WORK/port.yaml"
@@ -332,7 +360,7 @@ assert_absent  "$WORK/gateway-envoy-single.yaml" 'BackendTrafficPolicy' "one rep
 
 echo "== case 13: share links in Redis =="
 assert_absent  "$WORK/default.yaml" 'name: GALIOT_REDIS_URL' "links stay in memory by default"
-tpl --set gate.value="$GATE" --set replicaCount=2 --set linkStore.redis.existingSecret=galiot-redis > "$WORK/redis.yaml"
+tpl --set gate.value="$GATE" --set replicaCount=2 --set externalPinning=true --set linkStore.redis.existingSecret=galiot-redis > "$WORK/redis.yaml"
 assert_contains "$WORK/redis.yaml" 'name: GALIOT_REDIS_URL' "Redis URL env renders"
 assert_contains "$WORK/redis.yaml" 'name: galiot-redis' "Redis URL comes from the operator's Secret"
 assert_contains "$WORK/redis.yaml" 'key: url' "Redis Secret key defaults to url"
@@ -353,7 +381,7 @@ assert_contains "$WORK/link-key-existing.yaml" 'key: secret$' "custom link key S
 
 echo "== case 14: Valkey run by the chart =="
 assert_absent  "$WORK/default.yaml" 'valkey' "no Valkey by default"
-tpl --set gate.value="$GATE" --set replicaCount=2 --set linkStore.valkey.enabled=true > "$WORK/valkey.yaml"
+tpl --set gate.value="$GATE" --set replicaCount=2 --set linkStore.valkey.enabled=true --set externalPinning=true > "$WORK/valkey.yaml"
 assert_contains "$WORK/valkey.yaml" '^kind: StatefulSet' "Valkey StatefulSet renders"
 assert_contains "$WORK/valkey.yaml" '^  replicas: 1$' "exactly one Valkey pod"
 assert_contains "$WORK/valkey.yaml" 'image: "valkey/valkey:[0-9.]*-alpine@sha256:[0-9a-f]\{64\}"' "Valkey image is digest-pinned"
@@ -370,6 +398,25 @@ assert_contains "$WORK/valkey.yaml" 'readOnlyRootFilesystem: true' "Valkey root 
 assert_contains "$WORK/valkey.yaml" 'name: GALIOT_LINK_KEY' "Galiot gets the link key with Valkey"
 tpl --set gate.value="$GATE" --set linkStore.valkey.enabled=true --show-only templates/valkey-statefulset.yaml > "$WORK/valkey-pod.yaml"
 assert_absent  "$WORK/valkey-pod.yaml" 'link-key' "the Valkey pod never reads the link key"
+assert_contains "$WORK/valkey-pod.yaml" 'readOnlyRootFilesystem: true' "the Valkey pod root filesystem is read-only"
+assert_contains "$WORK/valkey-pod.yaml" 'runAsNonRoot: true' "the Valkey pod runs as non-root"
+assert_contains "$WORK/valkey-pod.yaml" 'automountServiceAccountToken: false' "the Valkey pod mounts no ServiceAccount token"
+assert_contains "$WORK/valkey-pod.yaml" 'memory: 256Mi' "the Valkey pod has a memory limit"
+assert_absent  "$WORK/valkey-pod.yaml" ' -a ' "the Valkey probes keep the password off the command line"
+assert_contains "$WORK/valkey-pod.yaml" 'name: VALKEYCLI_AUTH' "valkey-cli reads the password from its environment"
+[[ "$(grep -c 'valkey-cli ping' "$WORK/valkey-pod.yaml")" == 2 ]] || { echo "FAIL: readiness and liveness should both run valkey-cli ping"; exit 1; }
+ok "readiness and liveness both exec valkey-cli ping"
+assert_absent  "$WORK/valkey-pod.yaml" 'tcpSocket' "Valkey liveness no longer needs network admission"
+tpl --set gate.value="$GATE" --set linkStore.valkey.enabled=true > "$WORK/valkey-isolated.yaml"
+[[ "$(grep -c '^kind: NetworkPolicy' "$WORK/valkey-isolated.yaml")" == 1 ]] || { echo "FAIL: Valkey should get a NetworkPolicy without networkPolicy.enabled"; exit 1; }
+ok "Valkey is isolated by default even with networkPolicy.enabled off"
+tpl --set gate.value="$GATE" --set linkStore.valkey.enabled=true --set linkStore.valkey.networkPolicy.enabled=false > "$WORK/valkey-open.yaml"
+assert_absent  "$WORK/valkey-open.yaml" '^kind: NetworkPolicy' "linkStore.valkey.networkPolicy.enabled=false turns the Valkey policy off"
+tpl --set gate.value="$GATE" --set linkStore.valkey.enabled=true --show-only templates/valkey-networkpolicy.yaml > "$WORK/valkey-policy.yaml"
+assert_contains "$WORK/valkey-policy.yaml" '^kind: NetworkPolicy' "the Valkey policy renders on its own"
+assert_contains "$WORK/valkey-policy.yaml" '^      app.kubernetes.io/name: galiot-valkey$' "the Valkey policy selects the Valkey pod"
+assert_contains "$WORK/valkey-policy.yaml" '^              app.kubernetes.io/name: galiot$' "only Galiot pods may reach Valkey"
+assert_contains "$WORK/valkey-policy.yaml" 'port: 6379' "the Valkey policy opens only the Valkey port"
 tpl --set gate.value="$GATE" --set linkStore.valkey.enabled=true --set linkStore.valkey.persistence.enabled=true \
   --set linkStore.valkey.persistence.size=5Gi --set linkStore.valkey.persistence.storageClass=fast \
   --show-only templates/valkey-statefulset.yaml > "$WORK/valkey-pvc.yaml"
@@ -382,7 +429,7 @@ tpl --set gate.value="$GATE" --set linkStore.valkey.enabled=true \
   --set linkStore.valkey.auth.existingSecret=my-valkey --set linkStore.valkey.auth.existingSecretKey=pw > "$WORK/valkey-existing.yaml"
 [[ "$(grep -c '^kind: Secret' "$WORK/valkey-existing.yaml")" == 2 ]] || { echo "FAIL: existingSecret should leave only the gate and link key Secrets"; exit 1; }
 ok "existingSecret leaves only the gate and link key Secrets"
-[[ "$(grep -c 'name: my-valkey' "$WORK/valkey-existing.yaml")" == 2 ]] || { echo "FAIL: Valkey and Galiot must both read my-valkey"; exit 1; }
+[[ "$(grep -c 'name: my-valkey' "$WORK/valkey-existing.yaml")" == 3 ]] || { echo "FAIL: Valkey and Galiot must both read my-valkey"; exit 1; }
 ok "Valkey and Galiot both read the operator's password Secret"
 assert_contains "$WORK/valkey-existing.yaml" 'key: pw' "custom password key renders"
 tpl --set gate.value="$GATE" --set linkStore.valkey.enabled=true --set networkPolicy.enabled=true \
@@ -394,6 +441,18 @@ assert_contains "$WORK/valkey-netpol.yaml" 'port: 6379' "Galiot may reach Valkey
 tpl --set gate.value="$GATE" --set linkStore.valkey.enabled=true --set networkPolicy.enabled=true \
   --show-only templates/networkpolicy.yaml > "$WORK/valkey-netpol-open.yaml"
 assert_absent  "$WORK/valkey-netpol-open.yaml" '- Egress' "unmanaged egress stays unmanaged with Valkey"
+
+echo "== case 15: generated Secrets are new on every render =="
+# A known limit of Helm's lookup: under `helm template` (Argo CD) it finds no
+# live Secret, so the generated password changes on each render. This
+# documents the hazard the README's GitOps section works around. Hashes only;
+# the values are never printed.
+tpl --set gate.value="$GATE" --set linkStore.valkey.enabled=true --show-only templates/valkey-secret.yaml | sha256sum > "$WORK/valkey-secret-1.sha"
+tpl --set gate.value="$GATE" --set linkStore.valkey.enabled=true --show-only templates/valkey-secret.yaml | sha256sum > "$WORK/valkey-secret-2.sha"
+if cmp -s "$WORK/valkey-secret-1.sha" "$WORK/valkey-secret-2.sha"; then
+  echo "FAIL: the generated Valkey Secret did not change between renders (lookup limit gone? update the GitOps docs)"; exit 1
+fi
+ok "generated Valkey Secret changes on every helm template render"
 
 echo "== negative renders (must fail) =="
 assert_render_fails "no gate configured"
@@ -451,6 +510,10 @@ assert_render_fails "extraSpec overriding the load balancer" -f "$WORK/gateway-l
   --set gateway.sessionPersistence.provider=envoyGateway --set gateway.sessionPersistence.envoyGateway.extraSpec.loadBalancer.type=RoundRobin
 assert_render_fails "empty sessionName while pinning" -f "$WORK/gateway-local-values.yaml" --set replicaCount=2 --set linkStore.valkey.enabled=true --set gateway.sessionPersistence.sessionName=""
 assert_render_fails "empty Redis Secret key" --set gate.value="$GATE" --set linkStore.redis.existingSecret=galiot-redis --set linkStore.redis.existingSecretKey=""
+assert_render_fails "string pdb.create" --set gate.value="$GATE" --set-string pdb.create=true
+assert_render_fails "several replicas with nothing pinning browsers" --set gate.value="$GATE" --set replicaCount=2 --set linkStore.valkey.enabled=true
+assert_render_fails "invalid service.sessionAffinity" --set gate.value="$GATE" --set service.sessionAffinity=Sticky
+assert_render_fails "string externalPinning" --set gate.value="$GATE" --set-string externalPinning=true
 assert_render_fails "several replicas without a link store" --set gate.value="$GATE" --set replicaCount=2
 assert_render_fails "both link stores" --set gate.value="$GATE" --set linkStore.valkey.enabled=true --set linkStore.redis.existingSecret=galiot-redis
 assert_render_fails "string linkStore.valkey.enabled" --set gate.value="$GATE" --set-string linkStore.valkey.enabled=true
@@ -467,7 +530,7 @@ assert_render_fails "Valkey persistence without a size" --set gate.value="$GATE"
 KUBECONFORM="${KUBECONFORM:-$(command -v kubeconform || true)}"
 if [[ -n "$KUBECONFORM" ]]; then
   echo "== kubeconform schema validation =="
-  for f in default hook-mirror existing ingress netpol netpol-legacy netpol-empty netpol-scoped pdb pdb2 open origins origins-wildcard origins-override origins-from r0 r3 ingress-sticky redis redis-key link-key-existing valkey valkey-pvc valkey-existing valkey-netpol port digest branded branded-existing preset; do
+  for f in default hook-mirror existing ingress netpol netpol-legacy netpol-empty netpol-scoped pdb pdb2 open origins origins-wildcard origins-override origins-from r0 r3 ingress-sticky redis redis-key link-key-existing valkey valkey-pvc valkey-existing valkey-netpol valkey-isolated valkey-open valkey-policy service-affinity service-default affinity-replicas pdb-auto pdb-off spread-auto spread-off spread-one spread-custom port digest branded branded-existing preset; do
     "$KUBECONFORM" -strict -summary -kubernetes-version 1.31.0 "$WORK/$f.yaml"
   done
   # Gateway API and Envoy Gateway kinds are CRDs: validate against the

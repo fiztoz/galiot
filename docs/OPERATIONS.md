@@ -237,8 +237,10 @@ boolean for `gate.open`. Leave it at `false` when using a token.
   that opened them. That field needs the experimental-channel CRDs; with the
   standard channel and Envoy Gateway, set
   `gateway.sessionPersistence.provider: envoyGateway`. With an Ingress, you add the controller's affinity
-  annotations and set `ingress.stickySessions`. Rollouts then use
-  `RollingUpdate`. See the chart README, "Two or more replicas".
+  annotations and set `ingress.stickySessions`. With neither an Ingress nor a
+  gateway, set `service.sessionAffinity: ClientIP` (the Service pins by client
+  address) or `externalPinning: true` (your own load balancer pins browsers).
+  Rollouts then use `RollingUpdate`. See the chart README, "Two or more replicas".
 - **Allow DNS and the S3 endpoint** (§2). Enabling `networkPolicy.enabled`
   creates an ingress-only policy by default. Upgrading removes the old chart's
   allow-all egress rule. Check existing cluster policies for DNS and S3 access.
