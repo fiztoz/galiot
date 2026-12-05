@@ -529,10 +529,9 @@ through this policy. Other matching policies can still allow traffic.
 ## Image
 
 The chart deploys `ghcr.io/fiztoz/galiot`, which `release.yml` publishes for
-`linux/amd64` and `linux/arm64`, so the pods schedule on arm64 nodes. Images
-published before multi-arch releases began, including 0.6.3, the appVersion at
-the time of writing, are single-platform (amd64): on arm64 nodes use a release
-whose `docker buildx imagetools inspect` output lists `linux/arm64`.
+`linux/amd64` and `linux/arm64`, so the pods schedule on arm64 nodes. 0.7.0 is
+the first multi-arch release: images for 0.6.3 and earlier are single-platform
+(amd64) and do not run on arm64 nodes.
 
 By default the chart deploys the image by digest, not by tag. A tag can be
 pushed again, so nodes could run different builds under one tag; a digest names
