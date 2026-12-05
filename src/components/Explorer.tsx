@@ -472,7 +472,8 @@ function FolderWorkspace({
     setDeleteSelection(null);
   }, []);
 
-  // A changed search invalidates selection even within the same folder.
+  // A changed search or filter invalidates selection even within the same folder,
+  // so the selection never contains rows the filters hide.
   useEffect(() => {
     setSelected(current => current.size ? new Set() : current);
     anchorKeyRef.current = null;
@@ -480,7 +481,7 @@ function FolderWorkspace({
     setLasso(null);
     closeDelete();
     setNotice(null);
-  }, [debouncedSearch, closeDelete]);
+  }, [objectFilters, closeDelete]);
 
   // A refresh replaces the loaded pages, including a refresh from another tab.
   // Drop implicit selection, but leave an already reviewed delete plan alone.
@@ -913,7 +914,7 @@ function FolderWorkspace({
       });
       anchorKeyRef.current = picked[picked.length - 1]?.key ?? null;
     },
-    [rows],
+    [rows, rowHeight],
   );
 
   const crumbs = useMemo(() => folderCrumbs(prefix).map(crumb => ({
@@ -1114,7 +1115,7 @@ function FolderWorkspace({
       {showLocal && !staleProfile && (
         <LocalPane
           onDownloadToLocal={(items, handle) => void handleDownloadToLocal(items, handle)}
-          onError={(message) => setError(message)}
+          onError={setError}
         />
       )}
 
