@@ -45,6 +45,7 @@ import {
   type FilterPanelState,
 } from './ExplorerFilterBar';
 import { formatBytes, formatDate } from '../lib/format';
+import { useExplorerSelection } from '../lib/useExplorerSelection';
 import { localFileExists, localFolder } from '../transfer/download';
 import { scheduleListingRefresh } from '../transfer/listingRefresh';
 import { PartialEnqueueError, transferManager } from '../transfer/manager';
@@ -168,13 +169,6 @@ const GRID_ROW_HEIGHT = 104;
 const GRID_MIN_CELL_WIDTH = 180;
 const GRID_MAX_COLUMNS = 6;
 
-interface LassoState {
-  left: number;
-  top: number;
-  width: number;
-  height: number;
-}
-
 export function Explorer(props: ExplorerProps) {
   const [localPrefix, setPrefix] = useState('');
   const prefix = props.routePrefix ?? localPrefix;
@@ -256,7 +250,6 @@ function FolderWorkspace({
   const [failedPage, setFailedPage] = useState<(ListingPosition & { message: string }) | null>(null);
   const nextRequestRef = useRef<{ page: ListingPosition; controller: AbortController } | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set());
   /** The dialog plans and confirms only this selection, with its original profile. */
   const [deleteSelection, setDeleteSelection] = useState<DeleteSnapshot | null>(null);
   const deletionRef = useRef<{ snapshot: DeleteSnapshot; plan?: DeletionPlan } | null>(null);
@@ -273,7 +266,6 @@ function FolderWorkspace({
   const pendingKeyApplies = useRef(0);
   const keyOverflow = useRef(false);
   const [containerWidth, setContainerWidth] = useState(0);
-  const [lasso, setLasso] = useState<LassoState | null>(null);
   const [draggingFiles, setDraggingFiles] = useState(false);
   const [editing, setEditing] = useState<ObjectRow | null>(reopenDraft?.file ?? null);
   const [carriedDraft, setCarriedDraft] = useState(reopenDraft);
@@ -302,9 +294,7 @@ function FolderWorkspace({
   });
   const rowHeight = density === 'compact' ? COMPACT_ROW_HEIGHT : ROW_HEIGHT;
 
-  const anchorKeyRef = useRef<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
-  const lassoOriginRef = useRef<{ x: number; y: number } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   const breadcrumbNavRef = useRef<HTMLElement>(null);
@@ -493,52 +483,6 @@ function FolderWorkspace({
   }, [profileId, bucket, prefix, objectFilters, profileRevision]);
   const liveRows = useLiveQuery<ObjectRow>(listSql.query, listSql.params);
   const rows = liveRows?.rows ?? [];
-  // Follow the same filtered SQL result and order as the table, not just
-  // mounted virtual rows. Do not fetch or sniff other objects for navigation.
-  const adjacentImages = useMemo(() => {
-    if (!editing) return null;
-    const index = rows.findIndex(row => row.key === editing.key);
-    if (index < 0) return null;
-    const find = (step: -1 | 1) => {
-      for (let i = index + step; i >= 0 && i < rows.length; i += step) {
-        const row = rows[i];
-        if (row && !row.is_dir && mediaKind(row.filename, row.content_type) === 'image') {
-          return () => {
-            setEditing(row);
-            setSelected(new Set([row.key]));
-            anchorKeyRef.current = row.key;
-          };
-        }
-      }
-      return undefined;
-    };
-    return { previous: find(-1), next: find(1) };
-  }, [rows, editing]);
-
-  // Recursive CTE roll-up for the single selected folder (roadmap 2.4).
-  // Resolved from the cache, not the filtered view, so hiding a folder with a
-  // filter does not drop its stats.
-  const selectedKey = selected.size === 1 ? ([...selected][0] ?? '') : '';
-  const selectedRowLive = useLiveQuery<{ is_dir: boolean }>(
-    `SELECT is_dir FROM objects_cache WHERE profile_id = $1 AND bucket = $2 AND key = $3`,
-    [profileId, bucket, selectedKey],
-  );
-  const singleDirKey = selectedRowLive?.rows[0]?.is_dir ? selectedKey : '';
-
-  const subtreeSql = useMemo<BuiltQuery>(
-    () =>
-      singleDirKey
-        ? buildSubtreeSizeQuery({ profileId, bucket, rootKey: singleDirKey })
-        : { query: 'SELECT 0::bigint AS total, 0::bigint AS file_count WHERE FALSE', params: [] },
-    [profileId, bucket, singleDirKey],
-  );
-  const subtreeLive = useLiveQuery<{ total: number | string; file_count: number | string }>(
-    subtreeSql.query,
-    subtreeSql.params,
-  );
-  const subtreeSize = singleDirKey ? Number(subtreeLive?.rows[0]?.total ?? 0) : null;
-  const subtreeFileCount = singleDirKey ? Number(subtreeLive?.rows[0]?.file_count ?? 0) : null;
-
   const gridColumns = Math.max(
     1,
     Math.min(GRID_MAX_COLUMNS, Math.floor(containerWidth / GRID_MIN_CELL_WIDTH) || 1),
@@ -563,55 +507,63 @@ function FolderWorkspace({
     setDeleteSelection(null);
   }, []);
 
-  // A changed search or filter invalidates selection even within the same folder,
-  // so the selection never contains rows the filters hide.
-  useEffect(() => {
-    setSelected(current => current.size ? new Set() : current);
-    anchorKeyRef.current = null;
-    lassoOriginRef.current = null;
-    setLasso(null);
+  const onFiltersChanged = useCallback(() => {
     closeDelete();
     setNotice(null);
-  }, [objectFilters, closeDelete]);
+  }, [closeDelete]);
+  const {
+    selected, setSelected, selectedRows, anchorKeyRef, lasso, activeOptionIndex,
+    handleRowClick, moveSelection, handleLassoStart, handleLassoMove, handleLassoEnd,
+  } = useExplorerSelection({
+    rows, rowHeight, viewMode, virtualizer, scrollRef, filters: objectFilters, onFiltersChanged,
+    listingGeneration: listingPage?.generation,
+  });
 
-  // A refresh replaces the loaded pages, including a refresh from another tab.
-  // Drop implicit selection, but leave an already reviewed delete plan alone.
-  useLayoutEffect(() => {
-    setSelected(current => current.size ? new Set() : current);
-    anchorKeyRef.current = null;
-    lassoOriginRef.current = null;
-    setLasso(null);
-  }, [listingPage?.generation]);
-
-  const handleRowClick = useCallback(
-    (event: React.MouseEvent, row: ObjectRow, index: number) => {
-      if (event.shiftKey && anchorKeyRef.current) {
-        const anchorIndex = rows.findIndex((r) => r.key === anchorKeyRef.current);
-        if (anchorIndex !== -1) {
-          const start = Math.min(anchorIndex, index);
-          const end = Math.max(anchorIndex, index);
-          setSelected(new Set(rows.slice(start, end + 1).map((r) => r.key)));
-          return;
+  // Follow the same filtered SQL result and order as the table, not just
+  // mounted virtual rows. Do not fetch or sniff other objects for navigation.
+  const adjacentImages = useMemo(() => {
+    if (!editing) return null;
+    const index = rows.findIndex(row => row.key === editing.key);
+    if (index < 0) return null;
+    const find = (step: -1 | 1) => {
+      for (let i = index + step; i >= 0 && i < rows.length; i += step) {
+        const row = rows[i];
+        if (row && !row.is_dir && mediaKind(row.filename, row.content_type) === 'image') {
+          return () => {
+            setEditing(row);
+            setSelected(new Set([row.key]));
+            anchorKeyRef.current = row.key;
+          };
         }
       }
+      return undefined;
+    };
+    return { previous: find(-1), next: find(1) };
+  }, [rows, editing, setSelected, anchorKeyRef]);
 
-      if (event.metaKey || event.ctrlKey) {
-        const next = new Set(selected);
-        if (next.has(row.key)) {
-          next.delete(row.key);
-        } else {
-          next.add(row.key);
-        }
-        anchorKeyRef.current = row.key;
-        setSelected(next);
-        return;
-      }
-
-      anchorKeyRef.current = row.key;
-      setSelected(new Set([row.key]));
-    },
-    [rows, selected],
+  // Recursive CTE roll-up for the single selected folder (roadmap 2.4).
+  // Resolved from the cache, not the filtered view, so hiding a folder with a
+  // filter does not drop its stats.
+  const selectedKey = selected.size === 1 ? ([...selected][0] ?? '') : '';
+  const selectedRowLive = useLiveQuery<{ is_dir: boolean }>(
+    `SELECT is_dir FROM objects_cache WHERE profile_id = $1 AND bucket = $2 AND key = $3`,
+    [profileId, bucket, selectedKey],
   );
+  const singleDirKey = selectedRowLive?.rows[0]?.is_dir ? selectedKey : '';
+
+  const subtreeSql = useMemo<BuiltQuery>(
+    () =>
+      singleDirKey
+        ? buildSubtreeSizeQuery({ profileId, bucket, rootKey: singleDirKey })
+        : { query: 'SELECT 0::bigint AS total, 0::bigint AS file_count WHERE FALSE', params: [] },
+    [profileId, bucket, singleDirKey],
+  );
+  const subtreeLive = useLiveQuery<{ total: number | string; file_count: number | string }>(
+    subtreeSql.query,
+    subtreeSql.params,
+  );
+  const subtreeSize = singleDirKey ? Number(subtreeLive?.rows[0]?.total ?? 0) : null;
+  const subtreeFileCount = singleDirKey ? Number(subtreeLive?.rows[0]?.file_count ?? 0) : null;
 
   const handleDownload = useCallback(
     async (targets: ObjectRow[]) => {
@@ -765,37 +717,6 @@ function FolderWorkspace({
         setLoadingPage(null);
       });
   }, [db, profile, prefix, loading, navigationPending, appendPage]);
-
-  /** Arrow-key selection over the visible rows; shift extends from the anchor. */
-  const moveSelection = useCallback(
-    (delta: number, extend: boolean) => {
-      if (rows.length === 0) return;
-      const current = [...selected].pop() ?? null;
-      const currentIdx = current ? rows.findIndex((row) => row.key === current) : -1;
-      const from = currentIdx === -1 ? (delta > 0 ? -1 : 0) : currentIdx;
-      const nextIdx = Math.min(rows.length - 1, Math.max(0, from + delta));
-      const nextKey = rows[nextIdx]?.key;
-      if (!nextKey) return;
-      if (extend) {
-        const anchor = anchorKeyRef.current ?? nextKey;
-        anchorKeyRef.current = anchor;
-        const anchorIdx = rows.findIndex((row) => row.key === anchor);
-        const [lo, hi] = anchorIdx <= nextIdx ? [anchorIdx, nextIdx] : [nextIdx, anchorIdx];
-        setSelected(new Set(rows.slice(lo, hi + 1).map((row) => row.key)));
-      } else {
-        anchorKeyRef.current = nextKey;
-        setSelected(new Set([nextKey]));
-      }
-      if (viewMode === 'list') virtualizer.scrollToIndex(nextIdx, { align: 'auto' });
-    },
-    [rows, selected, viewMode, virtualizer],
-  );
-
-  /** The most recently selected row, which arrow keys move from. */
-  const activeOptionIndex = useMemo(() => {
-    const last = [...selected].at(-1);
-    return last === undefined ? -1 : rows.findIndex((row) => row.key === last);
-  }, [rows, selected]);
 
   const dialogOpen = paletteOpen || action !== null || details !== null || sharing !== null || bucketSearch !== null || editing !== null ||
     deleteSelection !== null || replacePrompt !== null || shortcutsOpen;
@@ -981,7 +902,7 @@ function FolderWorkspace({
     } finally {
       if (mounted.current) setBusyAction(null);
     }
-  }, [db, deleteSelection, assertCurrentProfile, assertNotLocked, closeDelete, report]);
+  }, [db, deleteSelection, assertCurrentProfile, assertNotLocked, closeDelete, report, setSelected, anchorKeyRef]);
 
   const handleCopyUri = useCallback(async () => {
     const uriList = [...selected].map((key) => `s3://${bucket}/${key}`).join('\n');
@@ -1013,65 +934,6 @@ function FolderWorkspace({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [db, profileId, bucket, endpoint, region, pathStyle, singleDirKey]);
 
-  // Lasso selection (list view): drag on empty space to rubber-band rows.
-  const handleLassoStart = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
-    if (event.button !== 0 || viewMode !== 'list') return;
-    if (event.target !== event.currentTarget) return;
-    event.preventDefault();
-    lassoOriginRef.current = { x: event.clientX, y: event.clientY };
-    setLasso({ left: 0, top: 0, width: 0, height: 0 });
-  }, [viewMode]);
-
-  const handleLassoMove = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
-    const origin = lassoOriginRef.current;
-    const el = scrollRef.current;
-    if (!origin || !el) return;
-
-    const rect = el.getBoundingClientRect();
-    const left = Math.min(origin.x, event.clientX) - rect.left;
-    const top = Math.min(origin.y, event.clientY) - rect.top + el.scrollTop;
-
-    setLasso({
-      left,
-      top,
-      width: Math.abs(event.clientX - origin.x),
-      height: Math.abs(event.clientY - origin.y),
-    });
-  }, []);
-
-  const handleLassoEnd = useCallback(
-    (event: React.MouseEvent<HTMLDivElement>) => {
-      const origin = lassoOriginRef.current;
-      const el = scrollRef.current;
-      lassoOriginRef.current = null;
-      setLasso(null);
-      if (!origin || !el) return;
-
-      const rect = el.getBoundingClientRect();
-      const top = Math.min(origin.y, event.clientY) - rect.top + el.scrollTop;
-      const bottom = Math.max(origin.y, event.clientY) - rect.top + el.scrollTop;
-      if (bottom <= top) return;
-
-      const first = Math.max(0, Math.floor(top / rowHeight));
-      const last = Math.min(rows.length - 1, Math.ceil(bottom / rowHeight) - 1);
-      if (last < first) return;
-
-      const picked = rows.slice(first, last + 1);
-      if (picked.length === 0) return;
-
-      setSelected((current) => {
-        if (!(event.metaKey || event.ctrlKey)) {
-          return new Set(picked.map((r) => r.key));
-        }
-        const next = new Set(current);
-        for (const row of picked) next.add(row.key);
-        return next;
-      });
-      anchorKeyRef.current = picked[picked.length - 1]?.key ?? null;
-    },
-    [rows, rowHeight],
-  );
-
   const crumbs = useMemo(() => folderCrumbs(prefix).map(crumb => ({
     ...crumb, href: folderHref(profileId, crumb.path, pathname),
   })), [prefix, profileId, pathname]);
@@ -1086,7 +948,6 @@ function FolderWorkspace({
     () => rows.reduce((sum, r) => (r.is_dir ? sum : sum + r.size), 0),
     [rows],
   );
-  const selectedRows = useMemo(() => rows.filter((r) => selected.has(r.key)), [rows, selected]);
 
   const paletteCommands = useMemo<PaletteCommand[]>(() => {
     const download: PaletteCommand = {
