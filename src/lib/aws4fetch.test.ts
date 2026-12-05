@@ -92,3 +92,46 @@ describe('signer canonical path', () => {
     expect(encodeKey('folder/名前 file.txt')).toBe('folder/%E5%90%8D%E5%89%8D%20file.txt');
   });
 });
+
+describe('signing key cache', () => {
+  const options = {
+    accessKeyId: 'AKIATESTKEY000000',
+    secretAccessKey: 'secret',
+    region: 'us-east-1',
+    service: 's3',
+  };
+  const url = 'https://s3.example.com/b/object.txt';
+  const sign = (client: AwsClient, datetime: string) =>
+    client.sign(url, { method: 'GET', aws: { datetime } }).then(request => request.headers.get('authorization'));
+
+  test('a cached signature equals an uncached one for the same datetime', async () => {
+    const cache = new Map<string, CryptoKey>();
+    const cached = new AwsClient({ ...options, signingKeyCache: cache });
+    const plain = new AwsClient(options);
+    const first = await sign(cached, '20260101T000000Z');
+    const second = await sign(cached, '20260101T000000Z');
+    expect(first).toBe(await sign(plain, '20260101T000000Z'));
+    expect(second).toBe(first);
+    expect(cache.size).toBe(1);
+  });
+
+  test('a different date derives a new entry, and the cache stays bounded', async () => {
+    const cache = new Map<string, CryptoKey>();
+    const cached = new AwsClient({ ...options, signingKeyCache: cache });
+    const plain = new AwsClient(options);
+    await sign(cached, '20260101T000000Z');
+    expect(await sign(cached, '20260102T000000Z')).toBe(await sign(plain, '20260102T000000Z'));
+    expect([...cache.keys()]).toEqual(['20260101/us-east-1/s3', '20260102/us-east-1/s3']);
+    for (const day of ['03', '04', '05', '06']) await sign(cached, `202601${day}T000000Z`);
+    expect(cache.size).toBe(4);
+    expect(cache.has('20260101/us-east-1/s3')).toBe(false);
+  });
+
+  test('the cached key cannot be exported', async () => {
+    const cache = new Map<string, CryptoKey>();
+    await sign(new AwsClient({ ...options, signingKeyCache: cache }), '20260101T000000Z');
+    const key = [...cache.values()][0]!;
+    expect(key.extractable).toBe(false);
+    await expect(crypto.subtle.exportKey('raw', key)).rejects.toThrow();
+  });
+});

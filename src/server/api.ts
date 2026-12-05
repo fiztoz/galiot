@@ -2,6 +2,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
 import { relayObjectResponse as relay } from './objectResponse.ts';
 import { readBoundedText } from '../lib/boundedBody.ts';
+import { mapLimit } from '../lib/mapLimit.ts';
 import { assertConnectionEndpoint } from '../s3/endpoint.ts';
 import { AwsClient } from '../lib/aws4fetch.ts';
 import { MAX_CUSTOM_HEADER_BYTES, MAX_CUSTOM_HEADERS, parseStoredHeaders } from '../s3/customHeaders.ts';
@@ -37,6 +38,12 @@ const JSON_LIMIT = 1_000_000;
 /** AWS CopyObject limit; above it the copy must go through UploadPartCopy. */
 const COPY_SINGLE_LIMIT = 5 * 1024 ** 3;
 const COPY_PART_SIZE = 512 * 1024 ** 2;
+/** Concurrent UploadPartCopy calls for one object. */
+const COPY_PART_CONCURRENCY = 4;
+/** Concurrent destination existence checks before a folder copy writes anything. */
+const TREE_PREFLIGHT_CONCURRENCY = 8;
+/** Concurrent objects copied by one folder copy. */
+const TREE_COPY_CONCURRENCY = 4;
 const MAX_TREE_ENTRIES = 10_000;
 const SHARE_MIN_SECONDS = 60;
 const SHARE_MAX_SECONDS = 7 * 24 * 3600;
@@ -447,6 +454,7 @@ function signer(session: SessionView): AwsClient {
     sessionToken: session.sessionToken,
     region: session.region,
     service: 's3',
+    signingKeyCache: session.signingKeys,
   });
 }
 
@@ -891,12 +899,16 @@ async function multipartCopy(
   const parts: PartInfo[] = [];
   try {
     const partSize = Math.max(COPY_PART_SIZE, Math.ceil(meta.contentLength / 10000));
+    const ranges: { partNumber: number; start: number; end: number }[] = [];
     for (let start = 0; start < meta.contentLength; start += partSize) {
-      const end = Math.min(start + partSize, meta.contentLength) - 1;
-      const partNumber = parts.length + 1;
+      ranges.push({ partNumber: ranges.length + 1, start, end: Math.min(start + partSize, meta.contentLength) - 1 });
+    }
+    await mapLimit(ranges, COPY_PART_CONCURRENCY, async ({ partNumber, start, end }) => {
       const partTag = await s3.copyPart(source.key, destKey, uploadId, partNumber, start, end, source.eTag, source.versionId);
       parts.push({ PartNumber: partNumber, ETag: partTag });
-    }
+    });
+    // Parts finish in any order; S3 requires the completion list in part order.
+    parts.sort((a, b) => a.PartNumber - b.PartNumber);
     await s3.completeMultipartUpload(destKey, uploadId, parts, ifNoneMatch);
   } catch (error) {
     // Best effort, on a client that an aborted request or closed session cannot
@@ -936,32 +948,40 @@ async function copyTree(
     s3.objectUrl(destination);
     return { key, destination };
   });
-  const copied = [];
   // Catch existing collisions across the folder before creating any copies.
   // The condition on each final write also covers changes after these reads.
+  // The first existing destination stops the checks that have not started.
   if (folder) {
-    for (const { destination } of mapping) {
+    await mapLimit(mapping, TREE_PREFLIGHT_CONCURRENCY, async ({ destination }) => {
       try {
         await s3.headObject(destination);
       } catch (error) {
-        if (error instanceof S3RequestError && error.status === 404) continue;
+        if (error instanceof S3RequestError && error.status === 404) return;
         throw error;
       }
       throw new S3RequestError('CopyObject', 409, 'DestinationExists', `"${destination}" already exists. Choose a different destination.`);
-    }
+    });
   }
-  for (const { key, destination } of mapping) {
-    try {
-      copied.push(await copyOne(s3, cleanup, key, destination, moving));
-    } catch (error) {
-      if (error instanceof S3RequestError && (error.status === 409 || error.status === 412 ||
-          error.code === 'PreconditionFailed' || error.code === 'ConditionalRequestConflict')) {
-        throw new S3RequestError(error.operation, 409, error.code,
-          `Copy to "${destination}" stopped because the destination exists or a revision changed. ` +
-          `Copied ${copied.length} of ${mapping.length}. All sources were retained. Refresh and choose an unused destination.`);
+  const copied: Awaited<ReturnType<typeof copyOne>>[] = [];
+  let failedDestination: string | undefined;
+  try {
+    await mapLimit(mapping, TREE_COPY_CONCURRENCY, async ({ key, destination }) => {
+      try {
+        copied.push(await copyOne(s3, cleanup, key, destination, moving));
+      } catch (error) {
+        failedDestination ??= destination;
+        throw error;
       }
-      throw error;
+    });
+  } catch (error) {
+    // Copies in flight when the first failure arrived have settled by now, so the count is final.
+    if (error instanceof S3RequestError && (error.status === 409 || error.status === 412 ||
+        error.code === 'PreconditionFailed' || error.code === 'ConditionalRequestConflict')) {
+      throw new S3RequestError(error.operation, 409, error.code,
+        `Copy to "${failedDestination}" stopped because the destination exists or a revision changed. ` +
+        `Copied ${copied.length} of ${mapping.length}. All sources were retained. Refresh and choose an unused destination.`);
     }
+    throw error;
   }
   return copied;
 }

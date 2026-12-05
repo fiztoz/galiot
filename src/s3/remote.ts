@@ -4,6 +4,7 @@ import { isStrongETag } from './clientHeaders';
 import { S3_ACCESS_TOKEN_HEADER, S3_PROXY_TOKEN_HEADER } from '../server/protocol';
 import { BRAND } from '../branding';
 import { ServerCapacityError } from './admission';
+import { mapLimit } from '../lib/mapLimit';
 
 /**
  * Browser-side client for the self-hosted S3 API.
@@ -279,17 +280,30 @@ export class RemoteS3 {
   async deleteObjects(keys: string[]): Promise<DeleteResult> {
     const result: DeleteResult = { deleted: [], errors: [] };
     // Even fully JSON-escaped 1024-byte keys fit the 1 MB control-request limit.
-    for (let i = 0; i < keys.length; i += 128) {
-      try {
-        const reply = await this.call<DeleteResult>('delete', { keys: keys.slice(i, i + 128) });
+    const batches: string[][] = [];
+    for (let i = 0; i < keys.length; i += 128) batches.push(keys.slice(i, i + 128));
+    const replies: (DeleteResult | undefined)[] = new Array(batches.length);
+    let failure: unknown;
+    try {
+      await mapLimit(batches, 4, async (batch, index) => {
+        replies[index] = await this.call<DeleteResult>('delete', { keys: batch });
+      });
+    } catch (error) {
+      // The first failure starts no further batch. Batches already running settle first.
+      failure = error;
+    }
+    // Merge in batch order. A batch that has no reply failed or never started: its keys, and
+    // only its keys, are unconfirmed.
+    batches.forEach((batch, index) => {
+      const reply = replies[index];
+      if (reply) {
         result.deleted.push(...reply.deleted);
         result.errors.push(...reply.errors);
-      } catch (error) {
-        for (const key of keys.slice(i)) result.errors.push({ key, code: 'UnconfirmedDelete',
-          message: error instanceof Error ? error.message : String(error) });
-        break;
+        return;
       }
-    }
+      for (const key of batch) result.errors.push({ key, code: 'UnconfirmedDelete',
+        message: failure instanceof Error ? failure.message : String(failure) });
+    });
     return result;
   }
 

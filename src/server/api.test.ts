@@ -57,6 +57,27 @@ function scripted(responses: ScriptedResponse[]) {
   return { calls, forward };
 }
 
+/**
+ * Records every upstream call and answers by `METHOD /path`, whatever order requests
+ * arrive in. For operations that run several requests at once, where a FIFO script
+ * would hand replies to the wrong request. An unmatched request gets a 501.
+ */
+function routed(routes: Record<string, ScriptedResponse>) {
+  const calls: { method: string; path: string; headers: Record<string, string> }[] = [];
+  const forward = async (
+    url: URL,
+    _addresses: readonly ProxyAddress[],
+    request: Request,
+    headers: Headers,
+  ): Promise<Response> => {
+    calls.push({ method: request.method, path: url.pathname, headers: Object.fromEntries(headers) });
+    const route = routes[`${request.method} ${url.pathname}`];
+    if (!route) return new Response('unrouted', { status: 501 });
+    return new Response(route.body ?? '', { status: route.status ?? 200, headers: route.headers });
+  };
+  return { calls, forward };
+}
+
 function callRequest(sessionId: string, body: Record<string, unknown>): Request {
   return new Request(`http://127.0.0.1/api/s3/sessions/${sessionId}/call`, {
     method: 'POST',
@@ -525,14 +546,15 @@ describe('server-side file operations', () => {
 
   test('rename copies every key and reports that all sources were retained', async () => {
     const sessions = new SessionStore();
-    const { calls, forward } = scripted([
-      { body: LIST_TWO },
-      { status: 404 }, { status: 404 },
-      { headers: { 'content-length': '1', etag: '"source-x"' } },
-      { body: '<CopyObjectResult><ETag>"x"</ETag></CopyObjectResult>' },
-      { headers: { 'content-length': '2', etag: '"source-y"' } },
-      { body: '<CopyObjectResult><ETag>"y"</ETag></CopyObjectResult>' },
-    ]);
+    const { calls, forward } = routed({
+      'GET /archive/': { body: LIST_TWO },
+      'HEAD /archive/b/x.txt': { status: 404 },
+      'HEAD /archive/b/y.txt': { status: 404 },
+      'HEAD /archive/a/x.txt': { headers: { 'content-length': '1', etag: '"source-x"' } },
+      'HEAD /archive/a/y.txt': { headers: { 'content-length': '2', etag: '"source-y"' } },
+      'PUT /archive/b/x.txt': { body: '<CopyObjectResult><ETag>"x"</ETag></CopyObjectResult>' },
+      'PUT /archive/b/y.txt': { body: '<CopyObjectResult><ETag>"y"</ETag></CopyObjectResult>' },
+    });
     const options = { expectedToken: GATE, sessions, lookup: LOOKUP, forward };
     const created = await open(options);
     const sessionId = ((await created.json()) as { result: { sessionId: string } }).result.sessionId;
@@ -544,9 +566,24 @@ describe('server-side file operations', () => {
     expect(result.error).toContain('Copied 2 objects. All sources were retained');
     expect(result.error).toContain('Automatic deletion is unsafe');
     expect(result.result).toBeUndefined();
-    expect(calls.map((c) => c.method)).toEqual(['GET', 'HEAD', 'HEAD', 'HEAD', 'PUT', 'HEAD', 'PUT']);
-    expect(calls[4]?.headers).toMatchObject({ 'x-amz-copy-source': '/archive/a/x.txt', 'x-amz-copy-source-if-match': '"source-x"', 'if-none-match': '*' });
-    expect(calls[6]?.headers['x-amz-copy-source']).toBe('/archive/a/y.txt');
+    // Order across keys is not asserted: copies run concurrently. What is pinned is the
+    // listing first, the exact set of calls, and each destination checked before it is written.
+    expect(calls[0]).toMatchObject({ method: 'GET', path: '/archive/' });
+    expect(calls.map(c => `${c.method} ${c.path}`).sort()).toEqual([
+      'GET /archive/',
+      'HEAD /archive/a/x.txt', 'HEAD /archive/a/y.txt', 'HEAD /archive/b/x.txt', 'HEAD /archive/b/y.txt',
+      'PUT /archive/b/x.txt', 'PUT /archive/b/y.txt',
+    ]);
+    for (const name of ['x.txt', 'y.txt']) {
+      const preflight = calls.findIndex(c => c.method === 'HEAD' && c.path === `/archive/b/${name}`);
+      const write = calls.findIndex(c => c.method === 'PUT' && c.path === `/archive/b/${name}`);
+      expect(preflight).toBeGreaterThanOrEqual(0);
+      expect(preflight).toBeLessThan(write);
+    }
+    const put = (name: string) => calls.find(c => c.method === 'PUT' && c.path === `/archive/b/${name}`);
+    expect(put('x.txt')?.headers).toMatchObject({ 'x-amz-copy-source': '/archive/a/x.txt', 'x-amz-copy-source-if-match': '"source-x"', 'if-none-match': '*' });
+    expect(put('y.txt')?.headers['x-amz-copy-source']).toBe('/archive/a/y.txt');
+    expect(calls.some(c => c.method === 'DELETE')).toBe(false);
   });
 
   test.each(['copy', 'rename'])('%s stops before writing when a later folder member already exists', async op => {
@@ -558,17 +595,66 @@ describe('server-side file operations', () => {
     expect(calls.map(c => c.method)).toEqual(['GET', 'HEAD', 'HEAD']);
   });
 
+  test('a conflict on the third of ten objects starts no new copy and reports a truthful count', async () => {
+    const names = Array.from({ length: 10 }, (_, i) => `o${i}.txt`);
+    const listing = '<ListBucketResult><IsTruncated>false</IsTruncated>' +
+      names.map(n => `<Contents><Key>a/${n}</Key><Size>1</Size></Contents>`).join('') + '</ListBucketResult>';
+    const events: string[] = [];
+    const forward = async (url: URL, _addresses: readonly ProxyAddress[], request: Request): Promise<Response> => {
+      const name = url.pathname.split('/').pop() ?? '';
+      if (request.method === 'GET') return new Response(listing);
+      if (request.method === 'HEAD' && url.pathname.startsWith('/archive/b/')) return new Response(null, { status: 404 });
+      if (request.method === 'HEAD') {
+        events.push(`start ${name}`);
+        await new Promise(resolve => setTimeout(resolve, 2));
+        return new Response(null, { headers: { 'content-length': '1', etag: '"strong"' } });
+      }
+      if (name === 'o2.txt') {
+        events.push('failure observed');
+        return new Response('', { status: 412 });
+      }
+      // The other running copies stay busy past the failure, so no worker is free to start a fifth.
+      await new Promise(resolve => setTimeout(resolve, 40));
+      events.push(`done ${name}`);
+      return new Response('<CopyObjectResult><ETag>"x"</ETag></CopyObjectResult>');
+    };
+    const options = { expectedToken: GATE, sessions: new SessionStore(), lookup: LOOKUP, forward };
+    const { result } = await (await open(options)).json() as { result: { sessionId: string } };
+    const res = await handleAppRequest(callRequest(result.sessionId, { op: 'copy', sourceKey: 'a/', destKey: 'b/' }), options);
+    const failure = await res.json() as { ok: boolean; status: number; error: string };
+    expect(failure).toMatchObject({ ok: false, status: 409 });
+    expect(failure.error).toContain('Copy to "b/o2.txt" stopped');
+    expect(failure.error).toContain('All sources were retained');
+    const reported = Number(/Copied (\d+) of 10/.exec(failure.error)?.[1]);
+    expect(reported).toBeLessThanOrEqual(9);
+    // The count matches the copies that actually completed, including those running at the failure.
+    expect(reported).toBe(events.filter(e => e.startsWith('done ')).length);
+    // Nothing starts after the failure is observed, and the tail of the folder is never copied.
+    const failedAt = events.indexOf('failure observed');
+    expect(events.slice(failedAt).some(e => e.startsWith('start '))).toBe(false);
+    expect(events.filter(e => e.startsWith('start ')).length).toBeLessThan(10);
+  });
+
   test('a destination created after preflight stops a rename and all source keys survive', async () => {
-    const { calls, forward } = scripted([
-      { body: LIST_TWO }, { status: 404 }, { status: 404 },
-      { headers: { etag: '"first"' } }, { body: '<CopyObjectResult><ETag>"first"</ETag></CopyObjectResult>' },
-      { headers: { etag: '"second"' } }, { status: 412 },
-    ]);
+    const { calls, forward } = routed({
+      'GET /archive/': { body: LIST_TWO },
+      'HEAD /archive/b/x.txt': { status: 404 },
+      'HEAD /archive/b/y.txt': { status: 404 },
+      'HEAD /archive/a/x.txt': { headers: { etag: '"first"' } },
+      'HEAD /archive/a/y.txt': { headers: { etag: '"second"' } },
+      'PUT /archive/b/x.txt': { body: '<CopyObjectResult><ETag>"first"</ETag></CopyObjectResult>' },
+      'PUT /archive/b/y.txt': { status: 412 },
+    });
     const options = { expectedToken: GATE, sessions: new SessionStore(), lookup: LOOKUP, forward };
     const { result } = await (await open(options)).json() as { result: { sessionId: string } };
     const res = await handleAppRequest(callRequest(result.sessionId, { op: 'rename', sourceKey: 'a/', destKey: 'b/' }), options);
-    expect(await res.json()).toMatchObject({ ok: false, status: 409, error: expect.stringContaining('Copied 1 of 2') });
-    expect(calls.at(-1)?.headers['if-none-match']).toBe('*');
+    const failure = await res.json() as { ok: boolean; status: number; error: string };
+    expect(failure).toMatchObject({ ok: false, status: 409 });
+    expect(failure.error).toContain('Copy to "b/y.txt" stopped');
+    expect(failure.error).toContain('Copied 1 of 2');
+    expect(failure.error).toContain('All sources were retained');
+    expect(calls.filter(c => c.method === 'PUT').map(c => c.path).sort()).toEqual(['/archive/b/x.txt', '/archive/b/y.txt']);
+    expect(calls.filter(c => c.method === 'PUT').every(c => c.headers['if-none-match'] === '*')).toBe(true);
     expect(calls.some(c => c.method === 'DELETE')).toBe(false);
   });
 
