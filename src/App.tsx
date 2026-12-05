@@ -1,8 +1,12 @@
 import { useEffect, useState } from 'react';
 import { Sailboat, Lock, AlertTriangle } from 'lucide-react';
 import { PGliteProvider } from '@electric-sql/pglite-react';
-import { BuildMismatchError, initDb, isStorageConflictError, onBuildMismatch, type AppDB } from './db/client';
+import {
+  BuildMismatchError, initDb, isStorageConflictError, onBuildMismatch, onDatabaseUpgrade, requestStartFresh, type AppDB,
+} from './db/client';
+import { LegacyMigrationError } from './db/legacyMigration';
 import { BuildMismatchScreen } from './components/BuildMismatchScreen';
+import { DatabaseUpgradeFailedScreen, DatabaseUpgradeScreen } from './components/DatabaseUpgradeScreen';
 import { VaultGate } from './components/VaultGate';
 import { ConnectionsView } from './components/ConnectionsView';
 import { TransferDrawer } from './components/TransferDrawer';
@@ -140,6 +144,9 @@ export function App() {
 
   // Another tab holds the database, or a new leader runs another build.
   const [anotherTab, setAnotherTab] = useState(false);
+  // The database worker, in this tab or another, is copying the old database.
+  const [upgrading, setUpgrading] = useState(false);
+  const [upgradeFailure, setUpgradeFailure] = useState<LegacyMigrationError | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -148,24 +155,50 @@ export function App() {
     const stopWatching = onBuildMismatch(() => {
       if (!cancelled) setAnotherTab(true);
     });
+    // Every tab follows the upgrade, so all of them show the same screen.
+    const stopUpgradeWatch = onDatabaseUpgrade((event) => {
+      if (cancelled) return;
+      if (event.phase === 'migrating') setUpgrading(true);
+      else if (event.phase === 'done') setUpgrading(false);
+      else if (event.phase === 'failed') {
+        setUpgrading(false);
+        setUpgradeFailure(new LegacyMigrationError(event.reason, event.detail));
+      } else if (event.phase === 'reload') window.location.reload();
+    });
     initDb()
       .then((instance) => {
         if (!cancelled) setDb(instance);
       })
       .catch((err: unknown) => {
         if (cancelled) return;
-        if (err instanceof BuildMismatchError || isStorageConflictError(err)) setAnotherTab(true);
+        if (err instanceof LegacyMigrationError) {
+          setUpgrading(false);
+          setUpgradeFailure(err);
+        } else if (err instanceof BuildMismatchError || isStorageConflictError(err)) setAnotherTab(true);
         else setError(err instanceof Error ? err.message : String(err));
       });
 
     return () => {
       cancelled = true;
       stopWatching();
+      stopUpgradeWatch();
     };
   }, []);
 
   if (anotherTab) return <BuildMismatchScreen />;
+  if (upgradeFailure) {
+    // Another tab still holds the old database's OPFS handles: closing it is the fix.
+    if (isStorageConflictError(upgradeFailure.detail)) return <BuildMismatchScreen />;
+    return (
+      <DatabaseUpgradeFailedScreen
+        reason={upgradeFailure.reason}
+        detail={upgradeFailure.detail}
+        onStartFresh={requestStartFresh}
+      />
+    );
+  }
   if (error) return <FatalError message={error} />;
+  if (upgrading) return <DatabaseUpgradeScreen />;
   if (!db) return <Splash label={`Starting ${BRAND.name}…`} />;
 
   return (

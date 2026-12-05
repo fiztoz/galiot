@@ -1781,5 +1781,147 @@ Issue #31 step 6 closed the gap:
 
 ---
 
+## 46. Re-verification — PGlite 0.6 (PostgreSQL 19), the local data migration, and Safari storage (2026-12-05)
+
+Issues #72 and #27 (step 4). This corrects §4 and the §11 item 5 follow-up:
+the engine is now PostgreSQL 19, and the worker no longer picks OPFS-AHP on
+Safari.
+
+**Engine change.** `@electric-sql/pglite` goes from 0.5.17 to ^0.6.1 and
+`@electric-sql/pglite-react` from 0.4.17 to ^0.5.1, whose peer dependency is
+exactly `@electric-sql/pglite` 0.6.1 (npm registry,
+https://www.npmjs.com/package/@electric-sql/pglite: 0.6.0 published
+2026-11-23, 0.6.1 on 2026-11-27). `SELECT version()` reports
+`PostgreSQL 18.7 (PGlite 0.5.17)` before and `PostgreSQL 19.0 (PGlite 0.6.1)`
+after. Checked in the 0.6.1 package: `PGliteWorkerOptions.id` still names the
+election lock (`pglite-election-lock:${id}`), the worker and client source
+(`src/worker/index.ts` in the published source map) is byte-identical to
+0.5.17, and `live` and `contrib/pg_trgm` are still exported. `SCHEMA_VERSION`
+stays 11.
+
+**Tested incompatibility.** In Bun 1.4.5, a data directory written by 0.5.17
+(with `pg_trgm`, a table and a row) fails under 0.6.1 with "PGlite failed to
+initialize properly". 0.5.17 still opens the same directory afterwards. So
+upgrading without a migration would lock every user out of their local
+database, including the vault key material in `_meta` (`salt`,
+`wrapped_dek`, `vault_generation`, `vault_passkey`).
+
+**Migration design** (`src/db/legacyMigration.ts`, `src/workers/pglite.worker.ts`):
+
+- **Two locations.** The new database lives at `galiot-pg19` and opens with
+  PGlite 0.6. The old one stays at `galiot`, on OPFS or IndexedDB, and opens
+  only with `pglite-legacy`, an exact-pinned alias of
+  `@electric-sql/pglite@0.5.17`. Dependabot ignores that alias.
+- **Legacy engine stays out of the entries.** The worker reaches it only
+  through a dynamic `import()`, and its chunks are named `pglite-legacy-*`.
+  Neither the main nor the worker entry imports it statically or references
+  its WASM. A Vite `manualChunks` group was tried for it and dropped: it
+  pulled the shared Node-builtin shims into the legacy chunk, which made the
+  current engine import that chunk.
+- **Detection without opening.** The old database exists on OPFS when the
+  OPFS root holds a directory `galiot` with PGlite's `state.txt`. It exists
+  on IndexedDB when `indexedDB.databases()` lists `/pglite/galiot`: PGlite
+  mounts IDBFS at `/pglite/<dataDir>`, and IDBFS names the database after the
+  mount point (`src/fs/idbfs.ts`). Where `databases()` is missing, IndexedDB
+  counts as not found and is never opened, because opening creates it
+  (MDN, https://developer.mozilla.org/en-US/docs/Web/API/IDBFactory/databases).
+- **When it runs.** The migration runs when an old database exists and the
+  new one has none of `legacy_migrated_at`, `legacy_migration_skipped` or
+  `salt` in `_meta`.
+- **The copy.** The worker opens the old database, brings it to schema 11
+  with the current `runMigrations`, and copies `_meta`, `profiles`,
+  `transfer_tasks`, `transfer_parts` and `presigned_history` in one
+  transaction on the new database. The caches (`listing_pages`,
+  `objects_cache`) are left behind and refill from S3.
+- **How rows move.** Columns are the intersection from
+  `information_schema.columns`. Values move as text under fixed `SET LOCAL`
+  formats and are cast to each new column's exact type, so microsecond
+  timestamps and 64-bit integers arrive unchanged. A column whose type
+  differs stops the copy. Inserts are batched, and sequences owned by the
+  copied tables are set to their old values (none in schema 11).
+- **Checks before commit.** The new database must be empty. Row counts,
+  every copied row and the four vault keys must match. Then
+  `legacy_migrated_at` and `legacy_source` are written and the transaction
+  commits. Any failure rolls back.
+- **No tab is served before it finishes.** The migration runs inside the
+  worker's `init`, and PGlite connects tabs only after `init` returns.
+- **Old database untouched.** The old location is never written by Galiot's
+  code and never deleted. Opening it with its own engine does PostgreSQL's
+  usual recovery and checkpoint work. A database older than schema 11 is
+  brought to 11 in place, which is what the previous release would have done
+  on its next load.
+- **Progress in every tab.** The worker posts `migrating`, then `done` or
+  `failed` (reason and detail) on `BroadcastChannel('galiot-db-upgrade')`,
+  and answers a `status` request from a tab that opens later. While a
+  migration runs, the client suspends its 30 s start-up deadline under a
+  5-minute ceiling. Every tab shows "Upgrading local database…".
+- **Failure.** The worker keeps `init` pending. The failure screen shows the
+  reason and offers Retry (a reload) and Start fresh, which asks for
+  confirmation. The worker then writes `legacy_migration_skipped` and tells
+  every tab to reload. The screen says the old data stays on this device and
+  is not deleted. There is no backup download: `src/vault/export.ts` needs
+  the unlocked vault and a main-thread database handle, and the maintainer
+  chose Retry and Start fresh only. A detail that shows another tab holding
+  the old OPFS access handles brings up the existing "close your other tabs"
+  screen instead.
+- **Engine guard.** Builds before and after the upgrade share the election
+  id `galiot-db` and schema version 11, so the #27 handshake alone could not
+  tell them apart. A new tab would have worked against an old tab's
+  PostgreSQL 18 leader, and its writes would never reach the migrated
+  database. `assertSchemaVersion` now also requires
+  `server_version_num >= 190000`, and the build-mismatch screen appears
+  otherwise.
+- **Tests.** `src/db/legacyMigration.test.ts` runs both real engines (the old
+  database in a temporary directory, the new one in memory). It checks the
+  copied rows, empty caches, identical vault keys, the markers, sequences, a
+  second run, the skip and existing-vault cases, a failure injected mid-copy,
+  a changed column type, an old schema, a storage conflict, and that the old
+  directory is unchanged afterwards.
+
+**Safari storage rules** (`src/db/storage.ts`). `chooseDataDir` applies these
+in order:
+
+1. The marker for that name wins. The marker is `galiot-storage.json` in the
+   OPFS root, or the `galiot-storage` key of a small IndexedDB store when
+   OPFS is absent.
+2. Otherwise, a database that already exists in one backend is reused. If
+   both backends hold one, OPFS wins with a warning.
+3. Otherwise, for a fresh location, OPFS-AHP is tried when
+   `FileSystemFileHandle.prototype.createSyncAccessHandle` exists. If
+   `PGlite.create` rejects, only the directory that attempt created is
+   removed, and only when its state file records no finished initdb.
+   IndexedDB is then used.
+4. The choice is recorded in the marker.
+
+An existing OPFS database that fails to open is rethrown, never replaced by
+an empty IndexedDB one. Chromium with existing data keeps OPFS. Safari, whose
+252 sync-access-handle cap rules out OPFS-AHP (§11 item 5,
+https://pglite.dev/docs/filesystems), falls back to IndexedDB on its first
+load.
+
+**Retention and follow-up.** The old database is kept for one release as a
+rollback. `deleteLegacyStorage()` exists but runs only when
+`DELETE_LEGACY_STORAGE` is true, and it is false in this release. The next
+release flips it. It deletes `galiot` only when the new database records
+`legacy_migrated_at`, so a user who chose Start fresh keeps the old data.
+
+**Release note.** "Galiot 0.7 moves its local database to PostgreSQL 19. Your
+data is upgraded automatically on first load, and the old copy is kept for
+one release. Close other Galiot tabs before updating." Writes made in an old
+(0.6.3) tab after the upgrade, once the migration has run, stay in the old
+database and are not migrated: the migration runs once, and an old tab keeps
+using the PostgreSQL 18 database.
+
+**Not yet verified in a browser.** These checks must run before release:
+
+1. Chrome with existing 0.6.3 data.
+2. The same with a 0.6.3 tab still open.
+3. Safari, fresh.
+4. Safari with existing IndexedDB data.
+5. Reload after migrating.
+6. Start fresh.
+
+---
+
 *End of stack decision. Update this file when spikes close; do not edit the
 original spec docs retroactively - link corrections from here instead.*

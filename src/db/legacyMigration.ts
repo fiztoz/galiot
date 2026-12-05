@@ -1,0 +1,525 @@
+/**
+ * One-time move of local data from the PostgreSQL 18 database (PGlite 0.5,
+ * location `galiot`) to the PostgreSQL 19 database (PGlite 0.6, location
+ * `galiot-pg19`).
+ *
+ * PGlite 0.6 cannot open a data directory written by 0.5, so the old database
+ * is opened with the pinned 0.5.17 engine (`pglite-legacy`, dynamic import
+ * only) and its rows are copied into the new one inside one verified
+ * transaction. The old location is never written by Galiot's own code or
+ * deleted here: it stays for one release as a rollback.
+ *
+ * Keep this module free of browser globals and of any static import of
+ * `pglite-legacy`; the main thread imports the error type from here.
+ */
+import type { PGlite } from '@electric-sql/pglite';
+import { runMigrations, SCHEMA_VERSION } from './migrations';
+import {
+  dataDirFor, existingDatabase, idbDatabaseName, opfsHasCompletedDatabase, type OpfsDirectoryLike, type StorageEnv,
+} from './storage';
+
+/** Where PGlite 0.5 builds kept the database (OPFS or IndexedDB). Only ever read. */
+export const LEGACY_DATABASE_NAME = 'galiot';
+/** Where the PGlite 0.6 (PostgreSQL 19) database lives. */
+export const DATABASE_NAME = 'galiot-pg19';
+
+/**
+ * Deletes the old database after a successful migration when true.
+ *
+ * False in this release: the old copy is kept for one release as a rollback.
+ * The next release flips this to true. `deleteLegacyStorage` must only ever
+ * delete `galiot` after `legacy_migrated_at` exists in the new database, so a
+ * user who chose "Start fresh" keeps the old data.
+ */
+export const DELETE_LEGACY_STORAGE = false;
+
+/** `_meta` keys written by this migration. */
+export const LEGACY_MIGRATED_AT = 'legacy_migrated_at';
+export const LEGACY_SOURCE = 'legacy_source';
+export const LEGACY_MIGRATION_SKIPPED = 'legacy_migration_skipped';
+
+/**
+ * Copied in this order so every foreign key finds its parent. The caches
+ * (`listing_pages`, `objects_cache`) are left behind and refill from S3.
+ */
+export const COPIED_TABLES = ['_meta', 'profiles', 'transfer_tasks', 'transfer_parts', 'presigned_history'] as const;
+
+/** Vault key material that must arrive byte-identical. */
+export const VAULT_KEYS = ['salt', 'wrapped_dek', 'vault_generation', 'vault_passkey'] as const;
+
+/** BroadcastChannel the worker uses to tell every tab about the upgrade. */
+export const DB_UPGRADE_CHANNEL = 'galiot-db-upgrade';
+
+/**
+ * What the worker posts on `DB_UPGRADE_CHANNEL`: progress, a failure, and
+ * `reload` once "Start fresh" has been recorded.
+ */
+export type UpgradeEvent =
+  | { phase: 'migrating' }
+  | { phase: 'done' }
+  | { phase: 'failed'; reason: string; detail: string }
+  | { phase: 'reload' };
+
+/**
+ * What a tab posts on `DB_UPGRADE_CHANNEL`: `status` asks the worker to repeat
+ * its last event (for a tab that opened later), `skip` is "Start fresh".
+ */
+export type UpgradeRequest = { request: 'status' } | { request: 'skip' };
+
+export function isUpgradeEvent(value: unknown): value is UpgradeEvent {
+  if (typeof value !== 'object' || value === null) return false;
+  const event = value as Record<string, unknown>;
+  switch (event.phase) {
+    case 'migrating':
+    case 'done':
+    case 'reload':
+      return true;
+    case 'failed':
+      return typeof event.reason === 'string' && typeof event.detail === 'string';
+    default:
+      return false;
+  }
+}
+
+export function isUpgradeRequest(value: unknown): value is UpgradeRequest {
+  if (typeof value !== 'object' || value === null) return false;
+  const request = (value as Record<string, unknown>).request;
+  return request === 'status' || request === 'skip';
+}
+
+/**
+ * The migration did not complete. Nothing was committed to the new database
+ * and the old one is intact. `reason` is for people; `detail` is the
+ * underlying error (`Name: message`), used to recognise storage conflicts.
+ */
+export class LegacyMigrationError extends Error {
+  constructor(readonly reason: string, readonly detail: string = '', options?: { cause?: unknown }) {
+    super(detail ? `${reason} (${detail})` : reason, options);
+    this.name = 'LegacyMigrationError';
+  }
+}
+
+interface Rows<T> {
+  rows: T[];
+}
+
+/** What the migration needs from a transaction, on either engine. */
+export interface MigrationTx {
+  query<T>(sql: string, params?: unknown[]): Promise<Rows<T>>;
+  exec(sql: string): Promise<unknown>;
+}
+
+/** What the migration needs from a database, on either engine. */
+export interface MigrationDb extends MigrationTx {
+  transaction<T>(callback: (tx: MigrationTx) => Promise<T>): Promise<T>;
+}
+
+/** The old database, opened with the 0.5 engine. */
+export interface LegacyDb extends MigrationDb {
+  close(): Promise<void>;
+}
+
+function describeError(err: unknown): string {
+  return err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+}
+
+/**
+ * Opens the old database with PGlite 0.5.17. The engine loads through a
+ * dynamic import so it stays out of the main and worker entry chunks.
+ */
+export async function openLegacyDatabase(dataDir: string): Promise<LegacyDb> {
+  const [{ PGlite: LegacyPGlite }, { pg_trgm }] = await Promise.all([
+    import('pglite-legacy'),
+    import('pglite-legacy/contrib/pg_trgm'),
+  ]);
+  // pg_trgm backs a GIN index in objects_cache, so the engine must know it.
+  return LegacyPGlite.create(dataDir, { extensions: { pg_trgm } });
+}
+
+/**
+ * The old database's `dataDir`, or null when there is none. Looks at storage
+ * entries only (see `existingDatabase`). When both backends hold one, OPFS is
+ * used, which is what the old build picked wherever OPFS existed, unless its
+ * directory shows no finished database.
+ */
+export async function findLegacyDatabase(env: StorageEnv<unknown>): Promise<string | null> {
+  const existing = await existingDatabase(LEGACY_DATABASE_NAME, env);
+  if (existing === null) return null;
+  if (existing === 'both') {
+    const root = await env.getOpfsRoot();
+    const completed = root ? await opfsHasCompletedDatabase(root, LEGACY_DATABASE_NAME) : null;
+    const backend = completed === false ? 'idb' : 'opfs';
+    env.log?.(`Both OPFS and IndexedDB hold an old database; migrating from ${backend === 'opfs' ? 'OPFS' : 'IndexedDB'}.`);
+    return dataDirFor(backend, LEGACY_DATABASE_NAME);
+  }
+  return dataDirFor(existing, LEGACY_DATABASE_NAME);
+}
+
+/**
+ * Whether the old database should be copied: it exists, the new database has
+ * not been migrated or told to skip, and no vault (so no user data) was
+ * created in the new database.
+ */
+export async function needsMigration(newDb: Pick<MigrationDb, 'query'>, legacyDataDir: string | null): Promise<boolean> {
+  if (!legacyDataDir) return false;
+  const { rows } = await newDb.query<{ key: string }>(
+    'SELECT key FROM _meta WHERE key IN ($1, $2, $3)',
+    [LEGACY_MIGRATED_AT, LEGACY_MIGRATION_SKIPPED, 'salt'],
+  );
+  return rows.length === 0;
+}
+
+/** Records "Start fresh": later loads never try to migrate. The old data stays on disk. */
+export async function skipLegacyMigration(newDb: Pick<MigrationDb, 'query'>): Promise<void> {
+  await newDb.query(
+    'INSERT INTO _meta (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING',
+    [LEGACY_MIGRATION_SKIPPED, new Date().toISOString()],
+  );
+}
+
+interface ColumnInfo {
+  column_name: string;
+  column_type: string;
+}
+
+/** Columns of a table in table order, with their exact type, from information_schema. */
+async function tableColumns(tx: MigrationTx, table: string): Promise<ColumnInfo[]> {
+  const { rows } = await tx.query<ColumnInfo>(
+    `SELECT c.column_name::text AS column_name, format_type(a.atttypid, a.atttypmod) AS column_type
+       FROM information_schema.columns c
+       JOIN pg_attribute a
+         ON a.attrelid = format('%I.%I', c.table_schema, c.table_name)::regclass
+        AND a.attname = c.column_name
+      WHERE c.table_schema = 'public' AND c.table_name = $1
+      ORDER BY c.ordinal_position`,
+    [table],
+  );
+  return rows;
+}
+
+/** Sequences that columns of `table` own or draw defaults from. */
+async function tableSequences(tx: MigrationTx, table: string): Promise<string[]> {
+  const { rows } = await tx.query<{ sequence: string }>(
+    `SELECT DISTINCT s.oid::regclass::text AS sequence
+       FROM pg_class s
+       JOIN pg_depend d ON d.objid = s.oid AND d.classid = 'pg_class'::regclass
+      WHERE s.relkind = 'S'
+        AND d.refobjid = format('public.%I', $1::text)::regclass
+        AND d.deptype IN ('a', 'i')
+     UNION
+     SELECT DISTINCT d.refobjid::regclass::text AS sequence
+       FROM pg_attrdef ad
+       JOIN pg_depend d ON d.objid = ad.oid AND d.classid = 'pg_attrdef'::regclass
+       JOIN pg_class s ON s.oid = d.refobjid AND s.relkind = 'S'
+      WHERE ad.adrelid = format('public.%I', $1::text)::regclass
+      ORDER BY 1`,
+    [table],
+  );
+  return rows.map((row) => row.sequence);
+}
+
+function quoteIdent(name: string): string {
+  return `"${name.replace(/"/g, '""')}"`;
+}
+
+/**
+ * Fixed text formats on both sides, so every value leaves PostgreSQL 18 and
+ * enters PostgreSQL 19 as the same text. SET LOCAL ends with the transaction.
+ */
+const TEXT_FORMAT_SETTINGS = `
+  SET LOCAL DateStyle = 'ISO, YMD';
+  SET LOCAL TimeZone = 'UTC';
+  SET LOCAL IntervalStyle = 'iso_8601';
+  SET LOCAL extra_float_digits = 3;
+  SET LOCAL bytea_output = 'hex';`;
+
+const INSERT_BATCH_ROWS = 200;
+
+type TextRow = Record<string, string | null>;
+
+interface LegacySnapshot {
+  columns: Map<string, ColumnInfo[]>;
+  rows: Map<string, TextRow[]>;
+  sequences: Map<string, { name: string; last_value: string; is_called: boolean }[]>;
+}
+
+async function readLegacy(legacy: LegacyDb): Promise<LegacySnapshot> {
+  return legacy.transaction(async (tx) => {
+    await tx.exec(TEXT_FORMAT_SETTINGS);
+    const snapshot: LegacySnapshot = { columns: new Map(), rows: new Map(), sequences: new Map() };
+    for (const table of COPIED_TABLES) {
+      const columns = await tableColumns(tx, table);
+      if (columns.length === 0) throw new LegacyMigrationError(`The old database has no ${table} table.`);
+      snapshot.columns.set(table, columns);
+      const select = columns.map((c) => `${quoteIdent(c.column_name)}::text AS ${quoteIdent(c.column_name)}`).join(', ');
+      snapshot.rows.set(table, (await tx.query<TextRow>(`SELECT ${select} FROM ${quoteIdent(table)}`)).rows);
+      const sequences = [];
+      for (const name of await tableSequences(tx, table)) {
+        const { rows } = await tx.query<{ last_value: string; is_called: boolean }>(
+          `SELECT last_value::text AS last_value, is_called FROM ${name}`,
+        );
+        if (rows[0]) sequences.push({ name, ...rows[0] });
+      }
+      snapshot.sequences.set(table, sequences);
+    }
+    return snapshot;
+  });
+}
+
+function rowKey(row: TextRow, columns: string[]): string {
+  return JSON.stringify(columns.map((column) => row[column] ?? null));
+}
+
+function sameRows(a: TextRow[], b: TextRow[], columns: string[]): boolean {
+  if (a.length !== b.length) return false;
+  const left = a.map((row) => rowKey(row, columns)).sort();
+  const right = b.map((row) => rowKey(row, columns)).sort();
+  return left.every((key, i) => key === right[i]);
+}
+
+async function copyInto(tx: MigrationTx, snapshot: LegacySnapshot, legacyDataDir: string): Promise<void> {
+  await tx.exec(TEXT_FORMAT_SETTINGS);
+
+  // The new database must not hold anything yet beyond its schema version.
+  const meta = await tx.query<{ key: string }>('SELECT key FROM _meta');
+  if (meta.rows.some((row) => row.key !== 'schema_version')) {
+    throw new LegacyMigrationError('The new database already holds settings.');
+  }
+  for (const table of COPIED_TABLES) {
+    if (table === '_meta') continue;
+    const { rows } = await tx.query<{ n: number }>(`SELECT count(*)::int AS n FROM ${quoteIdent(table)}`);
+    if ((rows[0]?.n ?? 0) > 0) throw new LegacyMigrationError(`The new database already holds ${table} rows.`);
+  }
+
+  const copiedColumns = new Map<string, string[]>();
+  for (const table of COPIED_TABLES) {
+    const newColumns = await tableColumns(tx, table);
+    const newTypes = new Map(newColumns.map((c) => [c.column_name, c.column_type]));
+    const legacyColumns = snapshot.columns.get(table) ?? [];
+    const shared = legacyColumns.filter((c) => newTypes.has(c.column_name));
+    // A column whose type differs would need a conversion, not a copy.
+    const changed = shared.filter((c) => newTypes.get(c.column_name) !== c.column_type);
+    if (changed.length > 0) {
+      throw new LegacyMigrationError(
+        `Column types changed in ${table}: ${changed.map((c) => `${c.column_name} ${c.column_type} -> ${newTypes.get(c.column_name)}`).join(', ')}.`,
+      );
+    }
+    const names = shared.map((c) => c.column_name);
+    copiedColumns.set(table, names);
+    const casts = shared.map((c) => c.column_type);
+    const rows = snapshot.rows.get(table) ?? [];
+    const conflict = table === '_meta' ? ' ON CONFLICT (key) DO NOTHING' : '';
+    for (let start = 0; start < rows.length; start += INSERT_BATCH_ROWS) {
+      const batch = rows.slice(start, start + INSERT_BATCH_ROWS);
+      const params: (string | null)[] = [];
+      const tuples = batch.map((row) => {
+        const slots = names.map((name, i) => {
+          params.push(row[name] ?? null);
+          return `$${params.length}::${casts[i]}`;
+        });
+        return `(${slots.join(', ')})`;
+      });
+      await tx.query(
+        `INSERT INTO ${quoteIdent(table)} (${names.map(quoteIdent).join(', ')}) VALUES ${tuples.join(', ')}${conflict}`,
+        params,
+      );
+    }
+    for (const sequence of snapshot.sequences.get(table) ?? []) {
+      await tx.query(`SELECT setval($1::regclass, $2::bigint, $3::boolean)`, [sequence.name, sequence.last_value, sequence.is_called]);
+    }
+  }
+
+  await tx.query(
+    `INSERT INTO _meta (key, value) VALUES ('schema_version', $1) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+    [String(SCHEMA_VERSION)],
+  );
+
+  // Verify before committing: equal row counts, equal rows, identical vault keys.
+  for (const table of COPIED_TABLES) {
+    const names = copiedColumns.get(table) ?? [];
+    const select = names.map((name) => `${quoteIdent(name)}::text AS ${quoteIdent(name)}`).join(', ');
+    const copied = (await tx.query<TextRow>(`SELECT ${select} FROM ${quoteIdent(table)}`)).rows;
+    let expected = snapshot.rows.get(table) ?? [];
+    if (table === '_meta') {
+      expected = [
+        ...expected.filter((row) => row.key !== 'schema_version'),
+        { key: 'schema_version', value: String(SCHEMA_VERSION) },
+      ];
+    }
+    if (copied.length !== expected.length) {
+      throw new LegacyMigrationError(`Row count check failed for ${table}: ${expected.length} in the old database, ${copied.length} copied.`);
+    }
+    if (!sameRows(copied, expected, names)) {
+      throw new LegacyMigrationError(`The copied ${table} rows differ from the old database.`);
+    }
+  }
+  const legacyMeta = new Map((snapshot.rows.get('_meta') ?? []).map((row) => [row.key, row.value]));
+  const { rows: newMetaRows } = await tx.query<{ key: string; value: string }>(
+    'SELECT key, value FROM _meta WHERE key IN ($1, $2, $3, $4)',
+    [...VAULT_KEYS],
+  );
+  const newMeta = new Map(newMetaRows.map((row) => [row.key, row.value]));
+  for (const key of VAULT_KEYS) {
+    if ((legacyMeta.get(key) ?? null) !== (newMeta.get(key) ?? null)) {
+      throw new LegacyMigrationError(`The vault key ${key} did not copy exactly.`);
+    }
+  }
+
+  await tx.query(
+    'INSERT INTO _meta (key, value) VALUES ($1, $2), ($3, $4)',
+    [LEGACY_MIGRATED_AT, new Date().toISOString(), LEGACY_SOURCE, legacyDataDir],
+  );
+}
+
+export interface MigrateLegacyOptions {
+  /** The old database's dataDir, for example `opfs-ahp://galiot`. */
+  legacyDataDir: string;
+  /** Opens the old database; `openLegacyDatabase` in the worker. */
+  openLegacy: (dataDir: string) => Promise<LegacyDb>;
+  /** The new database, already at `SCHEMA_VERSION`. */
+  newDb: MigrationDb;
+  report?: (event: UpgradeEvent) => void;
+}
+
+/**
+ * Copies every row of `_meta`, `profiles`, `transfer_tasks`, `transfer_parts`
+ * and `presigned_history` from the old database into the new one, in one
+ * transaction that is verified before it commits. Any failure rolls back and
+ * throws `LegacyMigrationError`; the old database is closed either way.
+ */
+export async function migrateLegacy({ legacyDataDir, openLegacy, newDb, report }: MigrateLegacyOptions): Promise<void> {
+  report?.({ phase: 'migrating' });
+  let legacy: LegacyDb | null = null;
+  try {
+    try {
+      legacy = await openLegacy(legacyDataDir);
+    } catch (err) {
+      throw new LegacyMigrationError('The old local database could not be opened.', describeError(err), { cause: err });
+    }
+    try {
+      // runMigrations is typed for the current engine; the 0.5 engine has the
+      // same transaction/query/exec surface it uses.
+      await runMigrations(legacy as unknown as PGlite);
+    } catch (err) {
+      throw new LegacyMigrationError(`The old local database could not be brought to schema ${SCHEMA_VERSION}.`, describeError(err), { cause: err });
+    }
+    let snapshot: LegacySnapshot;
+    try {
+      snapshot = await readLegacy(legacy);
+    } catch (err) {
+      if (err instanceof LegacyMigrationError) throw err;
+      throw new LegacyMigrationError('The old local database could not be read.', describeError(err), { cause: err });
+    }
+    try {
+      await newDb.transaction((tx) => copyInto(tx, snapshot, legacyDataDir));
+    } catch (err) {
+      if (err instanceof LegacyMigrationError) throw err;
+      throw new LegacyMigrationError('Copying into the new local database failed.', describeError(err), { cause: err });
+    }
+  } catch (err) {
+    const failure = err instanceof LegacyMigrationError
+      ? err
+      : new LegacyMigrationError('The local database upgrade failed.', describeError(err), { cause: err });
+    report?.({ phase: 'failed', reason: failure.reason, detail: failure.detail });
+    throw failure;
+  } finally {
+    if (legacy) {
+      try {
+        await legacy.close();
+      } catch {
+        // The copy is committed or rolled back already; a failed close only
+        // means the handles go away with the worker.
+      }
+    }
+  }
+  report?.({ phase: 'done' });
+}
+
+/**
+ * The worker's upgrade step: migrates when `needsMigration` says so, and does
+ * nothing otherwise. Returns whether it migrated.
+ */
+export async function upgradeFromLegacy(options: Omit<MigrateLegacyOptions, 'legacyDataDir'> & { legacyDataDir: string | null }): Promise<boolean> {
+  const { legacyDataDir } = options;
+  if (!legacyDataDir || !(await needsMigration(options.newDb, legacyDataDir))) return false;
+  await migrateLegacy({ ...options, legacyDataDir });
+  return true;
+}
+
+/** The worker's end of `DB_UPGRADE_CHANNEL`. */
+export interface UpgradeChannel {
+  post(event: UpgradeEvent): void;
+  /** Calls back for each request from a tab. Returns an unsubscribe function. */
+  onRequest(listener: (request: UpgradeRequest) => void): () => void;
+}
+
+/**
+ * The worker's upgrade step with progress on `channel`.
+ *
+ * Migrates when needed. If the migration fails, the failure is posted and
+ * this stays pending, so no tab is served, until a tab asks to skip ("Start
+ * fresh"). It then records `legacy_migration_skipped`, posts `reload` and
+ * resolves. Retry is a reload, which runs this again in the next leader.
+ */
+export async function runLegacyUpgrade(
+  options: Omit<MigrateLegacyOptions, 'legacyDataDir' | 'report'> & { legacyDataDir: string | null; channel: UpgradeChannel },
+): Promise<'not-needed' | 'migrated' | 'skipped'> {
+  const { channel, ...rest } = options;
+  let last: UpgradeEvent | null = null;
+  const post = (event: UpgradeEvent) => {
+    last = event;
+    channel.post(event);
+  };
+  let skipRequested: () => void = () => {};
+  const skip = new Promise<void>((resolve) => {
+    skipRequested = resolve;
+  });
+  const stop = channel.onRequest((request) => {
+    if (request.request === 'status' && last) channel.post(last);
+    // Only a posted failure can be skipped; a skip sent at any other time is ignored.
+    if (request.request === 'skip' && last?.phase === 'failed') skipRequested();
+  });
+  try {
+    try {
+      return (await upgradeFromLegacy({ ...rest, report: post })) ? 'migrated' : 'not-needed';
+    } catch (err) {
+      if (!(err instanceof LegacyMigrationError)) throw err;
+      await skip;
+      await skipLegacyMigration(rest.newDb);
+      post({ phase: 'reload' });
+      return 'skipped';
+    }
+  } finally {
+    stop();
+  }
+}
+
+export interface LegacyStorageDeps {
+  getOpfsRoot(): Promise<OpfsDirectoryLike | null>;
+  deleteIdbDatabase(name: string): Promise<void>;
+}
+
+/**
+ * Deletes the old database. Only runs when `DELETE_LEGACY_STORAGE` is true
+ * (not in this release) and refuses unless the new database records
+ * `legacy_migrated_at`.
+ */
+export async function deleteLegacyStorage(
+  newDb: Pick<MigrationDb, 'query'>,
+  legacyDataDir: string,
+  deps: LegacyStorageDeps,
+): Promise<boolean> {
+  const { rows } = await newDb.query<{ key: string }>('SELECT key FROM _meta WHERE key = $1', [LEGACY_MIGRATED_AT]);
+  if (rows.length === 0) return false;
+  if (legacyDataDir === dataDirFor('opfs', LEGACY_DATABASE_NAME)) {
+    const root = await deps.getOpfsRoot();
+    if (!root) return false;
+    await root.removeEntry(LEGACY_DATABASE_NAME, { recursive: true });
+    return true;
+  }
+  if (legacyDataDir === dataDirFor('idb', LEGACY_DATABASE_NAME)) {
+    await deps.deleteIdbDatabase(idbDatabaseName(LEGACY_DATABASE_NAME));
+    return true;
+  }
+  return false;
+}

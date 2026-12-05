@@ -27,6 +27,7 @@ import { LocalPane } from './LocalPane';
 import { ExplorerFilterBar, EMPTY_FILTER_PANEL } from './ExplorerFilterBar';
 import { CustomHeadersField } from './CustomHeadersField';
 import { BuildMismatchScreen } from './BuildMismatchScreen';
+import { DatabaseUpgradeFailedScreen, DatabaseUpgradeScreen } from './DatabaseUpgradeScreen';
 import type { AppDB } from '../db/client';
 import type { TransferTaskRow } from '../transfer/manager';
 
@@ -489,5 +490,66 @@ describe('rendered dialog accessibility', () => {
     expect(reload?.disabled).toBe(false);
     act(() => reload?.focus());
     expect(document.activeElement === reload).toBe(true);
+  });
+
+  test('DatabaseUpgradeScreen is a labelled, busy dialog that says the upgrade happens once', () => {
+    const el = render(<DatabaseUpgradeScreen />);
+    const dialog = el.querySelector('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.getAttribute('aria-modal')).toBe('true');
+    expect(dialog?.getAttribute('aria-busy')).toBe('true');
+    const heading = el.querySelector(`#${dialog?.getAttribute('aria-labelledby')}`);
+    expect(heading?.tagName).toBe('H2');
+    expect(heading?.textContent).toBe('Upgrading local database…');
+    const description = el.querySelector(`#${dialog?.getAttribute('aria-describedby')}`);
+    expect(description?.textContent).toContain('This happens once');
+    expect(description?.textContent).toContain('takes a few seconds');
+    expect(dialog?.querySelector('[role="progressbar"]')?.getAttribute('aria-label')).toBeTruthy();
+    expect(dialog?.querySelectorAll('button')).toHaveLength(0);
+  });
+
+  test('DatabaseUpgradeFailedScreen shows the reason, Retry and a confirmed Start fresh, and keeps the old data', () => {
+    let retried = 0;
+    let startedFresh = 0;
+    const el = render(
+      <DatabaseUpgradeFailedScreen
+        reason="Copying into the new local database failed."
+        detail="Error: disk full"
+        onRetry={() => { retried++; }}
+        onStartFresh={() => { startedFresh++; }}
+      />,
+    );
+    const dialog = el.querySelector('[role="alertdialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.getAttribute('aria-modal')).toBe('true');
+    const heading = el.querySelector(`#${dialog?.getAttribute('aria-labelledby')}`);
+    expect(heading?.tagName).toBe('H2');
+    expect(heading?.textContent).toBe('The local database could not be upgraded');
+    const description = el.querySelector(`#${dialog?.getAttribute('aria-describedby')}`);
+    expect(description?.textContent).toContain('Copying into the new local database failed.');
+    expect(description?.textContent).toContain('old data stays on this device and is not deleted');
+    expect(dialog?.textContent).toContain('Error: disk full');
+    expect(dialog?.textContent).not.toMatch(/backup|download/i);
+
+    const button = (name: string) => [...el.querySelectorAll('button')].find((b) => b.textContent?.trim() === name);
+    expect([...el.querySelectorAll('button')].map((b) => b.textContent?.trim())).toEqual(['Retry', 'Start fresh…']);
+    act(() => button('Retry')?.click());
+    expect(retried).toBe(1);
+
+    // Start fresh asks once more before it records anything.
+    act(() => button('Start fresh…')?.click());
+    expect(startedFresh).toBe(0);
+    const confirm = button('Start fresh');
+    expect(confirm).toBeDefined();
+    const why = el.querySelector(`#${confirm?.getAttribute('aria-describedby')}`);
+    expect(why?.textContent).toContain('not deleted');
+    act(() => button('Cancel')?.click());
+    expect(button('Retry')).toBeDefined();
+
+    act(() => button('Start fresh…')?.click());
+    act(() => button('Start fresh')?.click());
+    expect(startedFresh).toBe(1);
+    expect(button('Starting fresh…')?.disabled).toBe(true);
+    expect(button('Cancel')?.disabled).toBe(true);
   });
 });

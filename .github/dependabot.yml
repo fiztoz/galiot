@@ -30,10 +30,9 @@ updates:
     groups:
       bun:
         update-types: ["minor", "patch"]
-    # PGlite 0.6 is PostgreSQL 19 and cannot open existing 0.5 data directories;
-    # remove once issue #72 has an upgrade path.
     ignore:
-      - dependency-name: "@electric-sql/pglite"
-        versions: [">=0.6.0"]
-      - dependency-name: "@electric-sql/pglite-react"
-        versions: [">=0.5.0"]
+      # `pglite-legacy` is an exact-pinned alias of @electric-sql/pglite 0.5.x,
+      # the PostgreSQL 18 engine. It only reads databases written before the
+      # PGlite 0.6 (PostgreSQL 19) upgrade, so it must stay on 0.5.x: a newer
+      # engine cannot open that data. Never update it.
+      - dependency-name: "pglite-legacy"
