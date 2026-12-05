@@ -198,12 +198,15 @@ async function fetchListingPage(db: AppDB, profile: ConnectionRow, prefix: strin
           [...scope, generation, count, cursors, more, capped, malformed, revision],
         );
     if (!claimed.rows.length) {
-      if (!previous) throw new Error('Another request updated this listing. Use the current listing.');
+      // A newer page-one commit or append already owns this listing. For page
+      // one that is success, not a failure: report the winner's generation.
       const { rows } = await tx.query<PageState>(
         `SELECT generation::text, profile_revision, page_count, cursors, has_more, capped FROM listing_pages WHERE ${scopeSQL}`, scope,
       );
       const current = rows[0];
-      if (!current || current.profile_revision !== revision) throw new Error('Listing changed. Refresh before loading more.');
+      if (!current || current.profile_revision !== revision) {
+        throw new Error(previous ? 'Listing changed. Refresh before loading more.' : 'Listing changed. Refresh the listing.');
+      }
       return { total: await listingTotal(tx, scope), truncated: current.has_more || current.capped, generation: current.generation };
     }
     if (!previous) await tx.query(`DELETE FROM objects_cache WHERE ${scopeSQL}`, scope);
@@ -295,6 +298,45 @@ export async function planDeletion(
   return plan;
 }
 
+/**
+ * Adds one just-written object to the cached listing of `prefix` without
+ * touching the rows of the other loaded pages. A key inside a subfolder adds
+ * that subfolder's directory row. Returns false when nothing was applied (the
+ * key is outside `prefix`, or the listing was never committed for this profile
+ * revision), so the caller can fall back to a full refresh.
+ */
+export async function applyUploadedKey(db: AppDB, profile: ConnectionRow, prefix: string, key: string): Promise<boolean> {
+  if (!key.startsWith(prefix) || key === prefix) return false;
+  const sealed = await listingCredentials(db, profile);
+  const rest = key.slice(prefix.length);
+  const slash = rest.indexOf('/');
+  let listing: Pick<ListObjectsResult, 'objects' | 'prefixes'>;
+  if (slash !== -1) {
+    listing = { objects: [], prefixes: [prefix + rest.slice(0, slash + 1)] };
+  } else {
+    const meta = await vaultService.call('s3.head', { profile: profileConfig(profile), credentials: { sealed }, key });
+    const modified = new Date(meta.lastModified);
+    listing = {
+      objects: [{
+        key, size: meta.contentLength, eTag: meta.eTag, storageClass: meta.storageClass,
+        // HEAD reports an HTTP date; the cache stores the ISO form a listing returns.
+        lastModified: (Number.isNaN(modified.getTime()) ? new Date() : modified).toISOString(),
+      }],
+      prefixes: [],
+    };
+  }
+  const scope = [profile.id, profile.bucket, prefix];
+  return db.transaction(async tx => {
+    await verifyListingSnapshot(tx, { profile, sealed });
+    const { rows } = await tx.query<{ profile_revision: string }>(
+      `SELECT profile_revision FROM listing_pages WHERE ${scopeSQL}`, scope,
+    );
+    if (!rows[0] || rows[0].profile_revision !== await profileRevision(tx, profile.id)) return false;
+    await upsertListingRows(tx, profile.id, profile.bucket, prefix, listing);
+    return true;
+  });
+}
+
 /** Drops cached rows under a folder whose every object was confirmed deleted. */
 export async function forgetCachedFolder(db: AppDB, profile: ConnectionRow, prefix: string): Promise<void> {
   await db.query(
@@ -320,10 +362,21 @@ export async function deleteKeys(
     const failed = new Map(response.errors.map(error => [error.key, error]));
     const confirmed = batch.filter(key => deleted.has(key) && !failed.has(key));
     if (confirmed.length) {
-      await db.query(
-        'DELETE FROM objects_cache WHERE profile_id = $1 AND bucket = $2 AND key = ANY($3::text[])',
-        [profile.id, profile.bucket, confirmed],
-      );
+      await db.transaction(async tx => {
+        // A listing request that started before this deletion may still carry
+        // these keys. Moving each affected folder to a newer generation makes
+        // that older commit lose its claim instead of re-inserting them.
+        await tx.query(
+          `UPDATE listing_pages SET generation = nextval('listing_generation_seq')
+            WHERE profile_id = $1 AND bucket = $2
+              AND EXISTS (SELECT 1 FROM unnest($3::text[]) AS deleted(key) WHERE starts_with(deleted.key, listing_pages.prefix))`,
+          [profile.id, profile.bucket, confirmed],
+        );
+        await tx.query(
+          'DELETE FROM objects_cache WHERE profile_id = $1 AND bucket = $2 AND key = ANY($3::text[])',
+          [profile.id, profile.bucket, confirmed],
+        );
+      });
       result.deleted.push(...confirmed);
     }
     for (const key of batch) {

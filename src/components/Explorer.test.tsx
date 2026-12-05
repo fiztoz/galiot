@@ -11,6 +11,7 @@ import { runMigrations } from '../db/migrations';
 import { loadListing, loadNextListingPage } from '../db/objects';
 import type { ListObjectsResult } from '../s3/client';
 import { transferManager } from '../transfer/manager';
+import type { TransferEvent } from '../transfer/protocol';
 import { vaultService } from '../vault/vaultService';
 import { Explorer } from './Explorer';
 
@@ -554,5 +555,45 @@ test('a connection edit mid-loop stops the bulk download and reports how many we
       expect(enqueued()).toBe(2);
       expect(spy).toHaveBeenCalledTimes(2);
     } finally { release(); spy.mockRestore(); }
+  });
+});
+
+test('a finished upload into a folder with two pages loaded keeps both pages and the selection', async () => {
+  await withExplorer(async ({ profile, render, until, container, button }) => {
+    let listener: ((event: TransferEvent) => void) | undefined;
+    const subscribe = spyOn(transferManager, 'subscribe').mockImplementation(fn => { listener = fn; return () => { listener = undefined; }; });
+    try {
+      const lists: (string | undefined)[] = [];
+      const heads: string[] = [];
+      vaultService.call = (async (op: string, args: { continuationToken?: string; key?: string }) => {
+        if (op === 's3.list') {
+          lists.push(args.continuationToken);
+          return args.continuationToken ? page(undefined, 'second.txt') : page('next', 'first.txt');
+        }
+        if (op === 's3.head') {
+          heads.push(args.key!);
+          return { contentLength: 5, eTag: '"abc"', lastModified: 'Wed, 21 Oct 2015 07:28:00 GMT', storageClass: null };
+        }
+        throw new Error(`Unexpected operation: ${op}`);
+      }) as typeof vaultService.call;
+      await render(profile);
+      await until(() => !!button('Load more objects'));
+      await act(async () => button('Load more objects')!.click());
+      await until(() => container.textContent!.includes('2 loaded items'));
+      await act(async () => container.querySelector<HTMLInputElement>('input[aria-label="Select all objects in view"]')!.click());
+      await until(() => container.textContent!.includes('2 selected'));
+      expect(lists).toEqual([undefined, 'next']);
+
+      await act(async () => listener?.({ type: 'done', taskId: 't', totalBytes: 5,
+        upload: { profileId: profile.id, bucket: profile.bucket, key: 'fresh.txt' } }));
+      await until(() => container.textContent!.includes('3 loaded items'));
+      expect(heads).toEqual(['fresh.txt']);
+      expect(lists).toEqual([undefined, 'next']);
+      // The rows are virtualized, so check the totals: 1 + 1 + 5 bytes in three rows.
+      expect(container.textContent).toContain('3 loaded items · 7 B');
+      expect(container.textContent).toContain('2 selected');
+    } finally {
+      subscribe.mockRestore();
+    }
   });
 });

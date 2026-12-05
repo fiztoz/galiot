@@ -24,7 +24,7 @@ import {
   ExternalLink,
 } from 'lucide-react';
 import type { AppDB, ConnectionRow, ObjectRow } from '../db/client';
-import { loadListing, loadNextListingPage, deleteKeys, forgetCachedFolder, harvestFolderStats, listingCredentials, planDeletion, profileConfig, type DeletionPlan } from '../db/objects';
+import { applyUploadedKey, loadListing, loadNextListingPage, deleteKeys, forgetCachedFolder, harvestFolderStats, listingCredentials, planDeletion, profileConfig, type DeletionPlan } from '../db/objects';
 import { DeleteDialog } from './DeleteDialog';
 import { ConfirmDialog } from './ConfirmDialog';
 import { Checkbox } from './Checkbox';
@@ -248,6 +248,13 @@ function FolderWorkspace({
   const [busyAction, setBusyAction] = useState<BusyAction>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
+  /** A full refresh is running or about to start. Automatic triggers wait for it instead of aborting it. */
+  const refreshing = useRef(true);
+  const refreshQueued = useRef(false);
+  const autoRefreshScheduled = useRef(false);
+  /** Whether more than the first page is loaded, so a full refresh would drop rows. */
+  const pagedListing = useRef(false);
+  const keyUpdates = useRef<Promise<void>>(Promise.resolve());
   const [containerWidth, setContainerWidth] = useState(0);
   const [lasso, setLasso] = useState<LassoState | null>(null);
   const [draggingFiles, setDraggingFiles] = useState(false);
@@ -341,6 +348,11 @@ function FolderWorkspace({
   const loadingNext = samePage(appendPage, loadingPage);
   const nextError = failedPage && samePage(appendPage, failedPage) ? failedPage.message : null;
 
+  const paged = !!listingPage && (listingPage.page_count > 1 || listingPage.has_more);
+  useEffect(() => {
+    pagedListing.current = paged;
+  }, [paged]);
+
   useLayoutEffect(() => {
     const pending = nextRequestRef.current;
     if (pending && !samePage(appendPage, pending.page)) {
@@ -363,9 +375,14 @@ function FolderWorkspace({
 
   // Network refresh of the current folder (also runs on first mount).
   useEffect(() => {
-    if (staleProfile) return;
+    if (staleProfile) {
+      refreshing.current = false;
+      return;
+    }
     const controller = new AbortController();
     let cancelled = false;
+    refreshing.current = true;
+    refreshQueued.current = false;
     nextRequestRef.current?.controller.abort();
     nextRequestRef.current = null;
     setLoadingPage(null);
@@ -394,7 +411,16 @@ function FolderWorkspace({
         }
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (cancelled) return;
+        // Run exactly one more refresh for automatic triggers that arrived
+        // meanwhile, even when this one failed.
+        if (refreshQueued.current) {
+          refreshQueued.current = false;
+          setReloadNonce((n) => n + 1);
+        } else {
+          refreshing.current = false;
+          setLoading(false);
+        }
       });
 
     return () => {
@@ -643,8 +669,45 @@ function FolderWorkspace({
     setFailedPage(null);
     setCommittedGeneration(null);
     setLoading(true);
+    refreshing.current = true;
     setReloadNonce((n) => n + 1);
   }, []);
+
+  /** Automatic refresh: never aborts one in flight; at most one more runs after it settles. */
+  const autoRefresh = useCallback(() => {
+    if (refreshing.current) {
+      refreshQueued.current = true;
+      return;
+    }
+    if (autoRefreshScheduled.current) return;
+    // Several triggers in the same tick become one refresh.
+    autoRefreshScheduled.current = true;
+    queueMicrotask(() => {
+      autoRefreshScheduled.current = false;
+      if (refreshing.current) refreshQueued.current = true;
+      else handleRefresh();
+    });
+  }, [handleRefresh]);
+
+  /**
+   * An upload or save changed one key. With several pages loaded, add just that
+   * object so the loaded pages, scroll position and selection stay; otherwise,
+   * or when that is not possible, refresh the folder.
+   */
+  const refreshForKey = useCallback((key: string) => {
+    if (!pagedListing.current) {
+      autoRefresh();
+      return;
+    }
+    keyUpdates.current = keyUpdates.current.then(async () => {
+      if (refreshing.current) return autoRefresh();
+      try {
+        if (!await applyUploadedKey(db, profile, prefix, key)) autoRefresh();
+      } catch {
+        autoRefresh();
+      }
+    });
+  }, [db, profile, prefix, autoRefresh]);
 
   const loadMore = useCallback((automatic: boolean) => {
     if (!activeWorkspace.current || loading || navigationPending || !appendPage || nextRequestRef.current) return;
@@ -833,8 +896,8 @@ function FolderWorkspace({
 
   // Keep the cached listing fresh when a transfer lands in this bucket.
   useEffect(
-    () => scheduleListingRefresh(transferManager, profileId, bucket, prefix, handleRefresh),
-    [profileId, bucket, prefix, handleRefresh],
+    () => scheduleListingRefresh(transferManager, profileId, bucket, prefix, autoRefresh, 300, refreshForKey),
+    [profileId, bucket, prefix, autoRefresh, refreshForKey],
   );
 
   const planSelectedDeletion = useCallback(async () => {
@@ -2033,7 +2096,7 @@ function FolderWorkspace({
               onPreviousImage={adjacentImages?.previous}
               onNextImage={adjacentImages?.next}
               onClose={() => setEditing(null)}
-              onSaved={handleRefresh}
+              onSaved={refreshForKey}
               onDirtyChange={handleEditorDirtyChange}
               navigationPending={navigationPending}
             />
