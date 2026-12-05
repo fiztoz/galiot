@@ -250,7 +250,6 @@ export function LocalPane({ onDownloadToLocal, onError }: LocalPaneProps) {
             type="file"
             multiple
             className="hidden"
-            // @ts-expect-error non-standard but widely supported attribute
             webkitdirectory=""
             onChange={mountListing}
             aria-label="Choose a local folder"
