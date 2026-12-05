@@ -597,3 +597,46 @@ test('a finished upload into a folder with two pages loaded keeps both pages and
     }
   });
 });
+
+test('a burst of more than 20 uploads into a paged folder falls back to one refresh', async () => {
+  await withExplorer(async ({ profile, render, until, container, button }) => {
+    let listener: ((event: TransferEvent) => void) | undefined;
+    const subscribe = spyOn(transferManager, 'subscribe').mockImplementation(fn => { listener = fn; return () => { listener = undefined; }; });
+    try {
+      const lists: (string | undefined)[] = [];
+      const heads: string[] = [];
+      vaultService.call = (async (op: string, args: { continuationToken?: string; key?: string }) => {
+        if (op === 's3.list') {
+          lists.push(args.continuationToken);
+          return args.continuationToken ? page(undefined, 'second.txt') : page('next', 'first.txt');
+        }
+        if (op === 's3.head') {
+          heads.push(args.key!);
+          return { contentLength: 5, eTag: '"abc"', lastModified: 'Wed, 21 Oct 2015 07:28:00 GMT', storageClass: null };
+        }
+        throw new Error(`Unexpected operation: ${op}`);
+      }) as typeof vaultService.call;
+      await render(profile);
+      await until(() => !!button('Load more objects'));
+      await act(async () => button('Load more objects')!.click());
+      await until(() => container.textContent!.includes('2 loaded items'));
+      expect(lists).toEqual([undefined, 'next']);
+
+      await act(async () => {
+        for (let i = 0; i < 25; i++) {
+          listener?.({ type: 'done', taskId: `t${i}`, totalBytes: 5,
+            upload: { profileId: profile.id, bucket: profile.bucket, key: `burst-${i}.txt` } });
+        }
+      });
+      await until(() => lists.length === 3);
+      // The refresh starts again at page one and settles without an error.
+      await until(() => container.textContent!.includes('1 loaded item') && !!button('Load more objects'));
+      await act(async () => { await Bun.sleep(50); });
+      expect(lists).toEqual([undefined, 'next', undefined]);
+      expect(heads.length).toBeLessThanOrEqual(20);
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+    } finally {
+      subscribe.mockRestore();
+    }
+  });
+});

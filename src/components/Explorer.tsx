@@ -150,6 +150,8 @@ interface BackgroundResult {
   profileId: string;
 }
 
+/** More uploaded keys than this in one burst trigger one refresh instead of a request per key. */
+const MAX_KEY_APPLIES = 20;
 const CONNECTION_CHANGED = 'This connection changed. Select the objects again using the current settings.';
 
 function lastSegment(key: string): string {
@@ -255,6 +257,8 @@ function FolderWorkspace({
   /** Whether more than the first page is loaded, so a full refresh would drop rows. */
   const pagedListing = useRef(false);
   const keyUpdates = useRef<Promise<void>>(Promise.resolve());
+  const pendingKeyApplies = useRef(0);
+  const keyOverflow = useRef(false);
   const [containerWidth, setContainerWidth] = useState(0);
   const [lasso, setLasso] = useState<LassoState | null>(null);
   const [draggingFiles, setDraggingFiles] = useState(false);
@@ -699,12 +703,25 @@ function FolderWorkspace({
       autoRefresh();
       return;
     }
+    // A large burst would mean one HEAD request per file. Past the cap, drop
+    // the queued key updates and run a single refresh instead.
+    if (keyOverflow.current || pendingKeyApplies.current >= MAX_KEY_APPLIES) {
+      keyOverflow.current = true;
+      autoRefresh();
+      return;
+    }
+    pendingKeyApplies.current += 1;
     keyUpdates.current = keyUpdates.current.then(async () => {
-      if (refreshing.current) return autoRefresh();
       try {
+        if (keyOverflow.current) return;
+        if (refreshing.current) return autoRefresh();
         if (!await applyUploadedKey(db, profile, prefix, key)) autoRefresh();
       } catch {
         autoRefresh();
+      } finally {
+        // Once the chain drains, later small uploads use the key path again.
+        pendingKeyApplies.current -= 1;
+        if (pendingKeyApplies.current === 0) keyOverflow.current = false;
       }
     });
   }, [db, profile, prefix, autoRefresh]);
