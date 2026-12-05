@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { checkProxyTarget } from './proxy';
 import {
+  privateHostCovered,
   proxyTargetPolicyFromEnv,
   resolveProxyAddresses,
   S3_PRIVATE_ORIGINS_ENV,
@@ -81,5 +82,19 @@ describe('proxy address validation', () => {
     ])).toEqual([{ address: '64:ff9b::5db8:d822', family: 6 }]);
     await expect(resolveProxyAddresses(url, async () => [])).rejects.toThrow();
     await expect(resolveProxyAddresses(url, async () => [{ address: '93.184.216.34', family: 6 }])).rejects.toThrow();
+  });
+
+  test('a private approval covers the origin and one bucket label, not deeper hosts or other ports', async () => {
+    const approved = new URL('https://s3.example.com:9021');
+    const policy = policyFor(approved.origin);
+    const privateLookup = async () => [{ address: '10.0.0.5', family: 4 }] as ProxyAddress[];
+    const reach = (target: string) => resolveProxyAddresses(new URL(target), privateLookup, policy, approved);
+    expect(await reach('https://archive.s3.example.com:9021')).toEqual([{ address: '10.0.0.5', family: 4 }]);
+    expect(await reach('https://s3.example.com:9021')).toEqual([{ address: '10.0.0.5', family: 4 }]);
+    await expect(reach('https://a.b.s3.example.com:9021')).rejects.toThrow('blocked by server policy');
+    await expect(reach('https://archive.s3.example.com:9022')).rejects.toThrow('blocked by server policy');
+    await expect(reach('http://archive.s3.example.com:9021')).rejects.toThrow('blocked by server policy');
+    await expect(reach('https://archive.other.example.com:9021')).rejects.toThrow('blocked by server policy');
+    expect(privateHostCovered(new URL('https://s3.example.com.evil.example.com:9021'), approved)).toBe(false);
   });
 });

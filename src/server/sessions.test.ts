@@ -1,5 +1,11 @@
 import { expect, test } from 'bun:test';
-import { SessionStore, SessionStoreCapacityError, type SessionMaterial } from './sessions';
+import {
+  MAX_LINKS_PER_SESSION,
+  MAX_MEDIA_PER_SESSION,
+  SessionStore,
+  SessionStoreCapacityError,
+  type SessionMaterial,
+} from './sessions';
 
 const MATERIAL: SessionMaterial = {
   endpoint: 'https://s3.example.com',
@@ -46,8 +52,11 @@ test('expiry frees session and preview capacity', () => {
   const previewSignal = store.useMedia(preview)!.session.signal;
   store.touch(expiring, 60_000); // Minting itself refreshes the session TTL.
 
-  for (let i = 2; i < 200; i++) store.create(MATERIAL);
-  for (let i = 2; i < 500; i++) store.mintMedia(retained, 'fixture');
+  const others: string[] = [];
+  for (let i = 2; i < 200; i++) others.push(store.create(MATERIAL));
+  // Spread the fixtures over live sessions: one session is capped well below the process-wide table.
+  const owners = [retained, ...others.slice(0, 20)];
+  for (let i = 2; i < 500; i++) store.mintMedia(owners[i % owners.length]!, 'fixture');
   expect(() => store.create(MATERIAL)).toThrow(SessionStoreCapacityError);
   expect(() => store.mintMedia(retained, 'fixture')).toThrow(SessionStoreCapacityError);
 
@@ -73,4 +82,28 @@ test('destroy aborts views that were already issued', () => {
   store.destroy(session);
   expect(view.signal?.aborted).toBe(true);
   expect(() => view.signal?.throwIfAborted()).toThrow();
+});
+
+test('one session cannot hold more than its share of preview grants', () => {
+  const store = new SessionStore(() => 1_000_000);
+  const busy = store.create(MATERIAL);
+  const other = store.create(MATERIAL);
+  const tokens = Array.from({ length: MAX_MEDIA_PER_SESSION }, (_, index) => store.mintMedia(busy, `object-${index}`)!);
+  expect(() => store.mintMedia(busy, 'one-too-many')).toThrow(SessionStoreCapacityError);
+  expect(store.mintMedia(other, 'object')).not.toBeNull();
+
+  expect(store.revokeMediaForSession(busy, tokens[0]!)).toBe(true);
+  expect(store.mintMedia(busy, 'after-revoke')).not.toBeNull();
+  expect(() => store.mintMedia(busy, 'full-again')).toThrow(SessionStoreCapacityError);
+});
+
+test('link creations are counted per session for its lifetime', () => {
+  const store = new SessionStore(() => 1_000_000);
+  const busy = store.create(MATERIAL);
+  const other = store.create(MATERIAL);
+  for (let index = 0; index < MAX_LINKS_PER_SESSION; index++) expect(store.noteLinkCreated(busy)).toBe(true);
+  expect(store.noteLinkCreated(busy)).toBe(false);
+  expect(store.noteLinkCreated(other)).toBe(true);
+  store.destroy(busy);
+  expect(store.noteLinkCreated(busy)).toBe(false);
 });

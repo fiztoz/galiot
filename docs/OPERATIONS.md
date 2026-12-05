@@ -13,7 +13,10 @@ Private S3 endpoints now require explicit operator approval. Before upgrading,
 set `GALIOT_S3_PRIVATE_ORIGINS` to the comma-separated **exact origins**
 (scheme, hostname, and port) of the private endpoints in use, for example
 `https://s3.example.com:9021`. Unlisted private endpoints are denied. Do not
-include paths, credentials, or wildcards. This approval does not permit
+include paths, credentials, or wildcards. An entry covers that exact origin,
+plus the virtual-hosted bucket host `<bucket>.<host>` (same scheme and port)
+for buckets without dots in their name. A bucket name with dots, or a host
+with more than one extra label, is not covered. This approval does not permit
 metadata or link-local addresses. Review the endpoint policy below before
 restarting the server.
 
@@ -94,8 +97,8 @@ browser vault; server sessions are memory-only.
 | `GALIOT_PORT` | Listen port. Default `8788`. |
 | `GALIOT_PROXY_TOKEN` / `GALIOT_GATE` | Access gate for a non-loopback bind. Not an S3 key. |
 | `GALIOT_PROXY_OPEN` / `GALIOT_GATE_OPEN` | Set to `1` to accept an unauthenticated public bind. Only if you understand what that exposes. |
-| `GALIOT_PUBLIC_ORIGINS` | Comma-separated browser origins for gate-free controls behind a reverse proxy, e.g. `https://galiot.example.com`. Preserve the public Host header. Direct connections to loopback, or to an IP address on an explicitly open listener, work without this setting. |
-| `GALIOT_S3_PRIVATE_ORIGINS` | Comma-separated exact HTTP(S) S3 origins allowed to resolve to loopback, RFC1918, carrier-grade NAT, or IPv6 ULA addresses, e.g. `https://s3.example.com:9021`. Unset denies those address classes. Paths, wildcards, and credentials are invalid. |
+| `GALIOT_PUBLIC_ORIGINS` | Comma-separated browser origins for gate-free controls behind a reverse proxy, e.g. `https://galiot.example.com`. Preserve the public Host header. Requires `GALIOT_GATE`, or `GALIOT_GATE_OPEN=1` when the reverse proxy itself authenticates every request; without either the server refuses to start. Direct connections to loopback, or to an IP address on an explicitly open listener, work without this setting. |
+| `GALIOT_S3_PRIVATE_ORIGINS` | Comma-separated exact HTTP(S) S3 origins allowed to resolve to loopback, RFC1918, carrier-grade NAT, or IPv6 ULA addresses, e.g. `https://s3.example.com:9021`. An entry also covers the virtual-hosted bucket host `<bucket>.<host>` for buckets without dots. Unset denies those address classes. Paths, wildcards, and credentials are invalid. |
 | `GALIOT_INSECURE_S3_ORIGINS` | Optional comma-separated list of exact HTTPS S3 origins for which the server skips certificate verification, e.g. `https://s3.example.com:9021`. Unset by default; prefer `NODE_EXTRA_CA_CERTS`. |
 | `GALIOT_HSTS_INCLUDE_SUBDOMAINS` | Set to `1` to add `includeSubDomains` to the HSTS header on HTTPS responses. Off by default; it pins every subdomain of the host to HTTPS. |
 | `GALIOT_HSTS_PRELOAD` | Set to `1` to add `preload` to the HSTS header. Needs `GALIOT_HSTS_INCLUDE_SUBDOMAINS=1`; ignored otherwise. Off by default. |
@@ -110,7 +113,14 @@ browser vault; server sessions are memory-only.
 | `GALIOT_LINK_KEY` | Required with `GALIOT_REDIS_URL`: a secret of at least 32 characters (`openssl rand -base64 32`), the same on every replica, never stored in Redis. It is mixed into every link record, so the Redis contents alone neither open a link nor create one that Galiot serves. Changing it ends every live link. Without Redis, each process makes its own. |
 
 A non-loopback bind refuses to start without a gate. On loopback no gate is
-needed, because only this machine can reach the listener.
+needed for direct local connections. A request that carries `Forwarded`,
+`X-Forwarded-For`, `X-Forwarded-Host` or `X-Real-IP` came through a proxy, so it
+is refused on a gate-free loopback listener: a reverse proxy on the same machine
+can reach the listener for every client it serves. Set `GALIOT_GATE` when a
+reverse proxy sits in front. `GALIOT_PUBLIC_ORIGINS` without a gate is refused at
+startup unless `GALIOT_GATE_OPEN=1` states that the proxy authenticates every
+request. A session may hold at most 50 preview grants and create at most 50
+share or upload links; the process-wide limits still apply.
 
 ### Conditional saves and moves
 
@@ -285,6 +295,8 @@ This is the whole point of the architecture, and the most common failure.
 - Public destination addresses are allowed by default. Loopback, RFC1918,
   carrier-grade NAT, and IPv6 ULA addresses require the operator to list the
   endpoint's exact scheme, host, and port in `GALIOT_S3_PRIVATE_ORIGINS`. The
+  approval also covers the virtual-hosted bucket host `<bucket>.<host>` for
+  buckets without dots, and nothing deeper. The
   exception is evaluated after every DNS resolution, and any unapproved answer
   rejects the whole request.
 - Link-local, metadata, multicast, reserved, benchmarking, and documentation

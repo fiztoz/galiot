@@ -126,6 +126,21 @@ export function privateTargetAllowed(url: URL, policy: ProxyTargetPolicy = DEFAU
   return policy.privateOrigins.has(url.origin);
 }
 
+/**
+ * Whether the host actually connected to falls under an approved private
+ * origin: the origin itself, or its virtual-hosted bucket host, which is
+ * `<bucket>.<host>` with one extra label, same scheme and port.
+ */
+export function privateHostCovered(url: URL, policyTarget: URL): boolean {
+  if (url.origin === policyTarget.origin) return true;
+  if (url.protocol !== policyTarget.protocol || url.port !== policyTarget.port) return false;
+  const suffix = '.' + unbracketHost(policyTarget.hostname);
+  const host = unbracketHost(url.hostname);
+  if (!host.endsWith(suffix)) return false;
+  const label = host.slice(0, host.length - suffix.length);
+  return label.length > 0 && !label.includes('.');
+}
+
 export class BlockedProxyTargetError extends Error {
   constructor() {
     super('This target address is blocked by server policy.');
@@ -148,7 +163,7 @@ export async function resolveProxyAddresses(
   const family = isIP(host);
   const addresses = family ? [{ address: host, family }] : await resolve(host);
   if (addresses.length === 0) throw new Error('The S3 endpoint did not resolve to an address.');
-  const allowPrivate = privateTargetAllowed(policyTarget, policy);
+  const allowPrivate = privateTargetAllowed(policyTarget, policy) && privateHostCovered(url, policyTarget);
   for (const candidate of addresses) {
     if (isIP(candidate.address) === 0 || isIP(candidate.address) !== candidate.family || isBlockedProxyHost(candidate.address, allowPrivate)) {
       throw new BlockedProxyTargetError();

@@ -74,6 +74,12 @@ an S3 credential and grants nothing in the bucket.
   previews and type sniffing) are bound to the issuing session: they are wiped
   when the vault locks or the session closes, and the preview hands its grant
   back as soon as the pane closes or the sniff sample is read.
+- Each session may hold at most 50 live preview grants and create at most 50
+  share or upload links; one client cannot fill the process-wide tables. The
+  process-wide limits remain.
+- `GALIOT_PUBLIC_ORIGINS` without a gate is accepted only with explicit open
+  mode (`GALIOT_GATE_OPEN=1`), which states that the reverse proxy
+  authenticates every request. Otherwise the server refuses to start.
 
 **Known boundaries**
 
@@ -85,7 +91,8 @@ an S3 credential and grants nothing in the bucket.
   pasted into a connection.
 - **Private S3 routing is operator-controlled.** Public destinations work by
   default. Loopback, private, carrier-grade NAT and IPv6 ULA destinations require
-  an exact `GALIOT_S3_PRIVATE_ORIGINS` entry; metadata and non-routable ranges
-  remain blocked.
+  an exact `GALIOT_S3_PRIVATE_ORIGINS` entry (plus its `<bucket>.<host>`
+  virtual-hosted form for buckets without dots); metadata and non-routable
+  ranges remain blocked.
 - Stored credentials are only as safe as that machine's browser profile and
   vault passphrase. Export a vault backup before wiping a browser.
