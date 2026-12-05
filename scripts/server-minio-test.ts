@@ -244,7 +244,7 @@ async function main(): Promise<void> {
   }
 
   // Multipart upload through /part, the path the transfer worker uses.
-  const partBytes = [0, 1].map((n) => {
+  const partBytes = [0, 1].map((n): Uint8Array<ArrayBuffer> => {
     const bytes = new Uint8Array(PART_SIZE);
     for (let i = 0; i < bytes.length; i += 1) bytes[i] = (i + n * 7) % 251;
     return bytes;
@@ -261,7 +261,7 @@ async function main(): Promise<void> {
     const response = await fetch(`${origin}/api/s3/sessions/${sessionId}/part?${query}`, {
       method: 'PUT',
       headers: gateHeaders(),
-      body: new Blob([partBytes[n] as Uint8Array]),
+      body: new Blob([partBytes[n]!]),
     });
     const eTag = response.headers.get('etag') ?? '';
     check(`part ${n + 1} uploaded with an ETag`, response.status === 200 && eTag.length > 0, `status ${response.status}`);

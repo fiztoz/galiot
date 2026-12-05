@@ -85,9 +85,9 @@ export function pickEncoding(acceptEncoding: string | null): AssetEncoding | nul
  * event loop. Hashed names are immutable, so the cache never goes stale.
  */
 export class CompressedAssets {
-  private readonly cache = new Map<string, Promise<Uint8Array>>();
+  private readonly cache = new Map<string, Promise<Uint8Array<ArrayBuffer>>>();
 
-  get(filePath: string, encoding: AssetEncoding, read: () => Promise<ArrayBuffer>): Promise<Uint8Array> {
+  get(filePath: string, encoding: AssetEncoding, read: () => Promise<ArrayBuffer>): Promise<Uint8Array<ArrayBuffer>> {
     const key = `${encoding}:${filePath}`;
     let pending = this.cache.get(key);
     if (!pending) {

@@ -54,7 +54,7 @@ function check(name: string, condition: boolean, detail = ''): void {
   }
 }
 
-function randomBytes(size: number, seed: number): Uint8Array {
+function randomBytes(size: number, seed: number): Uint8Array<ArrayBuffer> {
   const data = new Uint8Array(size);
   let state = seed >>> 0;
   for (let i = 0; i < size; i += 1) {
@@ -67,18 +67,7 @@ function randomBytes(size: number, seed: number): Uint8Array {
   return data;
 }
 
-function concat(chunks: Uint8Array[]): Uint8Array {
-  const total = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, offset);
-    offset += chunk.length;
-  }
-  return out;
-}
-
-async function getBytes(client: S3Client, key: string): Promise<Uint8Array> {
+async function getBytes(client: S3Client, key: string): Promise<Uint8Array<ArrayBuffer>> {
   const res = await client.getObject(key);
   if (!res.ok) throw new Error(`GET ${key} failed: ${res.status}`);
   return new Uint8Array(await res.arrayBuffer());
@@ -96,7 +85,7 @@ async function getBytes(client: S3Client, key: string): Promise<Uint8Array> {
 async function getWithEtag(
   client: S3Client,
   key: string,
-): Promise<{ bytes: Uint8Array; etag: string }> {
+): Promise<{ bytes: Uint8Array<ArrayBuffer>; etag: string }> {
   const res = await client.getObject(key);
   if (!res.ok) throw new Error(`GET ${key} failed: ${res.status}`);
   return {
@@ -110,7 +99,7 @@ async function testSinglePut(client: S3Client, id: string): Promise<void> {
   const key = `${config.prefix}${id}-single.bin`;
   const data = randomBytes(64 * 1024, 1234);
 
-  const result = await client.putObject(key, data, 'application/octet-stream');
+  const result = await client.putObject(key, data.buffer, 'application/octet-stream');
   check('PUT returns an ETag', Boolean(result.eTag), 'no ETag header');
 
   const downloaded = await getBytes(client, key);
@@ -279,7 +268,7 @@ async function testRangeRequests(client: S3Client, id: string): Promise<void> {
   console.log('\n5. range requests (resumable downloads)');
   const key = `${config.prefix}${id}-range.bin`;
   const data = randomBytes(256 * 1024, 31337);
-  await client.putObject(key, data, 'application/octet-stream');
+  await client.putObject(key, data.buffer, 'application/octet-stream');
 
   const start = 100_000;
   const end = 199_999;

@@ -1,0 +1,5 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "moduleDetection": "force" },
+  "include": ["scripts", "tests", "vite-env.d.ts"]
+}

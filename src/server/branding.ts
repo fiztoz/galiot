@@ -45,7 +45,7 @@ export interface BrandingConfig {
   tagline: string;
   /** Same-origin URL of the custom logo, or null for the built-in favicon. */
   logoUrl: string | null;
-  logo: { bytes: Uint8Array; contentType: string } | null;
+  logo: { bytes: Uint8Array<ArrayBuffer>; contentType: string } | null;
 }
 
 function cleanText(raw: string, max: number, label: string): string {

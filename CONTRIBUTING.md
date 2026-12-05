@@ -22,10 +22,11 @@ bun run build && bun run server   # production, serves dist/ and /api/s3 on :878
 
 ## Checks that must pass
 
-Run all three before opening a pull request — CI runs exactly these:
+Run all four before opening a pull request — CI runs exactly these:
 
 ```bash
-bun run type-check   # tsc --noEmit, strict
+bun run type-check   # tsc --noEmit, strict; covers src/, scripts/ and tests/
+bun run lint         # oxlint, React hook rules; new warnings fail
 bun test             # unit suites, 400+ tests, colocated *.test.ts
 bun run build        # vite build; dist/ must contain no .map files
 ```
