@@ -19,9 +19,16 @@
 # MinIO-quirk protocol suite (test:minio) is MinIO-specific and is not run here.
 #
 # Requirements: docker (colima or Docker Desktop), Bun, curl with --aws-sigv4,
-# and the image docker.io/zenko/cloudserver.
+# and the image docker.io/zenko/cloudserver. Override the image with
+# GALIOT_CLOUDSERVER_IMAGE.
 
 set -euo pipefail
+
+# Pinned by digest, not `latest`. This is what `latest` resolved to on
+# 2026-12-05 (last pushed 2022-04-22). No versioned tag points to it, so
+# Dependabot cannot bump it. It is a single-platform (amd64) manifest, which
+# matches the ubuntu-latest runners. Bump deliberately.
+IMAGE="${GALIOT_CLOUDSERVER_IMAGE:-docker.io/zenko/cloudserver@sha256:b53e57829cf7df357323e60a19c9f98d2218f1b7ccb1d7cea5761a5a227a9ee3}"
 
 CONTAINER="galiot-live-s3-$$"
 PORT="${GALIOT_MINIO_PORT:-9000}"
@@ -58,7 +65,7 @@ docker run -d --name "${CONTAINER}" \
   -p "127.0.0.1:${PORT}:8000" \
   -e SCALITY_ACCESS_KEY_ID -e SCALITY_SECRET_ACCESS_KEY \
   -e REMOTE_MANAGEMENT_DISABLE=1 \
-  docker.io/zenko/cloudserver:latest >/dev/null
+  "${IMAGE}" >/dev/null
 
 sigv4() {
   curl --aws-sigv4 'aws:amz:us-east-1:s3' --user "${GALIOT_S3_KEY}:${GALIOT_S3_SECRET}" "$@"
