@@ -37,6 +37,8 @@ export interface S3ClientOptions {
   signal?: AbortSignal;
   /** Server-only: allow conditional PUT for a verified session or its isolated probe. */
   allowConditionalPut?: boolean;
+  /** Server-only: the session's derived signing keys, owned and cleared by the session store. */
+  signingKeyCache?: Map<string, CryptoKey>;
 }
 
 /** Receives an already-signed request. The server pins DNS before connecting. */
@@ -285,7 +287,7 @@ async function confirmedETag(res: Response, operation: string, root: string): Pr
 export function s3ClientForProfile(
   profile: S3ProfileConfig,
   creds: CredentialPlaintext,
-  options?: Pick<S3ClientOptions, 'direct' | 'dispatch' | 'signal' | 'allowConditionalPut'>,
+  options?: Pick<S3ClientOptions, 'direct' | 'dispatch' | 'signal' | 'allowConditionalPut' | 'signingKeyCache'>,
 ): S3Client {
   return new S3Client({
     endpoint: profile.endpoint,
@@ -301,6 +303,7 @@ export function s3ClientForProfile(
     dispatch: options?.dispatch,
     signal: options?.signal,
     allowConditionalPut: options?.allowConditionalPut,
+    signingKeyCache: options?.signingKeyCache,
   });
 }
 
@@ -324,6 +327,7 @@ export class S3Client {
       sessionToken: options.sessionToken,
       region: options.region,
       service: 's3',
+      signingKeyCache: options.signingKeyCache,
     });
     this.endpoint = options.endpoint.replace(/\/$/, '');
     this.bucket = options.bucket;

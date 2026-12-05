@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test';
+import { AwsClient } from '../lib/aws4fetch';
 import {
   MAX_LINKS_PER_SESSION,
   MAX_MEDIA_PER_SESSION,
@@ -106,4 +107,46 @@ test('link creations are counted per session for its lifetime', () => {
   expect(store.noteLinkCreated(other)).toBe(true);
   store.destroy(busy);
   expect(store.noteLinkCreated(busy)).toBe(false);
+});
+
+async function derive(cache: Map<string, CryptoKey> | undefined): Promise<void> {
+  await new AwsClient({ accessKeyId: 'a', secretAccessKey: 's', region: 'us-east-1', service: 's3', signingKeyCache: cache })
+    .sign('https://s3.example.com/archive/object', { method: 'GET' });
+}
+
+test('signing keys die with their session and are never shared between sessions', async () => {
+  const store = new SessionStore(() => 1_000_000);
+  const first = store.create(MATERIAL);
+  const second = store.create(MATERIAL);
+  const view = store.use(first)!;
+  const other = store.use(second)!;
+  expect(view.signingKeys).not.toBe(other.signingKeys);
+  expect(store.use(first)!.signingKeys).toBe(view.signingKeys);
+  await derive(view.signingKeys);
+  await derive(other.signingKeys);
+  expect(view.signingKeys!.size).toBe(1);
+
+  store.destroy(first);
+  expect(view.signingKeys!.size).toBe(0);
+  expect(other.signingKeys!.size).toBe(1);
+});
+
+test('a preview grant owns its signing keys, cleared on revoke and on session end', async () => {
+  const store = new SessionStore(() => 1_000_000);
+  const session = store.create(MATERIAL);
+  const sessionKeys = store.use(session)!.signingKeys!;
+  const revoked = store.mintMedia(session, 'one')!;
+  const kept = store.mintMedia(session, 'two')!;
+  const revokedKeys = store.useMedia(revoked)!.session.signingKeys!;
+  const keptKeys = store.useMedia(kept)!.session.signingKeys!;
+  expect(revokedKeys).not.toBe(sessionKeys);
+  expect(revokedKeys).not.toBe(keptKeys);
+  await derive(revokedKeys);
+  await derive(keptKeys);
+
+  expect(store.revokeMediaForSession(session, revoked)).toBe(true);
+  expect(revokedKeys.size).toBe(0);
+  expect(keptKeys.size).toBe(1);
+  store.destroy(session);
+  expect(keptKeys.size).toBe(0);
 });

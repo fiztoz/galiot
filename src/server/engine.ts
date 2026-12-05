@@ -58,5 +58,6 @@ export function clientForSession(
     dispatch: pinnedDispatch(lookup, forward, policy, new URL(session.endpoint)),
     signal,
     allowConditionalPut,
+    signingKeyCache: session.signingKeys,
   });
 }

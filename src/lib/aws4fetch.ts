@@ -6,6 +6,13 @@ export interface AwsClientOptions {
   service?: string;
   retries?: number;
   initRetryMs?: number;
+  /**
+   * Caller-owned cache of derived signing keys, keyed by date/region/service.
+   * It holds only the final non-extractable HMAC key, never the secret, and
+   * keeps at most `MAX_SIGNING_KEYS` entries. The caller clears it when the
+   * secret is retired. Omit it and every request derives its own key.
+   */
+  signingKeyCache?: Map<string, CryptoKey>;
 }
 
 export interface AwsSignOptions {
@@ -26,6 +33,9 @@ export interface AwsSignOptions {
 }
 
 const encoder = new TextEncoder();
+
+/** The signing key changes daily, so a handful of entries covers a date rollover. */
+const MAX_SIGNING_KEYS = 4;
 
 const HOST_SERVICES: Record<string, string> = {
   appstream2: 'appstream',
@@ -91,8 +101,10 @@ export class AwsClient {
   public sessionToken: string | undefined;
   public service: string | undefined;
   public region: string | undefined;
+  private readonly signingKeyCache: Map<string, CryptoKey> | undefined;
 
   constructor(options: AwsClientOptions) {
+    this.signingKeyCache = options.signingKeyCache;
     this.accessKeyId = options.accessKeyId;
     this.secretAccessKey = options.secretAccessKey;
     this.sessionToken = options.sessionToken;
@@ -200,11 +212,7 @@ export class AwsClient {
     const canonicalRequestHash = await hash(canonicalRequest);
     const stringToSign = `AWS4-HMAC-SHA256\n${datetime}\n${credentialScope}\n${canonicalRequestHash}`;
 
-    const kDate = await hmac(`AWS4${this.secretAccessKey}`, date);
-    const kRegion = await hmac(kDate, region);
-    const kService = await hmac(kRegion, service);
-    const kSigning = await hmac(kService, 'aws4_request');
-    const signature = hex(await hmac(kSigning, stringToSign));
+    const signature = hex(await hmac(await this.signingKey(date, region, service), stringToSign));
 
     if (signQuery) {
         url.searchParams.set('X-Amz-Signature', signature);
@@ -222,6 +230,27 @@ export class AwsClient {
       headers,
       body: init.body,
     });
+  }
+
+  /** The SigV4 signing key for one day, region and service, from the cache when there is one. */
+  private async signingKey(date: string, region: string, service: string): Promise<CryptoKey | ArrayBuffer> {
+    const cache = this.signingKeyCache;
+    const cacheKey = `${date}/${region}/${service}`;
+    const cached = cache?.get(cacheKey);
+    if (cached) return cached;
+    const kDate = await hmac(`AWS4${this.secretAccessKey}`, date);
+    const kRegion = await hmac(kDate, region);
+    const kService = await hmac(kRegion, service);
+    const kSigning = await hmac(kService, 'aws4_request');
+    if (!cache) return kSigning;
+    const key = await crypto.subtle.importKey('raw', kSigning, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    while (cache.size >= MAX_SIGNING_KEYS) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+    cache.set(cacheKey, key);
+    return key;
   }
 
   public async fetch(input: RequestInfo | URL, init?: RequestInit & AwsSignOptions): Promise<Response> {

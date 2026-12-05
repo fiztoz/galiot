@@ -50,6 +50,12 @@ export interface SessionView {
   sessionToken?: string;
   /** Stops dispatch when the session or read grant supplying this view ends. */
   signal?: AbortSignal;
+  /**
+   * Derived SigV4 signing keys for this session or grant only. Non-extractable,
+   * bounded by `AwsClient`, and cleared with the secret bytes. Never share it
+   * across sessions.
+   */
+  signingKeys?: Map<string, CryptoKey>;
 }
 
 interface SessionRecord {
@@ -66,6 +72,7 @@ interface SessionRecord {
   accessKeyId: Uint8Array;
   secretAccessKey: Uint8Array;
   sessionToken?: Uint8Array;
+  signingKeys: Map<string, CryptoKey>;
   expiresAt: number;
   /** Share and upload links created through this session. Never decremented. */
   linksCreated: number;
@@ -88,6 +95,7 @@ interface MediaGrant {
   accessKeyId: Uint8Array;
   secretAccessKey: Uint8Array;
   sessionToken?: Uint8Array;
+  signingKeys: Map<string, CryptoKey>;
   key: string;
   versionId?: string;
   expiresAt: number;
@@ -139,6 +147,7 @@ export class SessionStore {
       accessKeyId: encode(material.accessKeyId),
       secretAccessKey: encode(material.secretAccessKey),
       sessionToken: material.sessionToken ? encode(material.sessionToken) : undefined,
+      signingKeys: new Map(),
       expiresAt,
       linksCreated: 0,
     });
@@ -172,6 +181,7 @@ export class SessionStore {
       secretAccessKey: decode(record.secretAccessKey),
       sessionToken: record.sessionToken ? decode(record.sessionToken) : undefined,
       signal: record.abort.signal,
+      signingKeys: record.signingKeys,
     };
   }
 
@@ -215,6 +225,7 @@ export class SessionStore {
     wipe(record.accessKeyId);
     wipe(record.secretAccessKey);
     wipe(record.sessionToken);
+    record.signingKeys.clear();
     this.sessions.delete(id);
     // Preview grants must not outlive the session that minted them.
     for (const [token, grant] of this.media) {
@@ -266,6 +277,8 @@ export class SessionStore {
       accessKeyId: encode(session.accessKeyId),
       secretAccessKey: encode(session.secretAccessKey),
       sessionToken: session.sessionToken ? encode(session.sessionToken) : undefined,
+      // A grant owns its own cache: it can outlive neither the session nor a revoke.
+      signingKeys: new Map(),
       key,
       versionId: opts.versionId,
       expiresAt,
@@ -284,6 +297,7 @@ export class SessionStore {
     wipe(grant.accessKeyId);
     wipe(grant.secretAccessKey);
     wipe(grant.sessionToken);
+    grant.signingKeys.clear();
     this.media.delete(token);
     return true;
   }
@@ -305,6 +319,7 @@ export class SessionStore {
         accessKeyId: decode(grant.accessKeyId),
         secretAccessKey: decode(grant.secretAccessKey),
         sessionToken: grant.sessionToken ? decode(grant.sessionToken) : undefined,
+        signingKeys: grant.signingKeys,
       },
       key: grant.key,
       versionId: grant.versionId,
