@@ -56,6 +56,16 @@ assert_render_fails() { # label, args...
   ok "negative render rejected: $label"
 }
 
+assert_schema_rejects() { # label, args...: must fail on values.schema.json, not on a template rule
+  local label="$1"; shift
+  if tpl "$@" >"$WORK/negative.yaml" 2>"$WORK/negative.err"; then
+    echo "FAIL: render should have failed: $label"; exit 1
+  fi
+  grep -q "specifications of the schema" "$WORK/negative.err" \
+    || { echo "FAIL: $label failed, but not on the values schema"; exit 1; }
+  ok "schema rejected: $label"
+}
+
 echo "== helm lint =="
 helm lint "$CHART" --set gate.value="$GATE" --quiet
 ok "lint"
@@ -269,6 +279,17 @@ assert_contains "$WORK/port.yaml" 'value: "9000"' "GALIOT_PORT follows service.p
 assert_contains "$WORK/port.yaml" 'containerPort: 9000' "containerPort follows service.port"
 tpl --set gate.value="$GATE" --set image.digest=sha256:abc123 > "$WORK/digest.yaml"
 assert_contains "$WORK/digest.yaml" 'image: ghcr.io/fiztoz/galiot@sha256:abc123' "digest pin wins over tag"
+tpl --set gate.value="$GATE" --set image.digest=sha256:abc123 --set image.tag=0.5.1 > "$WORK/digest-and-tag.yaml"
+assert_contains "$WORK/digest-and-tag.yaml" 'image: ghcr.io/fiztoz/galiot@sha256:abc123' "digest pin wins over an explicit tag"
+assert_contains "$WORK/default.yaml" 'image: ghcr.io/fiztoz/galiot@sha256:[0-9a-f]\{64\}$' "default image is the annotated digest"
+tpl --set gate.value="$GATE" --set image.tag=0.5.1 > "$WORK/tag.yaml"
+assert_contains "$WORK/tag.yaml" 'image: ghcr.io/fiztoz/galiot:0.5.1$' "explicit tag beats the annotated digest"
+assert_absent "$WORK/tag.yaml" 'image: ghcr.io/fiztoz/galiot@' "explicit tag renders no digest"
+# Without the annotation the chart falls back to the appVersion tag.
+cp -R "$CHART" "$WORK/chart-no-annotation"
+sed -i.bak '/^annotations:/,/galiot\/image-digest:/d' "$WORK/chart-no-annotation/Chart.yaml"
+helm template galiot "$WORK/chart-no-annotation" --set gate.value="$GATE" > "$WORK/no-annotation.yaml"
+assert_contains "$WORK/no-annotation.yaml" 'image: ghcr.io/fiztoz/galiot:[0-9][0-9.]*$' "no annotation falls back to the appVersion tag"
 
 echo "== case 9: branding (name + inline SVG logo) =="
 cat > "$WORK/branding-values.yaml" <<EOF
@@ -546,6 +567,14 @@ assert_render_fails "empty link key Secret key" --set gate.value="$GATE" --set l
   --set linkStore.key.existingSecret=my-link-key --set linkStore.key.existingSecretKey=""
 assert_render_fails "Valkey persistence without a size" --set gate.value="$GATE" --set linkStore.valkey.enabled=true \
   --set linkStore.valkey.persistence.enabled=true --set linkStore.valkey.persistence.size=""
+# values.schema.json rejects a misspelled key under a strict object.
+assert_schema_rejects "misspelled linkStore.valkey.persistence key" --set gate.value="$GATE" --set linkStore.valkey.persistance.enabled=true
+assert_schema_rejects "misspelled pdb key" --set gate.value="$GATE" --set pdb.maxUnavaliable=1
+assert_schema_rejects "misspelled networkPolicy key" --set gate.value="$GATE" --set networkPolicy.ingresFrom=null
+assert_schema_rejects "misspelled gateway.sessionPersistence key" --set gate.value="$GATE" --set gateway.sessionPersistance.enabled=true
+assert_schema_rejects "misspelled linkStore.valkey.networkPolicy key" --set gate.value="$GATE" --set linkStore.valkey.networkPolicy.enable=false
+assert_schema_rejects "wrong type: replicaCount as a string" --set gate.value="$GATE" --set-string replicaCount=2
+assert_schema_rejects "wrong type: pdb.maxUnavailable as a boolean" --set gate.value="$GATE" --set pdb.maxUnavailable=true
 
 KUBECONFORM="${KUBECONFORM:-$(command -v kubeconform || true)}"
 if [[ -n "$KUBECONFORM" ]]; then

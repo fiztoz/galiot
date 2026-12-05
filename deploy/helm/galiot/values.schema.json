@@ -1,0 +1,225 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Galiot chart values",
+  "description": "Catches a misspelled key under linkStore, gateway, pdb or networkPolicy (those objects reject unknown keys) and wrong types. The top level stays open so an umbrella chart can pass `global`. templates/_helpers.tpl (galiot.validateConfig) holds the rules that depend on several values together; this schema is never stricter than it, except that it rejects a value of the wrong type.",
+  "type": "object",
+  "additionalProperties": true,
+  "definitions": {
+    "nullableString": { "type": ["string", "null"] },
+    "boolean": { "type": "boolean" },
+    "nullableBoolean": { "type": ["boolean", "null"] },
+    "intOrString": { "type": ["integer", "string"] }
+  },
+  "properties": {
+    "replicaCount": { "type": "integer", "minimum": 0 },
+    "externalPinning": { "$ref": "#/definitions/nullableBoolean" },
+    "image": {
+      "type": "object",
+      "properties": {
+        "repository": { "type": "string" },
+        "tag": { "$ref": "#/definitions/nullableString" },
+        "digest": { "$ref": "#/definitions/nullableString" },
+        "pullPolicy": { "type": "string" }
+      }
+    },
+    "testImage": { "$ref": "#/definitions/nullableString" },
+    "imagePullSecrets": { "type": "array", "items": { "type": "object" } },
+    "nameOverride": { "$ref": "#/definitions/nullableString" },
+    "fullnameOverride": { "$ref": "#/definitions/nullableString" },
+    "gate": {
+      "type": "object",
+      "properties": {
+        "value": { "type": ["string", "number", "null"] },
+        "existingSecret": { "$ref": "#/definitions/nullableString" },
+        "existingSecretKey": { "$ref": "#/definitions/nullableString" },
+        "open": { "$ref": "#/definitions/boolean" }
+      }
+    },
+    "branding": {
+      "type": "object",
+      "properties": {
+        "name": { "$ref": "#/definitions/nullableString" },
+        "tagline": { "$ref": "#/definitions/nullableString" },
+        "logo": {
+          "type": "object",
+          "properties": {
+            "svg": { "$ref": "#/definitions/nullableString" },
+            "existingConfigMap": { "$ref": "#/definitions/nullableString" },
+            "key": { "$ref": "#/definitions/nullableString" }
+          }
+        }
+      }
+    },
+    "preset": {
+      "type": "object",
+      "properties": {
+        "endpoint": { "$ref": "#/definitions/nullableString" },
+        "region": { "$ref": "#/definitions/nullableString" },
+        "pathStyle": { "$ref": "#/definitions/nullableBoolean" }
+      }
+    },
+    "linkStore": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "redis": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "existingSecret": { "$ref": "#/definitions/nullableString" },
+            "existingSecretKey": { "$ref": "#/definitions/nullableString" }
+          }
+        },
+        "valkey": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "$ref": "#/definitions/nullableBoolean" },
+            "image": { "$ref": "#/definitions/nullableString" },
+            "auth": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "existingSecret": { "$ref": "#/definitions/nullableString" },
+                "existingSecretKey": { "$ref": "#/definitions/nullableString" }
+              }
+            },
+            "persistence": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": { "$ref": "#/definitions/nullableBoolean" },
+                "size": { "$ref": "#/definitions/nullableString" },
+                "storageClass": { "$ref": "#/definitions/nullableString" }
+              }
+            },
+            "maxMemory": { "type": ["string", "integer"] },
+            "resources": { "type": "object" },
+            "networkPolicy": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": { "$ref": "#/definitions/nullableBoolean" }
+              }
+            },
+            "nodeSelector": { "type": "object" },
+            "tolerations": { "type": "array" },
+            "affinity": { "type": "object" }
+          }
+        },
+        "key": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "existingSecret": { "$ref": "#/definitions/nullableString" },
+            "existingSecretKey": { "$ref": "#/definitions/nullableString" }
+          }
+        }
+      }
+    },
+    "serviceAccount": {
+      "type": "object",
+      "properties": {
+        "create": { "$ref": "#/definitions/boolean" },
+        "name": { "$ref": "#/definitions/nullableString" },
+        "annotations": { "type": "object" },
+        "automountServiceAccountToken": { "$ref": "#/definitions/boolean" }
+      }
+    },
+    "service": {
+      "type": "object",
+      "properties": {
+        "type": { "type": "string" },
+        "port": { "type": "integer" },
+        "annotations": { "type": "object" },
+        "sessionAffinity": { "enum": ["", "None", "ClientIP"] },
+        "sessionAffinityTimeoutSeconds": { "type": "integer" }
+      }
+    },
+    "ingress": {
+      "type": "object",
+      "properties": {
+        "enabled": { "$ref": "#/definitions/boolean" },
+        "className": { "$ref": "#/definitions/nullableString" },
+        "annotations": { "type": "object" },
+        "hosts": { "type": "array" },
+        "tls": { "type": "array" },
+        "stickySessions": { "$ref": "#/definitions/nullableBoolean" }
+      }
+    },
+    "gateway": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "$ref": "#/definitions/boolean" },
+        "parentRefs": { "type": "array" },
+        "hostnames": { "type": "array" },
+        "extraRules": { "type": "array" },
+        "sessionPersistence": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "$ref": "#/definitions/nullableBoolean" },
+            "sessionName": { "$ref": "#/definitions/nullableString" },
+            "provider": { "enum": ["gatewayAPI", "envoyGateway"] },
+            "envoyGateway": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "cookieTTL": { "$ref": "#/definitions/nullableString" },
+                "extraSpec": { "type": ["object", "null"] }
+              }
+            }
+          }
+        },
+        "referenceGrant": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "create": { "$ref": "#/definitions/boolean" },
+            "namespace": { "$ref": "#/definitions/nullableString" }
+          }
+        }
+      }
+    },
+    "podSecurityContext": { "type": "object" },
+    "securityContext": { "type": "object" },
+    "resources": { "type": "object" },
+    "rateLimit": {
+      "type": "object",
+      "properties": {
+        "sessionsPerMinute": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    },
+    "extraEnv": { "type": "array", "items": { "type": "object" } },
+    "extraVolumes": { "type": "array" },
+    "extraVolumeMounts": { "type": "array" },
+    "nodeSelector": { "type": "object" },
+    "tolerations": { "type": "array" },
+    "affinity": { "type": "object" },
+    "topologySpreadConstraints": { "type": ["array", "null"] },
+    "podAnnotations": { "type": "object" },
+    "podLabels": { "type": "object" },
+    "priorityClassName": { "$ref": "#/definitions/nullableString" },
+    "terminationGracePeriodSeconds": { "type": "integer", "minimum": 0 },
+    "revisionHistoryLimit": { "type": "integer", "minimum": 0 },
+    "pdb": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "create": { "$ref": "#/definitions/nullableBoolean" },
+        "minAvailable": { "$ref": "#/definitions/intOrString" },
+        "maxUnavailable": { "$ref": "#/definitions/intOrString" }
+      }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "$ref": "#/definitions/boolean" },
+        "ingressFrom": { "type": "array" },
+        "egress": { "type": ["array", "null"] }
+      }
+    }
+  }
+}

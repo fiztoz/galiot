@@ -526,6 +526,39 @@ through this policy. Other matching policies can still allow traffic.
 `egress: [{}]` explicitly allows all destinations and ports.
 [Kubernetes NetworkPolicies](https://kubernetes.io/docs/concepts/services-networking/network-policies/)
 
+## Image
+
+The chart deploys `ghcr.io/fiztoz/galiot`, which `release.yml` publishes for
+`linux/amd64` and `linux/arm64`, so the pods schedule on arm64 nodes. Images
+published before multi-arch releases began, including 0.6.3, the appVersion at
+the time of writing, are single-platform (amd64): on arm64 nodes use a release
+whose `docker buildx imagetools inspect` output lists `linux/arm64`.
+
+By default the chart deploys the image by digest, not by tag. A tag can be
+pushed again, so nodes could run different builds under one tag; a digest names
+exactly one. `Chart.yaml` carries the manifest digest of the appVersion image in
+the `galiot/image-digest` annotation. The first match wins:
+
+1. `image.digest`: renders `repository@digest`.
+2. `image.tag`: renders `repository:tag`. Use this to stay on a tag you pin today.
+3. The `galiot/image-digest` annotation: renders `repository@digest`. This is the default.
+4. The appVersion tag, when the annotation is missing.
+
+`chart-release.yml` refuses to publish a chart whose annotation differs from the
+digest GHCR holds for `ghcr.io/fiztoz/galiot:<appVersion>`. To release: push the
+`v*` tag (the image is published and its digest is printed in the job summary),
+set `appVersion` and the annotation in `Chart.yaml`, then push the `chart-v*` tag.
+Read the digest yourself with
+`docker buildx imagetools inspect ghcr.io/fiztoz/galiot:<appVersion>`.
+
+## Values schema
+
+`values.schema.json` makes Helm reject a misspelled key under `linkStore`,
+`gateway`, `pdb` and `networkPolicy` (for example `pdb.maxUnavaliable`) and a
+value of the wrong type, instead of rendering and silently ignoring it. The top
+level stays open so an umbrella chart can pass `global`. Rules that depend on
+several values together (gate mode, replicas and pinning) stay in the templates.
+
 ## Verify
 
 ```bash
@@ -549,7 +582,7 @@ if the mirror requires credentials. [Bun Docker images](https://bun.com/docs/ins
 | Value | Default | Meaning |
 |---|---|---|
 | `replicaCount` | `1` | Pods; 0 stops serving. Above 1 needs a link store and pinned browsers (see [Two or more replicas](#two-or-more-replicas)) |
-| `image.repository` / `image.tag` / `image.digest` | `ghcr.io/fiztoz/galiot` / appVersion / `""` | Image; digest wins over tag |
+| `image.repository` / `image.tag` / `image.digest` | `ghcr.io/fiztoz/galiot` / `""` / `""` | Image; first match of digest, tag, the `galiot/image-digest` annotation, appVersion (see [Image](#image)) |
 | `gate.value` | `""` | Chart-managed gate Secret |
 | `gate.existingSecret` / `gate.existingSecretKey` | `""` / `gate` | Bring-your-own gate Secret |
 | `gate.open` | `false` | DANGER: unauthenticated bind |

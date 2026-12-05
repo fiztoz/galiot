@@ -10,6 +10,13 @@ type: application
 # container image (see .github/workflows/release.yml).
 version: 0.7.2
 appVersion: "0.6.3"
+annotations:
+  # Manifest digest of ghcr.io/fiztoz/galiot:<appVersion>. The chart deploys
+  # this digest unless image.digest or image.tag is set. Update it with every
+  # appVersion bump: chart-release.yml refuses to publish a chart whose
+  # annotation differs from the registry. Get it with:
+  #   docker buildx imagetools inspect ghcr.io/fiztoz/galiot:<appVersion>
+  galiot/image-digest: "sha256:8289a75db6dea936b64cf2947728069b933644336a616850e6f012086878ca2c"
 kubeVersion: ">=1.25.0-0"
 keywords:
   - s3

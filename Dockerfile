@@ -2,11 +2,14 @@
 # the bucket. A public bind requires GALIOT_PROXY_TOKEN or GALIOT_GATE at
 # runtime (the server refuses to start without one). Do not bake the gate into
 # the image.
-# Pinned by digest, matching the SHA-pin policy used for actions and tools.
-FROM oven/bun:1.4.2@sha256:9114c058aeae42162ee16dd5084b95fe9473970bb6bcb5b232ab1630f0546895 AS base
+# Pinned by digest, matching the SHA-pin policy used for actions and tools. The
+# digest is a multi-platform index (linux/amd64 and linux/arm64).
+#
+# The build stage runs on the build machine's own architecture: its output
+# (dist/ and server.js) is platform-independent JavaScript. The final stage only
+# copies files, so a multi-arch build needs no emulation.
+FROM --platform=$BUILDPLATFORM oven/bun:1.4.2@sha256:9114c058aeae42162ee16dd5084b95fe9473970bb6bcb5b232ab1630f0546895 AS build
 WORKDIR /app
-
-FROM base AS build
 COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile
 COPY index.html vite.config.ts tsconfig.json ./
@@ -15,6 +18,10 @@ COPY public/ ./public/
 COPY scripts/server.ts scripts/copy-pdfjs-assets.ts scripts/buildMarker.ts ./scripts/
 RUN bun run build
 RUN bun build scripts/server.ts --target=bun --outfile=server.js
+
+# Final stage: the target platform's own base image (no --platform override).
+FROM oven/bun:1.4.2@sha256:9114c058aeae42162ee16dd5084b95fe9473970bb6bcb5b232ab1630f0546895 AS base
+WORKDIR /app
 
 FROM base
 COPY --from=build /app/dist ./dist

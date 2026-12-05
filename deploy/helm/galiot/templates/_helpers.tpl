@@ -47,12 +47,19 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
 {{- end }}
 
-{{/* Image reference: digest pin wins over tag; tag defaults to appVersion. */}}
+{{/* Image reference. Precedence: image.digest, then an explicit image.tag,
+then the chart's galiot/image-digest annotation (the manifest digest of the
+appVersion image, checked by chart-release.yml), then the appVersion tag. */}}
 {{- define "galiot.image" -}}
+{{- $annotated := (index (.Chart.Annotations | default dict) "galiot/image-digest") | default "" -}}
 {{- if .Values.image.digest }}
 {{- printf "%s@%s" .Values.image.repository .Values.image.digest }}
+{{- else if .Values.image.tag }}
+{{- printf "%s:%s" .Values.image.repository .Values.image.tag }}
+{{- else if $annotated }}
+{{- printf "%s@%s" .Values.image.repository $annotated }}
 {{- else }}
-{{- printf "%s:%s" .Values.image.repository (.Values.image.tag | default .Chart.AppVersion) }}
+{{- printf "%s:%s" .Values.image.repository .Chart.AppVersion }}
 {{- end }}
 {{- end }}
 

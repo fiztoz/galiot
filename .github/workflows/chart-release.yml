@@ -47,15 +47,34 @@ jobs:
         run: bash scripts/helm-check.sh
 
       # A chart whose appVersion image was never published deploys broken pods.
+      # The chart also deploys that image by digest (the galiot/image-digest
+      # annotation), so the annotation must match what the registry holds.
+      # Release order: push the v* tag (release.yml publishes the image), set
+      # appVersion and the annotation, then push the chart-v* tag.
       - name: appVersion image must already exist
         run: |
           set -euo pipefail
           app_version="$(helm show chart deploy/helm/galiot | awk '$1 == "appVersion:" { print $2 }' | tr -d '"')"
+          annotated="$(helm show chart deploy/helm/galiot | awk '$1 == "galiot/image-digest:" { print $2 }' | tr -d '"')"
           token="$(curl -sf 'https://ghcr.io/token?scope=repository:fiztoz/galiot:pull' | jq -r .token)"
-          curl -fsS -o /dev/null -H "Authorization: Bearer $token" \
+          headers="$(curl -fsS -D - -o /dev/null -H "Authorization: Bearer $token" \
             -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json' \
-            "https://ghcr.io/v2/fiztoz/galiot/manifests/${app_version}" \
+            "https://ghcr.io/v2/fiztoz/galiot/manifests/${app_version}")" \
             || { echo "::error::could not verify image ghcr.io/fiztoz/galiot:${app_version} in GHCR"; exit 1; }
+          actual="$(printf '%s\n' "$headers" | tr -d '\r' | awk 'tolower($1) == "docker-content-digest:" { print $2 }')"
+          hint="Get it with: docker buildx imagetools inspect ghcr.io/fiztoz/galiot:${app_version} --format '{{json .Manifest}}' (field digest), then set Chart.yaml annotation galiot/image-digest."
+          if [ -z "$actual" ]; then
+            echo "::error::GHCR returned no Docker-Content-Digest for ghcr.io/fiztoz/galiot:${app_version}"
+            exit 1
+          fi
+          if [ -z "$annotated" ]; then
+            echo "::error::Chart.yaml annotation galiot/image-digest is empty; the registry digest for ${app_version} is ${actual}. ${hint}"
+            exit 1
+          fi
+          if [ "$annotated" != "$actual" ]; then
+            echo "::error::Chart.yaml annotation galiot/image-digest is ${annotated} but ghcr.io/fiztoz/galiot:${app_version} is ${actual}. ${hint}"
+            exit 1
+          fi
 
       - name: Package and push to GHCR (OCI)
         env:
