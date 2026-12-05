@@ -31,6 +31,81 @@ function decodeEntities(value: string): string {
   });
 }
 
+const WORD = /\w/;
+const SPACE = /\s/;
+
+/** Index just past an optional `prefix:` (ASCII word characters and `-`) at `from`. */
+function skipPrefix(xml: string, from: number): number {
+  let end = from;
+  while (end < xml.length) {
+    const ch = xml.charAt(end);
+    if (ch !== '-' && !WORD.test(ch)) break;
+    end += 1;
+  }
+  return end > from && xml.charAt(end) === ':' ? end + 1 : from;
+}
+
+/**
+ * Raw inner text of each `<tag>` element, in document order, optionally stopping
+ * after `limit` matches.
+ *
+ * Uses `indexOf` and single-character tests only, so every position of the input
+ * is examined a bounded number of times. Two early exits keep it linear: with no
+ * `>` after an opening tag, no later opening tag can complete either; with no
+ * matching closing tag after an opening tag, no later opening tag has one.
+ *
+ * Semantics: an optional namespace prefix on either tag; the name must be
+ * followed by `>` or whitespace (anything up to the next `>` counts as
+ * attributes, so `<Tag a="1"/>` opens an element); the first closing tag ends a
+ * match; matching resumes after the closing tag.
+ */
+function scanElements(xml: string, tag: string, limit = Infinity): string[] {
+  const found: string[] = [];
+  let pos = 0;
+
+  while (found.length < limit) {
+    const lt = xml.indexOf('<', pos);
+    if (lt < 0) break;
+    pos = lt + 1;
+
+    const nameStart = skipPrefix(xml, lt + 1);
+    if (!xml.startsWith(tag, nameStart)) continue;
+    const afterName = nameStart + tag.length;
+    const next = xml.charAt(afterName);
+
+    let innerStart: number;
+    if (next === '>') {
+      innerStart = afterName + 1;
+    } else if (next !== '' && SPACE.test(next)) {
+      const gt = xml.indexOf('>', afterName + 1);
+      if (gt < 0) break;
+      innerStart = gt + 1;
+    } else {
+      continue;
+    }
+
+    let scan = innerStart;
+    let closeStart = -1;
+    let closeEnd = -1;
+    while (closeStart < 0) {
+      const candidate = xml.indexOf('</', scan);
+      if (candidate < 0) break;
+      const closeNameStart = skipPrefix(xml, candidate + 2);
+      if (xml.startsWith(tag, closeNameStart) && xml.charAt(closeNameStart + tag.length) === '>') {
+        closeStart = candidate;
+        closeEnd = closeNameStart + tag.length + 1;
+      } else {
+        scan = candidate + 1;
+      }
+    }
+    if (closeStart < 0) break;
+
+    found.push(xml.slice(innerStart, closeStart));
+    pos = closeEnd;
+  }
+  return found;
+}
+
 /**
  * Returns the text content of every `<tag>` element, document order preserved.
  *
@@ -40,22 +115,16 @@ function decodeEntities(value: string): string {
  * `parseInt`, which tolerates surrounding whitespace).
  */
 export function xmlTextValues(xml: string, tag: string): string[] {
-  const pattern = new RegExp(`<(?:[\\w-]+:)?${tag}(?:\\s[^>]*)?>([\\s\\S]*?)</(?:[\\w-]+:)?${tag}>`, 'g');
-  const values: string[] = [];
-
-  for (const match of xml.matchAll(pattern)) {
-    values.push(decodeEntities(match[1] ?? ''));
-  }
-  return values;
+  return scanElements(xml, tag).map(decodeEntities);
 }
 
 /** Convenience for repeated-tag responses (ListParts `Part` blocks). */
 export function xmlBlocks(xml: string, tag: string): string[] {
-  const pattern = new RegExp(`<(?:[\\w-]+:)?${tag}(?:\\s[^>]*)?>([\\s\\S]*?)</(?:[\\w-]+:)?${tag}>`, 'g');
-  return Array.from(xml.matchAll(pattern), (match) => match[1] ?? '');
+  return scanElements(xml, tag);
 }
 
 /** First matching element's text, or undefined. */
 export function xmlFirst(xml: string, tag: string): string | undefined {
-  return xmlTextValues(xml, tag)[0];
+  const first = scanElements(xml, tag, 1)[0];
+  return first === undefined ? undefined : decodeEntities(first);
 }

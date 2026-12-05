@@ -193,3 +193,188 @@ describe('xmlBlocks and xmlFirst', () => {
     expect(xmlFirst(LIST_PARTS, 'Missing')).toBeUndefined();
   });
 });
+
+// Reference implementation kept only to pin behavior: the scanner in xml.ts must
+// return exactly what this regex returned, for every input.
+function legacyBlocks(xml: string, tag: string): string[] {
+  const pattern = new RegExp(`<(?:[\\w-]+:)?${tag}(?:\\s[^>]*)?>([\\s\\S]*?)</(?:[\\w-]+:)?${tag}>`, 'g');
+  return Array.from(xml.matchAll(pattern), (match) => match[1] ?? '');
+}
+
+function legacyTextValues(xml: string, tag: string): string[] {
+  const names: Record<string, string> = { lt: '<', gt: '>', quot: '"', apos: "'", amp: '&' };
+  return legacyBlocks(xml, tag).map((value) =>
+    value.replace(/&(?:#(\d+)|#x([0-9a-f]+)|(lt|gt|quot|apos|amp));/gi, (whole, dec?: string, hex?: string, named?: string) => {
+      if (named) return names[named.toLowerCase()] ?? whole;
+      const code = dec !== undefined ? Number(dec) : parseInt(hex ?? '', 16);
+      return Number.isInteger(code) && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff)
+        ? String.fromCodePoint(code)
+        : whole;
+    }),
+  );
+}
+
+function mulberry32(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+describe('element scanner matches the reference regex', () => {
+  const FIXED_CORPUS = [
+    '',
+    '<Key>a</Key>',
+    '<Key>a</Key><Key>b</Key>',
+    '<a><Key> report.csv </Key></a>',
+    '<Key>&#38;amp;</Key>',
+    '<Key>a&amp;b&lt;&#x41;&#65;</Key>',
+    '<s3:Key>x</s3:Key>',
+    '<s3:Key>x</t:Key>',
+    '<s3:Key>x</Key>',
+    '<Key>x</s3:Key>',
+    '<a><b></b><c/></a>',
+    '<Key></Key>',
+    '<Key/>',
+    '<Keys>x</Keys>',
+    '<Keys>x</Keys><Key>y</Key>',
+    '<Key a="1"/>x</Key>',
+    '<Key a="1">v</Key>',
+    '<Key\ta="1"\n>v</Key>',
+    '<Key a=">">v</Key>',
+    '<Key>a<Key>b</Key>',
+    '<Key>a<Key>b</Key>c</Key>',
+    '<Key>a</Key>b</Key><Key>c</Key>',
+    '<Key>a</Keys></Key>',
+    '<Key>a</Ke></Key>',
+    '<Key>a</',
+    '<Key>a</Key',
+    '<Key',
+    '<Key ',
+    '<Key a',
+    '<Key a="1"',
+    '<Key><Key><Key>',
+    '<Key ><Key ',
+    '<Key>a</Key><Key>b',
+    '<Key>a</Key><Key>b</Key><Key>',
+    '<:Key>x</Key>',
+    '<a:b:Key>x</Key>',
+    '<-Key>x</-Key>',
+    '<_x-1:Key>x</_x-1:Key>',
+    '</Key><Key>x</Key>',
+    '<<Key>x</Key>',
+    '<Key>x</Key></Key>',
+    '<Key>x</ Key>',
+    '< Key>x</Key>',
+    '<Key>x</Key >',
+    '<a:Key>1</a:Key><b:Key>2</b:Key>',
+    '<Key>&#xD800;&#99999999;</Key>',
+  ];
+
+  const ALPHABET = ['<', '>', '/', 'K', 'e', 'y', 's', ' ', 'a', ':', '&', '#', '1', ';', '"', '='];
+
+  function randomCorpus(count: number): string[] {
+    const next = mulberry32(0x9a110);
+    const strings: string[] = [];
+    for (let i = 0; i < count; i += 1) {
+      const length = Math.floor(next() * 41);
+      let text = '';
+      for (let j = 0; j < length; j += 1) {
+        text += ALPHABET[Math.floor(next() * ALPHABET.length)] ?? '';
+      }
+      strings.push(text);
+    }
+    return strings;
+  }
+
+  // Uniform random characters rarely form a whole element, so a second seeded set
+  // is assembled from tag-shaped fragments to exercise the matching path.
+  const FRAGMENTS = [
+    '<Key>', '</Key>', '<a>', '</a>', '<s:Key>', '</s:Key>', '<Key a="1">', '<Key ', '<Key/>',
+    '<Keys>', '</Keys>', 'x', ' ', '>', '<', '&amp;', '&#38;amp;', '</', '<a:a>', '</b:a>',
+  ];
+
+  function fragmentCorpus(count: number): string[] {
+    const next = mulberry32(0x51ced);
+    const strings: string[] = [];
+    for (let i = 0; i < count; i += 1) {
+      const parts = Math.floor(next() * 12);
+      let text = '';
+      for (let j = 0; j < parts; j += 1) {
+        text += FRAGMENTS[Math.floor(next() * FRAGMENTS.length)] ?? '';
+      }
+      strings.push(text);
+    }
+    return strings;
+  }
+
+  test('agrees on a fixed corpus and 5,000 seeded random strings', () => {
+    const inputs = [...FIXED_CORPUS, ...randomCorpus(5000), ...fragmentCorpus(5000)];
+    let matched = 0;
+    for (const input of inputs) {
+      for (const tag of ['Key', 'a']) {
+        const blocks = legacyBlocks(input, tag);
+        const values = legacyTextValues(input, tag);
+        if (JSON.stringify(xmlBlocks(input, tag)) !== JSON.stringify(blocks)) {
+          throw new Error(`xmlBlocks differs for ${JSON.stringify({ input, tag })}`);
+        }
+        if (JSON.stringify(xmlTextValues(input, tag)) !== JSON.stringify(values)) {
+          throw new Error(`xmlTextValues differs for ${JSON.stringify({ input, tag })}`);
+        }
+        if (xmlFirst(input, tag) !== values[0]) {
+          throw new Error(`xmlFirst differs for ${JSON.stringify({ input, tag })}`);
+        }
+        if (blocks.length > 0) matched += 1;
+      }
+    }
+    // The random strings must actually exercise the matching path.
+    expect(matched).toBeGreaterThan(1000);
+  });
+});
+
+describe('element scanner stays linear on large unterminated input', () => {
+  const EIGHT_MIB = 8 * 1024 * 1024;
+  const BUDGET_MS = 500;
+
+  function timed<T>(run: () => T): { result: T; ms: number } {
+    const started = performance.now();
+    const result = run();
+    return { result, ms: performance.now() - started };
+  }
+
+  test('repeated opening tags with no closing tag', () => {
+    const xml = '<Contents>'.repeat(Math.ceil(EIGHT_MIB / '<Contents>'.length));
+    const { result, ms } = timed(() => xmlBlocks(xml, 'Contents'));
+    expect(result).toEqual([]);
+    expect(ms).toBeLessThan(BUDGET_MS);
+  });
+
+  test('repeated opening tags with attributes and no ">" anywhere', () => {
+    const xml = '<Contents '.repeat(Math.ceil(EIGHT_MIB / '<Contents '.length));
+    const { result, ms } = timed(() => xmlBlocks(xml, 'Contents'));
+    expect(result).toEqual([]);
+    expect(ms).toBeLessThan(BUDGET_MS);
+  });
+
+  test('complete pairs are still returned before an unterminated tail', () => {
+    const pair = '<Key>a</Key>';
+    const pairs = 1000;
+    const tail = '<Key>'.repeat(Math.ceil((EIGHT_MIB - pair.length * pairs) / '<Key>'.length));
+    const xml = pair.repeat(pairs) + tail;
+    const { result, ms } = timed(() => xmlBlocks(xml, 'Key'));
+    expect(result).toHaveLength(pairs);
+    expect(result.every((value) => value === 'a')).toBe(true);
+    expect(ms).toBeLessThan(BUDGET_MS);
+  });
+
+  test('xmlFirst on unterminated input', () => {
+    const xml = '<Contents>'.repeat(Math.ceil(EIGHT_MIB / '<Contents>'.length));
+    const { result, ms } = timed(() => xmlFirst(xml, 'Contents'));
+    expect(result).toBeUndefined();
+    expect(ms).toBeLessThan(BUDGET_MS);
+  });
+});
