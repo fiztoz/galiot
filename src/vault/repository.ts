@@ -232,6 +232,7 @@ export async function createConnection(db: AppDB, input: ConnectionInput): Promi
 export async function deleteConnection(db: AppDB, id: string): Promise<string[]> {
   const { generation } = await vaultService.call('vault.status');
   const leftovers = await transferManager.discardProfileUploads(db, id);
+  await transferManager.discardProfileDownloads(db, id);
   await db.transaction(async tx => {
     await requireGeneration(tx, generation);
     await tx.query('DELETE FROM profiles WHERE id = $1', [id]);

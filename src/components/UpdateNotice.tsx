@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { canReloadApp } from '../lib/appReload';
+import { assertNoPendingHandoffs, PendingHandoffError } from '../transfer/stagingLifetime';
 
 const BUILD = /^[a-f0-9]{64}$/;
 const INTERVAL = 5 * 60_000;
@@ -91,6 +92,15 @@ export function UpdateNotice() {
       if (!canReloadApp()) {
         setWarning('Save or discard unsaved editor changes and wait for any save to finish, then try again.');
         return;
+      }
+      try {
+        assertNoPendingHandoffs();
+      } catch (error) {
+        // If storage cannot be read, no handoff deadline can have been armed either.
+        if (error instanceof PendingHandoffError) {
+          setWarning('A download is still being handed to the browser. Try again in a few seconds.');
+          return;
+        }
       }
       // Native beforeunload handlers still get their normal opportunity to warn.
       window.location.reload();
