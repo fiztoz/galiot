@@ -1733,6 +1733,29 @@ Superseded without editing the text above, which stays as the dated record:
 Verified: each corrected statement was re-read against the cited code and
 `docs/OPERATIONS.md` before editing. No code changed.
 
+## 44. Re-verification — link store and live S3 suites in CI (2026-12-05)
+
+§41 recorded the link store's wire behavior as checked "against a local RESP
+stand-in, not against a Redis server", and the live S3 suites ran only by hand.
+CI now covers both, in a `live` job beside `verify` (`.github/workflows/deploy.yml`):
+
+- **Link store against Valkey.** `src/server/links.valkey.test.ts` runs against
+  Valkey 9.0.8, the chart's digest-pinned image, on Bun 1.4.2 (from
+  `.bun-version`). It exercises `SET PX NX`, the `GETDEL` single claim (two
+  clients claiming one upload link at once, exactly one wins), TTL expiry,
+  revoke from a second client, and fail-fast with the server down (under 2 s,
+  `LinkStoreUnavailableError`). The file is skipped unless
+  `GALIOT_TEST_REDIS_URL` is set, so `bun test` needs no Docker.
+- **Live S3 suites.** `scripts/live-s3-test.sh` runs the integrity and
+  server-path suites against Zenko CloudServer, pinned by digest. Every
+  credential is generated per run for throwaway containers and masked.
+- **What Zenko does not show.** It reports
+  `Provider enforced destination create conditions: { copyCreate: false,
+  multipartCreate: false }`, so it does not enforce destination create
+  conditions. How AWS behaves there is a separate check (issue #31, step 6).
+
+Verified: the first `live` run on the pull request passed.
+
 ---
 
 *End of stack decision. Update this file when spikes close; do not edit the
