@@ -7,7 +7,7 @@ import { AwsClient } from '../lib/aws4fetch.ts';
 import { MAX_CUSTOM_HEADER_BYTES, MAX_CUSTOM_HEADERS, parseStoredHeaders } from '../s3/customHeaders.ts';
 import { presignGetUrl, presignProxiedUrl, presignPutUrl } from '../s3/presign.ts';
 import { assertSafeObjectKey, buildS3Url } from '../s3/url.ts';
-import { S3RequestError, type PartInfo, type ProbeResult } from '../s3/client.ts';
+import { S3RequestError, type ObjectMeta, type PartInfo, type ProbeResult } from '../s3/client.ts';
 import { isStrongETag } from '../s3/clientHeaders.ts';
 import { isValidListingToken } from '../s3/listingToken.ts';
 import { xmlBlocks, xmlFirst } from '../s3/xml.ts';
@@ -40,6 +40,8 @@ const COPY_PART_SIZE = 512 * 1024 ** 2;
 const MAX_TREE_ENTRIES = 10_000;
 const SHARE_MIN_SECONDS = 60;
 const SHARE_MAX_SECONDS = 7 * 24 * 3600;
+/** One reachability attempt against the endpoint, so a stalled gateway cannot hold a probe open. */
+const REACH_TIMEOUT_MS = 15_000;
 const SESSION_TOKEN_MAX = 4096;
 const SESSION_TOKEN_TOO_LONG = 'Session token is longer than 4096 characters.';
 const UPLOAD_CAP_DEFAULT = 100 * 1024 * 1024;
@@ -59,6 +61,8 @@ export interface AppApiOptions {
   sessionRateLimiter?: SessionRateLimiter;
   /** Share and upload links. Memory by default; Redis to share them across replicas. */
   links?: LinkStore;
+  /** Time limit for one reachability attempt in a probe. Defaults to 15 seconds. */
+  reachTimeoutMs?: number;
 }
 
 function storeOf(options: AppApiOptions): SessionStore {
@@ -416,8 +420,22 @@ function uploadLength(request: Request): { ok: true; length: string } | { ok: fa
   return { ok: true, length };
 }
 
-function client(session: SessionView, options: AppApiOptions, allowConditionalPut = false) {
-  return clientForSession(session, options.lookup, options.forward ?? forwardRequest, allowConditionalPut, policyOf(options));
+function client(
+  session: SessionView,
+  options: AppApiOptions,
+  allowConditionalPut = false,
+  requestSignal?: AbortSignal,
+  bindSessionSignal = true,
+) {
+  return clientForSession(
+    session,
+    options.lookup,
+    options.forward ?? forwardRequest,
+    allowConditionalPut,
+    policyOf(options),
+    requestSignal,
+    bindSessionSignal,
+  );
 }
 
 function signer(session: SessionView): AwsClient {
@@ -439,11 +457,13 @@ async function reach(
   bucket: string,
   pathStyle: boolean,
   options: AppApiOptions,
+  signal?: AbortSignal,
 ): Promise<{ reachable: boolean; url: string; error?: string }> {
   const url = buildS3Url({ endpoint, bucket, pathStyle });
   try {
     const addresses = await resolveProxyAddresses(url, options.lookup, policyOf(options), new URL(endpoint));
-    const request = new Request(url, { method: 'GET' });
+    const timeout = AbortSignal.timeout(options.reachTimeoutMs ?? REACH_TIMEOUT_MS);
+    const request = new Request(url, { method: 'GET', signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
     const response = await (options.forward ?? forwardRequest)(url, addresses, request, request.headers);
     await response.body?.cancel().catch(() => undefined);
     return { reachable: true, url: url.toString() };
@@ -457,11 +477,17 @@ async function reach(
   }
 }
 
-async function probe(endpoint: string, bucket: string, pathStyle: boolean, options: AppApiOptions): Promise<ProbeResult> {
-  const current = await reach(endpoint, bucket, pathStyle, options);
+async function probe(
+  endpoint: string,
+  bucket: string,
+  pathStyle: boolean,
+  options: AppApiOptions,
+  signal?: AbortSignal,
+): Promise<ProbeResult> {
+  const current = await reach(endpoint, bucket, pathStyle, options, signal);
   const alternateUrl = buildS3Url({ endpoint, bucket, pathStyle: !pathStyle }).toString();
   if (current.reachable) return { ...current, alternateReachable: false, alternateUrl };
-  const alternate = await reach(endpoint, bucket, !pathStyle, options);
+  const alternate = await reach(endpoint, bucket, !pathStyle, options, signal);
   return { ...current, alternateReachable: alternate.reachable, alternateUrl };
 }
 
@@ -483,16 +509,24 @@ async function handleCall(
   options: AppApiOptions,
   sessions: SessionStore,
   sessionId: string,
+  requestSignal?: AbortSignal,
 ): Promise<Response> {
   const op = asString(body.op, 64);
-  const s3 = client(session, options);
+  // The request signal stops long copies, searches and walks when the browser
+  // disconnects. The editor probe below keeps its own lifecycle.
+  const s3 = client(session, options, false, requestSignal);
   const verify = () => sessions.startEditorWriteCheck(sessionId, (signal) => {
     if (Object.keys(session.headers).length) {
       return Promise.resolve({ verified: false, issue: 'Automatic verification is unavailable for connections with custom request headers.' });
     }
     // Only the isolated probe may send an unverified If-Match. It generates
-    // its own key and never receives a caller-supplied object key.
-    return probeEditorWrites(client(session, options, true), signal);
+    // its own key and never receives a caller-supplied object key. Both clients
+    // are built now, from the decoded session strings, because closing the
+    // session wipes the stored credential buffers. The cleanup client is not
+    // bound to the session signal so it can still delete the probe's objects.
+    const probeClient = client(session, options, true);
+    const cleanupClient = client(session, options, false, undefined, false);
+    return probeEditorWrites(probeClient, signal, cleanupClient);
   });
   try {
     switch (op) {
@@ -602,7 +636,28 @@ async function handleCall(
         // Restoring is a server-side copy of the old version onto the same key:
         // it becomes the new latest version, and nothing is overwritten lossily.
         const key = grantKey(body.key);
-        await s3.copyObject(key, key, requireString(body.versionId, 'versionId', 1024));
+        const versionId = requireString(body.versionId, 'versionId', 1024);
+        const meta = await s3.headObject(key, versionId);
+        if (!Number.isSafeInteger(meta.contentLength) || meta.contentLength < 0 || meta.contentLength > 10000 * COPY_SINGLE_LIMIT) {
+          throw new BadRequestError('Invalid object size for S3 copy.');
+        }
+        if (meta.contentLength > COPY_SINGLE_LIMIT) {
+          // CopyObject stops at 5 GiB. Restore overwrites the current version
+          // by design, so the multipart copy carries no If-None-Match.
+          // Same pinning rule as copyOne: an immutable version, or a strong
+          // ETag with verified copy-source preconditions.
+          const eTag = isStrongETag(meta.eTag) ? meta.eTag : undefined;
+          const immutableVersion = versionId !== 'null';
+          if (!eTag && !immutableVersion) {
+            throw new BadRequestError(`Cannot safely restore ${key}: the provider did not return a strong ETag.`);
+          }
+          if (!immutableVersion && !s3.supportsCondition('copy')) {
+            throw new BadRequestError('A multipart copy requires a pinned version or verified copy-source preconditions.');
+          }
+          await multipartCopy(s3, { key, versionId, eTag }, key, meta);
+        } else {
+          await s3.copyObject(key, key, versionId);
+        }
         return json({ ok: true, result: { restored: true } }, 200);
       }
       case 'listTree':
@@ -712,7 +767,7 @@ async function handleCall(
         return json({ ok: true, result: { revoked: sessions.revokeMediaForSession(sessionId, token) } }, 200);
       }
       case 'probe':
-        return json({ ok: true, result: await probe(session.endpoint, session.bucket, session.pathStyle, options) }, 200);
+        return json({ ok: true, result: await probe(session.endpoint, session.bucket, session.pathStyle, options, requestSignal) }, 200);
       default:
         return json({ ok: false, error: 'Unknown S3 operation.' }, 400);
     }
@@ -795,22 +850,44 @@ async function copyOne(s3: ReturnType<typeof client>, sourceKey: string, destKey
   if (!immutableVersion && !s3.supportsCondition('copy')) {
     throw new BadRequestError('A multipart copy requires a pinned version or verified copy-source preconditions.');
   }
-  const uploadId = await s3.createMultipartUpload(destKey, meta.contentType);
+  await multipartCopy(s3, { key: sourceKey, versionId, eTag }, destKey, meta, '*');
+  return source;
+}
+
+/** Headers a CopyObject would keep but UploadPartCopy drops. Storage class is not carried, as for a single copy. */
+function copiedContentHeaders(meta: ObjectMeta): Record<string, string> {
+  const headers: Record<string, string> = { ...meta.metadata };
+  if (meta.cacheControl) headers['cache-control'] = meta.cacheControl;
+  if (meta.contentDisposition) headers['content-disposition'] = meta.contentDisposition;
+  if (meta.contentEncoding) headers['content-encoding'] = meta.contentEncoding;
+  if (meta.contentLanguage) headers['content-language'] = meta.contentLanguage;
+  if (meta.expires) headers.expires = meta.expires;
+  return headers;
+}
+
+/** UploadPartCopy over the whole source, finished or aborted as one unit. */
+async function multipartCopy(
+  s3: ReturnType<typeof client>,
+  source: { key: string; versionId?: string; eTag?: string },
+  destKey: string,
+  meta: ObjectMeta,
+  ifNoneMatch?: '*',
+): Promise<void> {
+  const uploadId = await s3.createMultipartUpload(destKey, meta.contentType, copiedContentHeaders(meta));
   const parts: PartInfo[] = [];
   try {
     const partSize = Math.max(COPY_PART_SIZE, Math.ceil(meta.contentLength / 10000));
     for (let start = 0; start < meta.contentLength; start += partSize) {
       const end = Math.min(start + partSize, meta.contentLength) - 1;
       const partNumber = parts.length + 1;
-      const partTag = await s3.copyPart(sourceKey, destKey, uploadId, partNumber, start, end, eTag, versionId);
+      const partTag = await s3.copyPart(source.key, destKey, uploadId, partNumber, start, end, source.eTag, source.versionId);
       parts.push({ PartNumber: partNumber, ETag: partTag });
     }
-    await s3.completeMultipartUpload(destKey, uploadId, parts, '*');
+    await s3.completeMultipartUpload(destKey, uploadId, parts, ifNoneMatch);
   } catch (error) {
     await s3.abortMultipartUpload(destKey, uploadId).catch(() => {});
     throw error;
   }
-  return source;
 }
 
 async function copyTree(
@@ -1130,7 +1207,10 @@ export async function handleAppRequest(request: Request, options: AppApiOptions)
         policyOf(options),
       );
       if (!built.ok) return json({ ok: false, error: built.detail, reason: 'bad-target' }, 400);
-      return json({ ok: true, result: await probe(built.material.endpoint, built.material.bucket, built.material.pathStyle, options) }, 200);
+      return json({
+        ok: true,
+        result: await probe(built.material.endpoint, built.material.bucket, built.material.pathStyle, options, request.signal),
+      }, 200);
     }
 
     if (url.pathname === `${S3_API_PREFIX}/sessions` && request.method === 'POST') {
@@ -1162,7 +1242,7 @@ export async function handleAppRequest(request: Request, options: AppApiOptions)
       const body = await readJson(request);
       const session = sessions.use(sessionId);
       if (!session) return json({ ok: false, error: 'S3 session expired or unknown.' }, 404);
-      return await handleCall(session, body, options, sessions, sessionId);
+      return await handleCall(session, body, options, sessions, sessionId, request.signal);
     }
     const session = sessions.use(sessionId);
     if (!session) return json({ ok: false, error: 'S3 session expired or unknown.' }, 404);
