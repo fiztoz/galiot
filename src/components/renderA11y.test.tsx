@@ -32,7 +32,7 @@ import type { TransferTaskRow } from '../transfer/manager';
 const window = new Window();
 // Minimal DOM globals for react-dom/client and the focus trap.
 // Must run before loading react-dom/client so it detects DOM/input-event support.
-Object.assign(globalThis, {
+const domGlobals = {
   window,
   document: window.document,
   navigator: window.navigator,
@@ -44,7 +44,11 @@ Object.assign(globalThis, {
   requestAnimationFrame: (cb: FrameRequestCallback) => setTimeout(() => cb(0), 0),
   cancelAnimationFrame: (id: number) => clearTimeout(id),
   IS_REACT_ACT_ENVIRONMENT: true,
-});
+};
+// Saved so afterAll restores what was there before. Bun has its own navigator;
+// deleting it breaks every test file that runs after this one.
+const previousGlobals = Object.keys(domGlobals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const);
+Object.assign(globalThis, domGlobals);
 
 const { createRoot } = await import('react-dom/client');
 
@@ -60,8 +64,9 @@ function render(element: ReactElement): HTMLElement {
 
 afterAll(() => {
   for (const root of roots) act(() => root.unmount());
-  for (const key of ['window', 'document', 'navigator', 'HTMLElement', 'Element', 'Node', 'SVGElement', 'getComputedStyle', 'IS_REACT_ACT_ENVIRONMENT']) {
-    delete (globalThis as Record<string, unknown>)[key];
+  for (const [key, descriptor] of previousGlobals) {
+    if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+    else Reflect.deleteProperty(globalThis, key);
   }
 });
 
