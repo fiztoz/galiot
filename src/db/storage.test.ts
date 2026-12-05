@@ -1,0 +1,360 @@
+import { describe, expect, test } from 'bun:test';
+import {
+  chooseDataDir, existingDatabase, idbDatabaseName, STORAGE_MARKER_FILE,
+  type MarkerStore, type OpfsDirectoryLike, type OpfsFileLike, type StorageEnv,
+} from './storage';
+
+class FakeFile implements OpfsFileLike {
+  constructor(public text = '') {}
+  async getFile() {
+    const text = this.text;
+    return { text: async () => text };
+  }
+  async createWritable() {
+    let next = '';
+    return {
+      write: async (data: string) => { next += data; },
+      close: async () => { this.text = next; },
+    };
+  }
+}
+
+class FakeDirectory implements OpfsDirectoryLike {
+  files = new Map<string, FakeFile>();
+  dirs = new Map<string, FakeDirectory>();
+  /** When set, every entry lookup fails with this error. */
+  failWith: Error | null = null;
+
+  async getDirectoryHandle(name: string, options?: { create?: boolean }) {
+    if (this.failWith) throw this.failWith;
+    let dir = this.dirs.get(name);
+    if (!dir) {
+      if (this.files.has(name)) throw new DOMException('A file', 'TypeMismatchError');
+      if (!options?.create) throw new DOMException('Missing', 'NotFoundError');
+      dir = new FakeDirectory();
+      this.dirs.set(name, dir);
+    }
+    return dir;
+  }
+
+  async getFileHandle(name: string, options?: { create?: boolean }) {
+    if (this.failWith) throw this.failWith;
+    let file = this.files.get(name);
+    if (!file) {
+      if (!options?.create) throw new DOMException('Missing', 'NotFoundError');
+      file = new FakeFile();
+      this.files.set(name, file);
+    }
+    return file;
+  }
+
+  async removeEntry(name: string, options?: { recursive?: boolean }) {
+    const dir = this.dirs.get(name);
+    if (dir && (dir.files.size > 0 || dir.dirs.size > 0) && !options?.recursive) {
+      throw new DOMException('Not empty', 'InvalidModificationError');
+    }
+    if (!this.dirs.delete(name) && !this.files.delete(name)) throw new DOMException('Missing', 'NotFoundError');
+  }
+}
+
+/** What PGlite's OPFS-AHP backend leaves behind: `<name>/state.txt` and `<name>/data/`. */
+function addOpfsDatabase(root: FakeDirectory, name: string, completed = true): FakeDirectory {
+  const dir = new FakeDirectory();
+  dir.files.set('state.txt', new FakeFile(completed
+    ? '{"root":{"type":"directory","children":{"PG_VERSION":{"type":"file"}}},"pool":[]}'
+    : '{"root":{"type":"directory","children":{}},"pool":[]}'));
+  dir.dirs.set('data', new FakeDirectory());
+  root.dirs.set(name, dir);
+  return dir;
+}
+
+class FakeDb {
+  constructor(readonly dataDir: string) {}
+}
+
+interface Harness {
+  env: StorageEnv<FakeDb>;
+  root: FakeDirectory;
+  idbNames: Set<string>;
+  created: string[];
+  logs: string[];
+  idbMarker: { text: string | null };
+}
+
+function harness(options: {
+  opfs?: boolean;
+  syncAccessHandles?: boolean;
+  databasesApi?: boolean;
+  create?: (dataDir: string, h: Harness) => Promise<FakeDb>;
+} = {}): Harness {
+  const root = new FakeDirectory();
+  const idbNames = new Set<string>();
+  const created: string[] = [];
+  const logs: string[] = [];
+  const idbMarker = { text: null as string | null };
+  const markerStore: MarkerStore = {
+    read: async () => idbMarker.text,
+    write: async (text) => { idbMarker.text = text; },
+  };
+  const h: Harness = {
+    root, idbNames, created, logs, idbMarker,
+    env: {
+      getOpfsRoot: async () => (options.opfs === false ? null : root),
+      listIdbDatabases: options.databasesApi === false
+        ? null
+        : async () => [...idbNames].map((name) => ({ name, version: 21 })),
+      idbMarker: markerStore,
+      syncAccessHandles: options.syncAccessHandles ?? true,
+      create: async (dataDir) => {
+        created.push(dataDir);
+        if (options.create) return options.create(dataDir, h);
+        return new FakeDb(dataDir);
+      },
+      log: (message) => logs.push(message),
+    },
+  };
+  return h;
+}
+
+function opfsMarker(h: Harness): Record<string, string> | null {
+  const file = h.root.files.get(STORAGE_MARKER_FILE);
+  return file ? (JSON.parse(file.text) as { databases: Record<string, string> }).databases : null;
+}
+
+describe('existingDatabase', () => {
+  test('reports OPFS, IndexedDB, both or neither without opening anything', async () => {
+    const h = harness();
+    expect(await existingDatabase('galiot', h.env)).toBeNull();
+
+    addOpfsDatabase(h.root, 'galiot');
+    expect(await existingDatabase('galiot', h.env)).toBe('opfs');
+
+    h.idbNames.add(idbDatabaseName('galiot'));
+    expect(await existingDatabase('galiot', h.env)).toBe('both');
+
+    h.root.dirs.delete('galiot');
+    expect(await existingDatabase('galiot', h.env)).toBe('idb');
+    expect(h.created).toEqual([]);
+  });
+
+  test('uses the names PGlite gives its storage', () => {
+    expect(idbDatabaseName('galiot')).toBe('/pglite/galiot');
+  });
+
+  test('an OPFS directory without PGlite files, or a file with that name, is not a database', async () => {
+    const h = harness();
+    h.root.dirs.set('galiot', new FakeDirectory());
+    expect(await existingDatabase('galiot', h.env)).toBeNull();
+    h.root.dirs.delete('galiot');
+    h.root.files.set('galiot', new FakeFile('x'));
+    expect(await existingDatabase('galiot', h.env)).toBeNull();
+  });
+
+  test('treats IndexedDB as unknown where indexedDB.databases() is missing', async () => {
+    const h = harness({ databasesApi: false });
+    h.idbNames.add(idbDatabaseName('galiot'));
+    expect(await existingDatabase('galiot', h.env)).toBeNull();
+  });
+
+  test('ignores other databases that only share a prefix', async () => {
+    const h = harness();
+    h.idbNames.add(idbDatabaseName('galiot-pg19'));
+    h.idbNames.add('galiot');
+    expect(await existingDatabase('galiot', h.env)).toBeNull();
+  });
+
+  test('an unexpected OPFS failure is thrown rather than read as "nothing there"', async () => {
+    const h = harness();
+    h.root.failWith = new DOMException('Denied', 'SecurityError');
+    await expect(existingDatabase('galiot', h.env)).rejects.toMatchObject({ name: 'SecurityError' });
+  });
+});
+
+describe('chooseDataDir', () => {
+  test('reuses an existing OPFS database', async () => {
+    const h = harness();
+    addOpfsDatabase(h.root, 'galiot');
+    const chosen = await chooseDataDir('galiot', h.env);
+    expect(chosen).toMatchObject({ backend: 'opfs', dataDir: 'opfs-ahp://galiot', source: 'existing' });
+    expect(chosen.db.dataDir).toBe('opfs-ahp://galiot');
+    expect(h.created).toEqual(['opfs-ahp://galiot']);
+    expect(opfsMarker(h)).toEqual({ galiot: 'opfs' });
+  });
+
+  test('prefers OPFS and warns when IndexedDB also holds the database', async () => {
+    const h = harness();
+    addOpfsDatabase(h.root, 'galiot');
+    h.idbNames.add(idbDatabaseName('galiot'));
+    const chosen = await chooseDataDir('galiot', h.env);
+    expect(chosen).toMatchObject({ backend: 'opfs', source: 'existing' });
+    expect(h.created).toEqual(['opfs-ahp://galiot']);
+    expect(h.logs.some((line) => /Both OPFS and IndexedDB/.test(line))).toBe(true);
+  });
+
+  test('reuses an existing IndexedDB database without trying OPFS', async () => {
+    const h = harness();
+    h.idbNames.add(idbDatabaseName('galiot'));
+    const chosen = await chooseDataDir('galiot', h.env);
+    expect(chosen).toMatchObject({ backend: 'idb', dataDir: 'idb://galiot', source: 'existing' });
+    expect(h.created).toEqual(['idb://galiot']);
+    expect(h.root.dirs.has('galiot')).toBe(false);
+    expect(opfsMarker(h)).toEqual({ galiot: 'idb' });
+  });
+
+  test('picks OPFS for a fresh location where OPFS-AHP works', async () => {
+    const h = harness({
+      create: async (dataDir, harnessRef) => {
+        if (dataDir.startsWith('opfs-ahp://')) addOpfsDatabase(harnessRef.root, 'galiot');
+        return new FakeDb(dataDir);
+      },
+    });
+    const chosen = await chooseDataDir('galiot', h.env);
+    expect(chosen).toMatchObject({ backend: 'opfs', dataDir: 'opfs-ahp://galiot', source: 'fresh' });
+    expect(h.created).toEqual(['opfs-ahp://galiot']);
+    expect(opfsMarker(h)).toEqual({ galiot: 'opfs' });
+  });
+
+  test('a fresh location where PGlite.create rejects removes the attempt and picks IndexedDB', async () => {
+    const h = harness({
+      create: async (dataDir, harnessRef) => {
+        if (dataDir.startsWith('opfs-ahp://')) {
+          // The way Safari fails: PGlite has started its directory, then runs
+          // out of sync access handles before initdb finishes.
+          addOpfsDatabase(harnessRef.root, 'galiot', false);
+          throw new Error('Too many open sync access handles');
+        }
+        return new FakeDb(dataDir);
+      },
+    });
+    const chosen = await chooseDataDir('galiot', h.env);
+    expect(chosen).toMatchObject({ backend: 'idb', dataDir: 'idb://galiot', source: 'fresh' });
+    expect(h.created).toEqual(['opfs-ahp://galiot', 'idb://galiot']);
+    expect(h.root.dirs.has('galiot')).toBe(false);
+    expect(h.logs.some((line) => /OPFS-AHP could not open "galiot".*Too many open sync access handles/.test(line))).toBe(true);
+    expect(opfsMarker(h)).toEqual({ galiot: 'idb' });
+
+    // The marker keeps the next load on IndexedDB without another attempt.
+    h.idbNames.add(idbDatabaseName('galiot'));
+    h.created.length = 0;
+    expect(await chooseDataDir('galiot', h.env)).toMatchObject({ backend: 'idb', source: 'marker' });
+    expect(h.created).toEqual(['idb://galiot']);
+  });
+
+  test('a failed attempt leaves alone a directory that existed before it', async () => {
+    const before = new FakeDirectory();
+    const h = harness({
+      create: async (dataDir) => {
+        if (dataDir.startsWith('opfs-ahp://')) {
+          before.files.set('state.txt', new FakeFile('{"root":{"children":{}}}'));
+          throw new Error('AHP failed');
+        }
+        return new FakeDb(dataDir);
+      },
+    });
+    h.root.dirs.set('galiot', before);
+    expect(await chooseDataDir('galiot', h.env)).toMatchObject({ backend: 'idb' });
+    expect(h.root.dirs.get('galiot')).toBe(before);
+  });
+
+  test('a failed attempt whose state file cannot be read is left in place, and IndexedDB is used', async () => {
+    const h = harness({
+      create: async (dataDir, harnessRef) => {
+        if (dataDir.startsWith('opfs-ahp://')) {
+          const dir = addOpfsDatabase(harnessRef.root, 'galiot', false);
+          dir.files.get('state.txt')!.getFile = async () => { throw new DOMException('Locked', 'NoModificationAllowedError'); };
+          throw new Error('AHP failed');
+        }
+        return new FakeDb(dataDir);
+      },
+    });
+    expect(await chooseDataDir('galiot', h.env)).toMatchObject({ backend: 'idb', source: 'fresh' });
+    expect(h.root.dirs.has('galiot')).toBe(true);
+    expect(opfsMarker(h)).toEqual({ galiot: 'idb' });
+  });
+
+  test('a failed attempt that finished initdb is rethrown and nothing is deleted', async () => {
+    const h = harness({
+      create: async (dataDir, harnessRef) => {
+        if (dataDir.startsWith('opfs-ahp://')) {
+          addOpfsDatabase(harnessRef.root, 'galiot', true);
+          throw new Error('Extension failed to load');
+        }
+        return new FakeDb(dataDir);
+      },
+    });
+    await expect(chooseDataDir('galiot', h.env)).rejects.toThrow('Extension failed to load');
+    expect(h.created).toEqual(['opfs-ahp://galiot']);
+    expect(h.root.dirs.has('galiot')).toBe(true);
+    expect(opfsMarker(h)).toBeNull();
+  });
+
+  test('an existing OPFS database that fails to open is rethrown with no fallback', async () => {
+    const conflict = new DOMException('Access handle is held by another tab', 'NoModificationAllowedError');
+    const h = harness({
+      create: async (dataDir) => {
+        if (dataDir.startsWith('opfs-ahp://')) throw conflict;
+        return new FakeDb(dataDir);
+      },
+    });
+    const dir = addOpfsDatabase(h.root, 'galiot');
+    await expect(chooseDataDir('galiot', h.env)).rejects.toBe(conflict);
+    expect(h.created).toEqual(['opfs-ahp://galiot']);
+    expect(h.root.dirs.get('galiot')).toBe(dir);
+    expect(opfsMarker(h)).toBeNull();
+  });
+
+  test('a marker for OPFS is rethrown on failure too, never replaced by IndexedDB', async () => {
+    const h = harness({
+      create: async () => { throw new Error('AHP failed'); },
+    });
+    h.root.files.set(STORAGE_MARKER_FILE, new FakeFile(JSON.stringify({ version: 1, databases: { galiot: 'opfs' } })));
+    await expect(chooseDataDir('galiot', h.env)).rejects.toThrow('AHP failed');
+    expect(h.created).toEqual(['opfs-ahp://galiot']);
+  });
+
+  test('the marker wins over detection', async () => {
+    const h = harness();
+    addOpfsDatabase(h.root, 'galiot');
+    h.root.files.set(STORAGE_MARKER_FILE, new FakeFile(JSON.stringify({ version: 1, databases: { galiot: 'idb' } })));
+    const chosen = await chooseDataDir('galiot', h.env);
+    expect(chosen).toMatchObject({ backend: 'idb', dataDir: 'idb://galiot', source: 'marker' });
+    expect(h.created).toEqual(['idb://galiot']);
+  });
+
+  test('keeps the entries of other databases when it records a choice', async () => {
+    const h = harness();
+    h.root.files.set(STORAGE_MARKER_FILE, new FakeFile(JSON.stringify({ version: 1, databases: { other: 'idb' } })));
+    await chooseDataDir('galiot', h.env);
+    expect(opfsMarker(h)).toEqual({ other: 'idb', galiot: 'opfs' });
+  });
+
+  test('an unreadable marker is ignored and detection still protects OPFS data', async () => {
+    const h = harness();
+    addOpfsDatabase(h.root, 'galiot');
+    h.root.files.set(STORAGE_MARKER_FILE, new FakeFile('not json'));
+    expect(await chooseDataDir('galiot', h.env)).toMatchObject({ backend: 'opfs', source: 'existing' });
+  });
+
+  test('without sync access handles a fresh location goes straight to IndexedDB', async () => {
+    const h = harness({ syncAccessHandles: false });
+    expect(await chooseDataDir('galiot', h.env)).toMatchObject({ backend: 'idb', source: 'fresh' });
+    expect(h.created).toEqual(['idb://galiot']);
+  });
+
+  test('without OPFS the marker lives in the small IndexedDB store', async () => {
+    const h = harness({ opfs: false });
+    expect(await chooseDataDir('galiot', h.env)).toMatchObject({ backend: 'idb', source: 'fresh' });
+    expect(h.created).toEqual(['idb://galiot']);
+    expect(JSON.parse(h.idbMarker.text ?? '{}')).toEqual({ version: 1, databases: { galiot: 'idb' } });
+
+    h.created.length = 0;
+    expect(await chooseDataDir('galiot', h.env)).toMatchObject({ backend: 'idb', source: 'marker' });
+  });
+
+  test('an IndexedDB database that fails to open is rethrown', async () => {
+    const h = harness({ create: async () => { throw new Error('IndexedDB is unavailable'); } });
+    h.idbNames.add(idbDatabaseName('galiot'));
+    await expect(chooseDataDir('galiot', h.env)).rejects.toThrow('IndexedDB is unavailable');
+    expect(h.created).toEqual(['idb://galiot']);
+  });
+});

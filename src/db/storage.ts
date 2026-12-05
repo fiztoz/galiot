@@ -1,0 +1,415 @@
+/**
+ * Where the PGlite worker keeps a database, and how it picks the place.
+ *
+ * PGlite has two durable browser backends. OPFS-AHP (`opfs-ahp://<name>`)
+ * keeps a directory `<name>` in the OPFS root and needs sync access handles,
+ * which Safari caps at 252 while Postgres opens more files than that. The
+ * IndexedDB backend (`idb://<name>`) keeps one IndexedDB database named
+ * `/pglite/<name>` (PGlite mounts IDBFS at `/pglite/<dataDir>`, and IDBFS names
+ * the database after the mount point).
+ *
+ * The rule that matters most: a database that already exists in OPFS is never
+ * swapped for a new, empty IndexedDB one. If it cannot be opened, the error is
+ * rethrown so the "close your other tabs" screen appears.
+ *
+ * Every helper takes its browser dependencies as parameters, so the tests can
+ * pass fakes. `browserStorageEnv` builds the real ones inside the worker.
+ */
+
+export type StorageBackend = 'opfs' | 'idb';
+export type ExistingDatabase = StorageBackend | 'both' | null;
+
+/** JSON file in the OPFS root that records which backend holds each database. */
+export const STORAGE_MARKER_FILE = 'galiot-storage.json';
+/** Key of the marker in the small IndexedDB store, used when OPFS is absent. */
+export const STORAGE_MARKER_KEY = 'galiot-storage';
+/** Galiot's own small IndexedDB database for the marker. Not a PGlite database. */
+export const STORAGE_MARKER_IDB_NAME = 'galiot-storage';
+const STORAGE_MARKER_IDB_STORE = 'marker';
+
+/** PGlite's OPFS-AHP state file, present in every directory it has opened. */
+const PGLITE_STATE_FILE = 'state.txt';
+/** initdb writes this file into PGDATA; the AHP state file then records its name. */
+const COMPLETED_DATABASE_FILE = 'PG_VERSION';
+
+/** The IndexedDB database name PGlite's IDB backend uses for `idb://<name>`. */
+export function idbDatabaseName(name: string): string {
+  return `/pglite/${name}`;
+}
+
+/** The PGlite `dataDir` for a database `name` on `backend`. */
+export function dataDirFor(backend: StorageBackend, name: string): string {
+  return backend === 'opfs' ? `opfs-ahp://${name}` : `idb://${name}`;
+}
+
+/** The parts of a `FileSystemFileHandle` these helpers use. */
+export interface OpfsFileLike {
+  getFile(): Promise<{ text(): Promise<string> }>;
+  createWritable?: () => Promise<{ write(data: string): Promise<void>; close(): Promise<void> }>;
+  createSyncAccessHandle?: () => Promise<{
+    truncate(size: number): void;
+    write(data: Uint8Array, options?: { at?: number }): number;
+    flush(): void;
+    close(): void;
+  }>;
+}
+
+/** The parts of a `FileSystemDirectoryHandle` these helpers use. */
+export interface OpfsDirectoryLike {
+  getDirectoryHandle(name: string, options?: { create?: boolean }): Promise<OpfsDirectoryLike>;
+  getFileHandle(name: string, options?: { create?: boolean }): Promise<OpfsFileLike>;
+  removeEntry(name: string, options?: { recursive?: boolean }): Promise<void>;
+}
+
+/** A place that holds the marker text. */
+export interface MarkerStore {
+  read(): Promise<string | null>;
+  write(text: string): Promise<void>;
+}
+
+/** Browser dependencies, passed in so tests can replace each one. */
+export interface StorageEnv<DB> {
+  /** The OPFS root, or null when OPFS is unavailable here. */
+  getOpfsRoot(): Promise<OpfsDirectoryLike | null>;
+  /** `indexedDB.databases()`, or null where the browser does not have it. */
+  listIdbDatabases: (() => Promise<ReadonlyArray<{ name?: string }>>) | null;
+  /** The small IndexedDB marker store, used only when OPFS is absent. */
+  idbMarker: MarkerStore | null;
+  /** Whether `FileSystemFileHandle.prototype.createSyncAccessHandle` exists. */
+  syncAccessHandles: boolean;
+  /** Opens a database, normally `PGlite.create(dataDir, options)`. */
+  create(dataDir: string): Promise<DB>;
+  log?(message: string): void;
+}
+
+/** The opened database and how it was chosen. */
+export interface ChosenDatabase<DB> {
+  backend: StorageBackend;
+  dataDir: string;
+  db: DB;
+  /** `marker`: recorded earlier; `existing`: found on disk; `fresh`: new location. */
+  source: 'marker' | 'existing' | 'fresh';
+}
+
+function errorName(err: unknown): string {
+  return err instanceof Error || (typeof err === 'object' && err !== null && 'name' in err)
+    ? String((err as { name: unknown }).name)
+    : '';
+}
+
+function describeError(err: unknown): string {
+  return err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+}
+
+/** NotFoundError (absent) and TypeMismatchError (a file, not a directory) both mean "no such entry". */
+function isMissingEntry(err: unknown): boolean {
+  const name = errorName(err);
+  return name === 'NotFoundError' || name === 'TypeMismatchError';
+}
+
+async function getDirectory(root: OpfsDirectoryLike, name: string): Promise<OpfsDirectoryLike | null> {
+  try {
+    return await root.getDirectoryHandle(name);
+  } catch (err) {
+    if (isMissingEntry(err)) return null;
+    // An unexpected failure is not proof that nothing is there.
+    throw err;
+  }
+}
+
+async function getFile(dir: OpfsDirectoryLike, name: string): Promise<OpfsFileLike | null> {
+  try {
+    return await dir.getFileHandle(name);
+  } catch (err) {
+    if (isMissingEntry(err)) return null;
+    throw err;
+  }
+}
+
+/**
+ * Whether the OPFS root holds a PGlite directory `<name>`. Looks at the entries
+ * only: it never opens the database or takes an access handle.
+ */
+export async function opfsHasDatabase(root: OpfsDirectoryLike, name: string): Promise<boolean> {
+  const dir = await getDirectory(root, name);
+  if (!dir) return false;
+  return (await getFile(dir, PGLITE_STATE_FILE)) !== null;
+}
+
+/**
+ * Whether the OPFS directory `<name>` records a finished initdb: true, false,
+ * or null when its state file exists but cannot be read (for example while a
+ * failed PGlite instance still holds its access handle).
+ */
+export async function opfsHasCompletedDatabase(root: OpfsDirectoryLike, name: string): Promise<boolean | null> {
+  const dir = await getDirectory(root, name);
+  if (!dir) return false;
+  const state = await getFile(dir, PGLITE_STATE_FILE);
+  if (!state) return false;
+  try {
+    return (await (await state.getFile()).text()).includes(COMPLETED_DATABASE_FILE);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether IndexedDB holds the PGlite database `/pglite/<name>`. Returns null
+ * ("unknown") where `indexedDB.databases()` is missing: opening the database to
+ * find out would create it.
+ */
+export async function idbHasDatabase(
+  name: string,
+  listIdbDatabases: StorageEnv<unknown>['listIdbDatabases'],
+): Promise<boolean | null> {
+  if (!listIdbDatabases) return null;
+  const wanted = idbDatabaseName(name);
+  return (await listIdbDatabases()).some((info) => info.name === wanted);
+}
+
+async function detect(root: OpfsDirectoryLike | null, name: string, env: StorageEnv<unknown>): Promise<ExistingDatabase> {
+  const opfs = root ? await opfsHasDatabase(root, name) : false;
+  const idb = (await idbHasDatabase(name, env.listIdbDatabases)) === true;
+  if (opfs && idb) return 'both';
+  if (opfs) return 'opfs';
+  if (idb) return 'idb';
+  return null;
+}
+
+/**
+ * Which backends already hold a database `name`: `opfs`, `idb`, `both`, or
+ * null. Inspects directory entries and `indexedDB.databases()`; never opens a
+ * database. Where `indexedDB.databases()` is missing, IndexedDB counts as not
+ * found.
+ */
+export async function existingDatabase(name: string, env: StorageEnv<unknown>): Promise<ExistingDatabase> {
+  return detect(await env.getOpfsRoot(), name, env);
+}
+
+type MarkerMap = Partial<Record<string, StorageBackend>>;
+
+function parseMarker(text: string | null, log: (message: string) => void): MarkerMap {
+  if (text === null) return {};
+  try {
+    const parsed = JSON.parse(text) as { databases?: unknown };
+    const databases = parsed?.databases;
+    if (typeof databases !== 'object' || databases === null) return {};
+    const map: MarkerMap = {};
+    for (const [key, value] of Object.entries(databases)) {
+      if (value === 'opfs' || value === 'idb') map[key] = value;
+    }
+    return map;
+  } catch {
+    log(`Ignoring an unreadable ${STORAGE_MARKER_FILE}.`);
+    return {};
+  }
+}
+
+function serializeMarker(map: MarkerMap): string {
+  return JSON.stringify({ version: 1, databases: map });
+}
+
+async function readMarkerText(root: OpfsDirectoryLike | null, env: StorageEnv<unknown>): Promise<string | null> {
+  if (root) {
+    const file = await getFile(root, STORAGE_MARKER_FILE);
+    return file ? (await file.getFile()).text() : null;
+  }
+  return env.idbMarker ? env.idbMarker.read() : null;
+}
+
+async function writeOpfsText(file: OpfsFileLike, text: string): Promise<void> {
+  if (typeof file.createWritable === 'function') {
+    const writable = await file.createWritable();
+    await writable.write(text);
+    await writable.close();
+    return;
+  }
+  if (typeof file.createSyncAccessHandle === 'function') {
+    // Safari had sync access handles in workers before it had createWritable.
+    const handle = await file.createSyncAccessHandle();
+    try {
+      handle.truncate(0);
+      handle.write(new TextEncoder().encode(text), { at: 0 });
+      handle.flush();
+    } finally {
+      handle.close();
+    }
+    return;
+  }
+  throw new Error('This browser cannot write OPFS files.');
+}
+
+async function writeMarkerText(root: OpfsDirectoryLike | null, env: StorageEnv<unknown>, text: string): Promise<void> {
+  if (root) {
+    await writeOpfsText(await root.getFileHandle(STORAGE_MARKER_FILE, { create: true }), text);
+    return;
+  }
+  if (env.idbMarker) {
+    await env.idbMarker.write(text);
+    return;
+  }
+  throw new Error('No place to record the storage marker.');
+}
+
+async function recordChoice(
+  root: OpfsDirectoryLike | null,
+  env: StorageEnv<unknown>,
+  marker: MarkerMap,
+  name: string,
+  backend: StorageBackend,
+): Promise<void> {
+  try {
+    await writeMarkerText(root, env, serializeMarker({ ...marker, [name]: backend }));
+  } catch (err) {
+    // Detection still finds the database on the next load; the marker only
+    // makes the choice explicit.
+    env.log?.(`Could not record the storage choice for ${name}: ${describeError(err)}`);
+  }
+}
+
+/**
+ * Picks the backend for database `name`, opens it there and returns it.
+ *
+ * 1. A marker for `name` wins.
+ * 2. Otherwise a database that exists in exactly one backend is reused. When
+ *    both hold one, OPFS wins and a warning is logged.
+ * 3. Otherwise, for a fresh location, OPFS-AHP is tried when the OPFS root and
+ *    sync access handles exist. If that fails, the directory the attempt
+ *    created is removed (only when its state file shows no finished
+ *    database) and IndexedDB is used. An attempt that did finish initdb is
+ *    rethrown instead.
+ * 4. The choice is recorded in the marker.
+ *
+ * An existing OPFS database that fails to open is rethrown, never replaced by
+ * IndexedDB.
+ */
+export async function chooseDataDir<DB>(name: string, env: StorageEnv<DB>): Promise<ChosenDatabase<DB>> {
+  const log = env.log ?? (() => {});
+  const root = await env.getOpfsRoot();
+
+  let marker: MarkerMap = {};
+  try {
+    marker = parseMarker(await readMarkerText(root, env), log);
+  } catch (err) {
+    // Without the marker, detection below still refuses to hide OPFS data.
+    log(`Could not read the storage marker: ${describeError(err)}`);
+  }
+
+  const recorded = marker[name];
+  if (recorded) {
+    return { backend: recorded, dataDir: dataDirFor(recorded, name), db: await env.create(dataDirFor(recorded, name)), source: 'marker' };
+  }
+
+  const existing = await detect(root, name, env);
+  if (existing) {
+    if (existing === 'both') {
+      log(`Both OPFS and IndexedDB hold a database "${name}"; using OPFS.`);
+    }
+    const backend: StorageBackend = existing === 'idb' ? 'idb' : 'opfs';
+    // No fallback here: an existing database that will not open is an error.
+    const db = await env.create(dataDirFor(backend, name));
+    await recordChoice(root, env, marker, name, backend);
+    return { backend, dataDir: dataDirFor(backend, name), db, source: 'existing' };
+  }
+
+  let backend: StorageBackend = 'idb';
+  let db: DB | undefined;
+  if (root && env.syncAccessHandles) {
+    const existedBefore = (await getDirectory(root, name)) !== null;
+    try {
+      db = await env.create(dataDirFor('opfs', name));
+      backend = 'opfs';
+    } catch (err) {
+      // The location held no PGlite files before this attempt, so whatever is
+      // there now came from it and holds no user data. Still, a finished
+      // database is never deleted or bypassed: the error surfaces instead.
+      const completed = await opfsHasCompletedDatabase(root, name);
+      if (completed === true) throw err;
+      if (existedBefore) {
+        log(`Left the OPFS directory "${name}" in place: it existed before this attempt.`);
+      } else if (completed === null) {
+        log(`Left the failed OPFS attempt "${name}" in place: its state file could not be read.`);
+      } else {
+        try {
+          await root.removeEntry(name, { recursive: true });
+        } catch (removeErr) {
+          log(`Could not remove the failed OPFS attempt "${name}": ${describeError(removeErr)}`);
+        }
+      }
+      log(`OPFS-AHP could not open "${name}" (${describeError(err)}); using IndexedDB.`);
+    }
+  } else {
+    log(root
+      ? `This browser has no sync access handles; using IndexedDB for "${name}".`
+      : `OPFS is unavailable; using IndexedDB for "${name}".`);
+  }
+
+  db ??= await env.create(dataDirFor('idb', name));
+  await recordChoice(root, env, marker, name, backend);
+  return { backend, dataDir: dataDirFor(backend, name), db, source: 'fresh' };
+}
+
+/** The marker store backed by Galiot's own small IndexedDB database. */
+export function indexedDbMarkerStore(factory: IDBFactory): MarkerStore {
+  const open = () => new Promise<IDBDatabase>((resolve, reject) => {
+    const request = factory.open(STORAGE_MARKER_IDB_NAME, 1);
+    request.onupgradeneeded = () => {
+      request.result.createObjectStore(STORAGE_MARKER_IDB_STORE);
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error ?? new Error('Could not open the storage marker store.'));
+  });
+  return {
+    async read() {
+      const db = await open();
+      try {
+        return await new Promise<string | null>((resolve, reject) => {
+          const request = db.transaction(STORAGE_MARKER_IDB_STORE, 'readonly')
+            .objectStore(STORAGE_MARKER_IDB_STORE)
+            .get(STORAGE_MARKER_KEY);
+          request.onsuccess = () => resolve(typeof request.result === 'string' ? request.result : null);
+          request.onerror = () => reject(request.error ?? new Error('Could not read the storage marker.'));
+        });
+      } finally {
+        db.close();
+      }
+    },
+    async write(text) {
+      const db = await open();
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const tx = db.transaction(STORAGE_MARKER_IDB_STORE, 'readwrite');
+          tx.objectStore(STORAGE_MARKER_IDB_STORE).put(text, STORAGE_MARKER_KEY);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error ?? new Error('Could not write the storage marker.'));
+          tx.onabort = () => reject(tx.error ?? new Error('Writing the storage marker was aborted.'));
+        });
+      } finally {
+        db.close();
+      }
+    },
+  };
+}
+
+/** The real browser dependencies, for use inside the PGlite worker. */
+export function browserStorageEnv<DB>(create: (dataDir: string) => Promise<DB>): StorageEnv<DB> {
+  const idb = typeof indexedDB === 'undefined' ? null : indexedDB;
+  return {
+    async getOpfsRoot() {
+      try {
+        if (typeof navigator !== 'undefined' && typeof navigator.storage?.getDirectory === 'function') {
+          return await navigator.storage.getDirectory();
+        }
+      } catch {
+        // OPFS refused (for example in a private window): treat it as absent.
+      }
+      return null;
+    },
+    listIdbDatabases: idb && typeof idb.databases === 'function' ? () => idb.databases() : null,
+    idbMarker: idb ? indexedDbMarkerStore(idb) : null,
+    syncAccessHandles: typeof FileSystemFileHandle !== 'undefined' &&
+      typeof (FileSystemFileHandle.prototype as { createSyncAccessHandle?: unknown }).createSyncAccessHandle === 'function',
+    create,
+    log: (message) => console.warn(`[galiot storage] ${message}`),
+  };
+}
