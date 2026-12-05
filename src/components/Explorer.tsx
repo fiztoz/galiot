@@ -24,7 +24,7 @@ import {
   ExternalLink,
 } from 'lucide-react';
 import { PROFILE_SELECT_COLUMNS, type AppDB, type ConnectionRow, type ObjectRow } from '../db/client';
-import { applyUploadedKey, loadListing, loadNextListingPage, deleteKeys, forgetCachedFolder, harvestFolderStats, listingCredentials, planDeletion, profileConfig, type DeletionPlan } from '../db/objects';
+import { applyUploadedKey, loadListing, loadNextListingPage, listingCredentials, profileConfig, type DeletionPlan } from '../db/objects';
 import { DeleteDialog } from './DeleteDialog';
 import { ConfirmDialog } from './ConfirmDialog';
 import { Checkbox } from './Checkbox';
@@ -46,17 +46,15 @@ import {
 } from './ExplorerFilterBar';
 import { formatBytes, formatDate } from '../lib/format';
 import { useExplorerSelection } from '../lib/useExplorerSelection';
-import { localFileExists, localFolder } from '../transfer/download';
+import { CONNECTION_CHANGED, useExplorerBulkActions, type DeleteSnapshot, type ProfileSnapshot } from '../lib/useExplorerBulkActions';
 import { scheduleListingRefresh } from '../transfer/listingRefresh';
 import { PartialEnqueueError, transferManager } from '../transfer/manager';
-import { LocalPane, REMOTE_OBJECT_MIME, type RemoteDropItem } from './LocalPane';
-import { hasWritePermission } from '../localfs/localDirectory';
+import { LocalPane, REMOTE_OBJECT_MIME } from './LocalPane';
 import { FolderOpen, PanelLeftClose, Pencil, Link2, FolderPlus, FolderUp, Files, Info, Snowflake, Command, Keyboard, Rows3 } from 'lucide-react';
 import { collectDroppedFiles } from '../localfs/dropEntries';
 import { relativeNameOf, uploadKey } from '../transfer/paths';
 import { CommandPalette, type PaletteCommand } from './CommandPalette';
 import { isArchiveClass } from '../s3/client';
-import { underFolder } from '../transfer/paths';
 import { ObjectActionDialog } from './ObjectActionDialog';
 import { ObjectDetailsDialog } from './ObjectDetailsDialog';
 import { BucketSearchDialog } from './BucketSearchDialog';
@@ -120,15 +118,9 @@ interface ExplorerProps {
 type ViewMode = 'list' | 'grid';
 type BusyAction = 'delete' | 'download' | 'stats' | null;
 
-type ProfileSnapshot = ConnectionRow & { profile_revision: string };
 type DraftSnapshot = { profile: ProfileSnapshot; prefix: string };
 /** A draft carried from an editor on an obsolete connection snapshot to a fresh one. */
 type ReopenDraft = { profileId: string; prefix: string; file: ObjectRow; text: string };
-interface DeleteSnapshot {
-  profile: ProfileSnapshot;
-  keys: string[];
-  sizes: ReadonlyMap<string, number>;
-}
 interface ListingPosition {
   generation: string;
   page_count: number;
@@ -141,10 +133,6 @@ interface ListingPage extends ListingPosition {
 }
 const samePage = (a: ListingPosition | null, b: ListingPosition | null) =>
   a !== null && b !== null && a.generation === b.generation && a.page_count === b.page_count;
-function partialDownloadMessage(queued: number, total: number, err: unknown): string {
-  const reason = err instanceof Error ? err.message : String(err);
-  return queued === 0 ? reason : `Queued ${queued} of ${total} downloads. The rest were not queued: ${reason}`;
-}
 
 /** A result that must stay visible after the folder view that produced it unmounts. */
 interface BackgroundResult {
@@ -155,7 +143,6 @@ interface BackgroundResult {
 
 /** More uploaded keys than this in one burst trigger one refresh instead of a request per key. */
 const MAX_KEY_APPLIES = 20;
-const CONNECTION_CHANGED = 'This connection changed. Select the objects again using the current settings.';
 
 function lastSegment(key: string): string {
   const trimmed = key.endsWith('/') ? key.slice(0, -1) : key;
@@ -565,54 +552,37 @@ function FolderWorkspace({
   const subtreeSize = singleDirKey ? Number(subtreeLive?.rows[0]?.total ?? 0) : null;
   const subtreeFileCount = singleDirKey ? Number(subtreeLive?.rows[0]?.file_count ?? 0) : null;
 
-  const handleDownload = useCallback(
-    async (targets: ObjectRow[]) => {
-      if (targets.length === 0) {
-        setNotice('Select at least one file or folder to download.');
-        return;
+  /** Providers refuse changes to locked objects; say so before trying. */
+  const assertNotLocked = useCallback(
+    async (key: string) => {
+      const sealed = await listingCredentials(db, profile);
+      const meta = await vaultService.call('s3.head', {
+        profile: profileConfig(profile),
+        credentials: { sealed },
+        key,
+      });
+      if (meta.legalHold === 'ON') {
+        throw new Error('This object has a legal hold; the provider will refuse changes until it is removed.');
       }
-      setNotice(null);
-      try {
-        const { files, archived } = await expandForDownload(
-          targets.map((row) => ({
-            key: row.key,
-            size: row.size,
-            name: row.filename,
-            isDir: row.is_dir,
-            storageClass: row.storage_class,
-          })),
+      if (meta.retainUntil && new Date(meta.retainUntil).getTime() > Date.now()) {
+        throw new Error(
+          `This object is under ${meta.objectLockMode ?? 'retention'} until ${new Date(meta.retainUntil).toLocaleString()}; the provider will refuse changes until then.`,
         );
-        if (files.length === 0) {
-          report('notice', 'Nothing to download in that selection.');
-          return;
-        }
-        try {
-          const { queued, failed } = await transferManager.enqueueDownloads(
-            profile,
-            files.map(file => ({ key: file.key, size: file.size, destination: { kind: 'staged' as const }, localPath: file.name })),
-            { beforeEach: assertProfileRevision },
-          );
-          if (failed.length > 0) {
-            report('error', partialDownloadMessage(queued.length, files.length, failed[0]!.error));
-            return;
-          }
-        } catch (err) {
-          report('error', partialDownloadMessage(0, files.length, err));
-          return;
-        }
-        report('notice',
-          `Queued ${files.length} download${files.length === 1 ? '' : 's'} — progress is in the transfer panel.` +
-            (archived > 0
-              ? ` ${archived} archived object${archived === 1 ? '' : 's'} included; if one fails, restore it from Details first.`
-              : ''),
-        );
-      } catch (err) {
-        report('error', err instanceof Error ? err.message : String(err));
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [db, profileId, bucket, endpoint, region, pathStyle, profileRevision],
   );
+
+
+  const {
+    handleDownload, enqueueLocalDownloads, handleDownloadToLocal,
+    planSelectedDeletion, handleDelete, handleCopyUri, handleComputeFolderSize,
+  } = useExplorerBulkActions({
+    db, profile, assertCurrentProfile, assertProfileRevision, assertNotLocked, report, activeWorkspace, mounted,
+    selected, setSelected, anchorKeyRef, singleDirKey, deleteSelection, deletionRef, closeDelete, setBusyAction,
+    setReplacePrompt, setError, setNotice,
+  });
 
   const handleRowDoubleClick = useCallback(
     (row: ObjectRow) => {
@@ -828,111 +798,11 @@ function FolderWorkspace({
     [enqueueFiles],
   );
 
-  /** Providers refuse changes to locked objects; say so before trying. */
-  const assertNotLocked = useCallback(
-    async (key: string) => {
-      const sealed = await listingCredentials(db, profile);
-      const meta = await vaultService.call('s3.head', {
-        profile: profileConfig(profile),
-        credentials: { sealed },
-        key,
-      });
-      if (meta.legalHold === 'ON') {
-        throw new Error('This object has a legal hold; the provider will refuse changes until it is removed.');
-      }
-      if (meta.retainUntil && new Date(meta.retainUntil).getTime() > Date.now()) {
-        throw new Error(
-          `This object is under ${meta.objectLockMode ?? 'retention'} until ${new Date(meta.retainUntil).toLocaleString()}; the provider will refuse changes until then.`,
-        );
-      }
-    },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [db, profileId, bucket, endpoint, region, pathStyle, profileRevision],
-  );
-
   // Keep the cached listing fresh when a transfer lands in this bucket.
   useEffect(
     () => scheduleListingRefresh(transferManager, profileId, bucket, prefix, autoRefresh, 300, refreshForKey),
     [profileId, bucket, prefix, autoRefresh, refreshForKey],
   );
-
-  const planSelectedDeletion = useCallback(async () => {
-    const pending = deletionRef.current;
-    if (!deleteSelection || pending?.snapshot !== deleteSelection) throw new Error(CONNECTION_CHANGED);
-    await assertCurrentProfile();
-    const plan = await planDeletion(db, deleteSelection.profile, deleteSelection.keys, deleteSelection.sizes);
-    await assertCurrentProfile();
-    if (deletionRef.current !== pending) throw new Error(CONNECTION_CHANGED);
-    pending.plan = plan;
-    return plan;
-  }, [db, deleteSelection, assertCurrentProfile]);
-
-  const handleDelete = useCallback(async (plan: DeletionPlan) => {
-    const pending = deletionRef.current;
-    if (!deleteSelection || pending?.snapshot !== deleteSelection || pending.plan !== plan) {
-      throw new Error(CONNECTION_CHANGED);
-    }
-    setBusyAction('delete');
-    setError(null);
-    try {
-      await assertCurrentProfile();
-      const files = plan.keys.filter(key => !key.endsWith('/'));
-      if (plan.folders.length === 0 && files[0] && files.length === 1) await assertNotLocked(files[0]);
-      await assertCurrentProfile();
-      if (deletionRef.current !== pending) throw new Error(CONNECTION_CHANGED);
-      const result = await deleteKeys(db, deleteSelection.profile, plan.keys);
-      // Cached subfolder rows only go once nothing under that folder failed.
-      for (const folder of plan.folders) {
-        if (!result.errors.some(e => e.key.startsWith(folder))) await forgetCachedFolder(db, profile, folder);
-      }
-      if (result.errors.length > 0) {
-        report('error',
-          `Some keys failed to delete: ${result.errors.slice(0, 20).map((e) => `${e.key} (${e.message})`).join(', ')}` +
-            (result.errors.length > 20 ? ` and ${result.errors.length - 20} more` : ''),
-        );
-      } else {
-        report('notice', `Deleted ${result.deleted.filter(key => !key.endsWith('/')).length.toLocaleString()} object(s).`);
-      }
-      // The rest is this view's own state, which is gone once it unmounts.
-      if (activeWorkspace.current) {
-        setSelected(new Set());
-        anchorKeyRef.current = null;
-        if (deletionRef.current === pending) closeDelete();
-      }
-    } finally {
-      if (mounted.current) setBusyAction(null);
-    }
-  }, [db, deleteSelection, assertCurrentProfile, assertNotLocked, closeDelete, report, setSelected, anchorKeyRef]);
-
-  const handleCopyUri = useCallback(async () => {
-    const uriList = [...selected].map((key) => `s3://${bucket}/${key}`).join('\n');
-    try {
-      await navigator.clipboard.writeText(uriList);
-      setNotice(`Copied ${selected.size} S3 URI${selected.size === 1 ? '' : 's'}.`);
-    } catch {
-      setNotice('Clipboard unavailable in this context.');
-    }
-  }, [bucket, selected]);
-
-  /** Walks the remote subtree so the roll-up becomes exact (cache-aware, capped). */
-  const handleComputeFolderSize = useCallback(async () => {
-    if (!singleDirKey) return;
-    setBusyAction('stats');
-    setError(null);
-    try {
-      const result = await harvestFolderStats(db, profile, singleDirKey);
-      setNotice(
-        result.truncated
-          ? `Scanned ${result.entryCount.toLocaleString()} entries before the safety cap — the size shown is a lower bound.`
-          : `Scanned ${result.entryCount.toLocaleString()} entries — exact subtree size computed.`,
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyAction(null);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [db, profileId, bucket, endpoint, region, pathStyle, singleDirKey]);
 
   const crumbs = useMemo(() => folderCrumbs(prefix).map(crumb => ({
     ...crumb, href: folderHref(profileId, crumb.path, pathname),
@@ -981,50 +851,6 @@ function FolderWorkspace({
   }, [density, virtualizer]);
   const selectedSize = selectedRows.reduce((sum, r) => (r.is_dir ? sum : sum + r.size), 0);
 
-  /**
-   * Expands folders into one entry per object, keeping relative names so a
-   * folder download preserves its structure. Archived objects are counted, not
-   * hidden: the notice tells the user what may need a restore.
-   */
-  const expandForDownload = useCallback(
-    async (
-      entries: { key: string; size: number; name: string; isDir: boolean; storageClass: string | null }[],
-    ) => {
-      const files: { key: string; size: number; name: string }[] = [];
-      const directories = new Set<string>();
-      let archived = 0;
-      const sealed = await listingCredentials(db, profile);
-      const config = profileConfig(profile);
-      for (const entry of entries) {
-        if (!entry.isDir) {
-          if (isArchiveClass(entry.storageClass)) archived += 1;
-          files.push({ key: entry.key, size: entry.size, name: entry.name });
-          continue;
-        }
-        const tree = await vaultService.call('s3.listTree', {
-          profile: config,
-          credentials: { sealed },
-          prefix: entry.key,
-        });
-        for (const object of tree.objects) {
-          if (object.key.endsWith('/') && object.size === 0) {
-            directories.add(underFolder(entry.name, object.key, entry.key).replace(/\/$/, ''));
-            continue;
-          }
-          if (isArchiveClass(object.storageClass)) archived += 1;
-          files.push({
-            key: object.key,
-            size: object.size,
-            name: underFolder(entry.name, object.key, entry.key),
-          });
-        }
-      }
-      return { files, directories, archived };
-    },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [db, profileId, bucket, endpoint, region, pathStyle, profileRevision],
-  );
-
   /** Payload for dragging remote objects onto the local pane. */
   const makeRemotePayload = useCallback(
     (row: ObjectRow) => {
@@ -1043,91 +869,6 @@ function FolderWorkspace({
     [selected, selectedRows, profileId, profileRevision],
   );
 
-  /** Queues the expanded download set once any overwrite prompt is settled. */
-  const enqueueLocalDownloads = useCallback(
-    async (
-      files: { key: string; size: number; name: string }[],
-      handle: FileSystemDirectoryHandle,
-      collisions: Set<string>,
-      archived: number,
-    ) => {
-      try {
-        const { queued, failed } = await transferManager.enqueueDownloads(
-          profile,
-          files.map(file => ({
-            key: file.key,
-            size: file.size,
-            destination: { kind: 'directory' as const, handle, filename: file.name, replace: collisions.has(file.name) },
-            localPath: file.name,
-          })),
-          { beforeEach: assertProfileRevision },
-        );
-        if (failed.length > 0) {
-          report('error', partialDownloadMessage(queued.length, files.length, failed[0]!.error));
-          return;
-        }
-      } catch (err) {
-        report('error', partialDownloadMessage(0, files.length, err));
-        return;
-      }
-      report('notice',
-        `Saving ${files.length} file${files.length === 1 ? '' : 's'} into the local folder…` +
-          (archived > 0
-            ? ` ${archived} archived object${archived === 1 ? '' : 's'} included; if one fails, restore it from Details first.`
-            : ''),
-      );
-    },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [db, profileId, bucket, endpoint, region, pathStyle, profileRevision],
-  );
-
-  /** Saves dropped remote objects into the mounted local folder. */
-  const handleDownloadToLocal = useCallback(
-    async (items: (RemoteDropItem & { source?: string[] })[], handle: FileSystemDirectoryHandle | null) => {
-      if (items.some(({ source }) => source?.[0] !== profileId || source?.[1] !== profileRevision)) {
-        setError(CONNECTION_CHANGED);
-        return;
-      }
-      if (!handle) {
-        setError('Mount a folder with write access before saving files locally.');
-        return;
-      }
-      if (!(await hasWritePermission(handle, true))) {
-        setError('Write permission was denied for the local folder.');
-        return;
-      }
-
-      try {
-        const { files, directories, archived } = await expandForDownload(
-          items.map((item) => ({
-            key: item.key,
-            size: item.size,
-            name: item.name,
-            isDir: item.is_dir === true,
-            storageClass: item.storage_class ?? null,
-          })),
-        );
-        await assertCurrentProfile();
-        for (const directory of directories) await localFolder(handle, directory, true);
-        const collisions = new Set<string>();
-        const names = new Set<string>();
-        for (const file of files) {
-          if (names.has(file.name)) throw new Error(`Multiple objects have the local name ${file.name}. Download them separately.`);
-          names.add(file.name);
-          if (await localFileExists(handle, file.name)) collisions.add(file.name);
-        }
-        if (collisions.size) {
-          setReplacePrompt({ files, handle, collisions, archived });
-          return;
-        }
-        await enqueueLocalDownloads(files, handle, collisions, archived);
-      } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
-      }
-    },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [db, profileId, bucket, endpoint, region, pathStyle, profileRevision, enqueueLocalDownloads],
-  );
 
 
   const isSearching = debouncedSearch.length > 0;
