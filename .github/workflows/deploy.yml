@@ -84,6 +84,66 @@ jobs:
             "http://127.0.0.1:8788/api/s3/upload/$(printf 'a%.0s' $(seq 1 43))")
           test "$code" = "404" || { echo "::error::large upload body refused before the handler (HTTP $code)"; exit 1; }
 
+  # Runs beside `verify` so that stays fast. Exercises the link store against a
+  # real Valkey and the live S3 suites against a throwaway Zenko CloudServer.
+  # Every credential is generated per run for local containers and masked before
+  # first use; no repository or organization secret is involved.
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: .bun-version
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      # scripts/live-s3-test.sh signs its health probe with curl --aws-sigv4.
+      - name: Show the curl version (needs 7.75 or newer)
+        run: curl --version
+
+      # Same digest as deploy/helm/galiot/templates/_helpers.tpl.
+      - name: Start Valkey
+        run: |
+          set -euo pipefail
+          PW="$(openssl rand -hex 24)"
+          echo "::add-mask::$PW"
+          echo "VALKEY_PW=$PW" >> "$GITHUB_ENV"
+          docker run -d --name galiot-valkey -p 127.0.0.1:6379:6379 \
+            "valkey/valkey:9.0.8-alpine@sha256:139d21c97b1a956e42e29b1e4ede4752a6ff52d1a0db9ef0ff4954a570f23976" \
+            valkey-server --requirepass "$PW"
+          for _ in $(seq 1 30); do
+            if docker exec -e REDISCLI_AUTH="$PW" galiot-valkey valkey-cli ping 2>/dev/null | grep -q PONG; then
+              exit 0
+            fi
+            sleep 0.5
+          done
+          docker logs galiot-valkey
+          echo "::error::Valkey did not answer PING"
+          exit 1
+
+      - name: Test the link store against Valkey
+        timeout-minutes: 5
+        run: GALIOT_TEST_REDIS_URL="redis://default:${VALKEY_PW}@127.0.0.1:6379/15" bun test src/server/links.valkey.test.ts
+
+      - name: Run the live S3 suites against Zenko CloudServer
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          GALIOT_S3_KEY="$(openssl rand -hex 10)"
+          GALIOT_S3_SECRET="$(openssl rand -hex 20)"
+          echo "::add-mask::$GALIOT_S3_KEY"
+          echo "::add-mask::$GALIOT_S3_SECRET"
+          export GALIOT_S3_KEY GALIOT_S3_SECRET
+          bash scripts/live-s3-test.sh
+
   # The release image is otherwise only built on a tag. Build it here too, and
   # check that it runs as the unprivileged user and answers its health check.
   image:
