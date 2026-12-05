@@ -148,9 +148,12 @@ export async function openLegacyDatabase(dataDir: string): Promise<LegacyDb> {
 
 /**
  * The old database's `dataDir`, or null when there is none. Looks at storage
- * entries only (see `existingDatabase`). When both backends hold one, OPFS is
- * used, which is what the old build picked wherever OPFS existed, unless its
- * directory shows no finished database.
+ * entries only (see `existingDatabase`). An OPFS directory whose initdb never
+ * finished is not an old database: it holds no data. When both backends hold
+ * one, OPFS is used, which is what the old build picked wherever OPFS existed,
+ * unless its directory shows no finished database. A state file that cannot be
+ * read right now counts as finished, so a held directory still reaches the
+ * conflict path instead of being skipped.
  */
 export async function findLegacyDatabase(env: StorageEnv<unknown>): Promise<string | null> {
   const existing = await existingDatabase(LEGACY_DATABASE_NAME, env);
@@ -161,6 +164,15 @@ export async function findLegacyDatabase(env: StorageEnv<unknown>): Promise<stri
     const backend = completed === false ? 'idb' : 'opfs';
     env.log?.(`Both OPFS and IndexedDB hold an old database; migrating from ${backend === 'opfs' ? 'OPFS' : 'IndexedDB'}.`);
     return dataDirFor(backend, LEGACY_DATABASE_NAME);
+  }
+  if (existing === 'opfs') {
+    // v0.6.3 used OPFS-AHP in Safari too, where its handle pool cannot open, so
+    // initdb never ran. Opening that directory again would fail the same way.
+    const root = await env.getOpfsRoot();
+    if (root && (await opfsHasCompletedDatabase(root, LEGACY_DATABASE_NAME)) === false) {
+      env.log?.('The old OPFS database never finished its setup; nothing to migrate.');
+      return null;
+    }
   }
   return dataDirFor(existing, LEGACY_DATABASE_NAME);
 }

@@ -1921,6 +1921,31 @@ using the PostgreSQL 18 database.
 5. Reload after migrating.
 6. Start fresh.
 
+**Browser verification (2026-12-05/06).** Each check ran on a fresh loopback
+origin, against v0.6.3 data created by the v0.6.3 build.
+
+- **Chromium (Edge 158), checks 1, 2, 5 and 6: pass.**
+  - Check 2 found two bugs, both fixed in #79:
+    - Retry worked only in the tab that held the database leader.
+    - After the old tab closed, the first new attempt could stall while opening the old database.
+  - Retry now reloads every tab from any tab. An attempt that makes no progress for 60 s fails with "did not finish in time", so a stall shows the failure screen instead of a spinner.
+  - With that fix, both Retry and Start fresh recover from the stall:
+    - Retry migrates and writes `legacy_migrated_at`.
+    - Start fresh writes `legacy_migration_skipped`, and a reload does not try again.
+  - The old `galiot` directory is kept in both cases.
+- **Safari 27.2 (macOS), checks 3 and 4: pass after a fix.**
+  - The first candidate never started in a fresh Safari: "The database worker did not become ready within 30 seconds".
+  - An instrumented build showed the cause. `PGlite.create('opfs-ahp://…')` hits the 252-handle cap (item 5 of §11) with about 1,500 rejections of `UnknownError: Invalid platform file handle`. Its handle pool then leaves the create promise pending forever, so trying OPFS-AHP first and falling back to IndexedDB is impossible.
+  - v0.6.3 fails to start in Safari the same way.
+  - The fix:
+    - WebKit (Safari, and every iOS browser) never tries OPFS-AHP and uses IndexedDB.
+    - An OPFS directory whose state file has no `PG_VERSION` holds no data. It is ignored both when choosing the new database and when looking for the old one.
+  - Verified in Safari:
+    - A fresh origin starts on IndexedDB, and a reload shows Unlock.
+    - An origin holding a half-created v0.6.3 `galiot` directory starts with no upgrade screen and no stall.
+    - An origin holding a half-created `galiot-pg19` directory from the failed candidate also starts, and both reload to Unlock.
+- **Not covered:** Safari with v0.6.3 data in IndexedDB. v0.6.3 picked OPFS wherever `navigator.storage.getDirectory` existed, so only a Safari older than 15.2 could hold such data, and none was available to test.
+
 ---
 
 *End of stack decision. Update this file when spikes close; do not edit the

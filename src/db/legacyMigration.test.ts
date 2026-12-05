@@ -814,8 +814,11 @@ describe('upgrade channel', () => {
   });
 });
 
-/** Minimal OPFS root: a directory per name, optionally with PGlite's state file. */
-function opfsRoot(entries: Record<string, string | null>): OpfsDirectoryLike & { removed: string[] } {
+/**
+ * Minimal OPFS root: a directory per name, optionally with PGlite's state file.
+ * An Error in place of the state text makes reading that file throw it.
+ */
+function opfsRoot(entries: Record<string, string | Error | null>): OpfsDirectoryLike & { removed: string[] } {
   const removed: string[] = [];
   const missing = () => Promise.reject(new DOMException('Missing', 'NotFoundError'));
   return {
@@ -826,7 +829,12 @@ function opfsRoot(entries: Record<string, string | null>): OpfsDirectoryLike & {
       return {
         getDirectoryHandle: missing,
         getFileHandle: async (file: string) => (file === 'state.txt' && state !== null && state !== undefined
-          ? { getFile: async () => ({ text: async () => state }) }
+          ? {
+            getFile: async () => {
+              if (typeof state !== 'string') throw state;
+              return { text: async () => state };
+            },
+          }
           : missing()),
         removeEntry: async () => {},
       };
@@ -860,6 +868,35 @@ describe('finding the old database', () => {
     // The new database's own location is not mistaken for the old one.
     expect(await findLegacyDatabase(storageEnv(opfsRoot({ 'galiot-pg19': finished }), ['/pglite/galiot-pg19']))).toBeNull();
   });
+
+  test('skips an OPFS-only old directory whose initdb never finished', async () => {
+    // What v0.6.3 left in Safari: a state file, but no database and so no data.
+    const logs: string[] = [];
+    const env = { ...storageEnv(opfsRoot({ galiot: '{"root":{"children":{}}}' }), []), log: (m: string) => { logs.push(m); } };
+    expect(await findLegacyDatabase(env)).toBeNull();
+    expect(logs).toEqual(['The old OPFS database never finished its setup; nothing to migrate.']);
+    const emptyPool = '{"root":{"type":"directory","children":{}},"pool":[]}';
+    expect(await findLegacyDatabase(storageEnv(opfsRoot({ galiot: emptyPool }), []))).toBeNull();
+  });
+
+  test('keeps an OPFS-only old directory whose state file cannot be read', async () => {
+    // An old tab may hold it; the upgrade must reach the conflict path, not skip the data.
+    const held = new DOMException('Held by another tab', 'NoModificationAllowedError');
+    expect(await findLegacyDatabase(storageEnv(opfsRoot({ galiot: held }), []))).toBe('opfs-ahp://galiot');
+  });
+
+  test('an unfinished OPFS-only old directory needs no upgrade and never opens the old engine', async () => {
+    const newDb = await newDatabase();
+    const channel = workerChannel();
+    try {
+      const legacyDataDir = await findLegacyDatabase(storageEnv(opfsRoot({ galiot: '{"root":{"children":{}}}' }), []));
+      const openLegacy = async (): Promise<LegacyDb> => { throw new Error('the old engine must not be opened'); };
+      expect(await runLegacyUpgrade({ legacyDataDir, openLegacy, newDb, channel })).toBe('not-needed');
+      expect(channel.posted).toEqual([]);
+    } finally {
+      await newDb.close();
+    }
+  }, SLOW);
 });
 
 describe('deleting the old database', () => {

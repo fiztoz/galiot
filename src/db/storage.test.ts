@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import {
-  chooseDataDir, existingDatabase, idbDatabaseName, STORAGE_MARKER_FILE,
+  chooseDataDir, existingDatabase, idbDatabaseName, opfsAhpUnsupportedEngine, STORAGE_MARKER_FILE,
   type MarkerStore, type OpfsDirectoryLike, type OpfsFileLike, type StorageEnv,
 } from './storage';
 
@@ -356,5 +356,93 @@ describe('chooseDataDir', () => {
     h.idbNames.add(idbDatabaseName('galiot'));
     await expect(chooseDataDir('galiot', h.env)).rejects.toThrow('IndexedDB is unavailable');
     expect(h.created).toEqual(['idb://galiot']);
+  });
+});
+
+describe('chooseDataDir where OPFS-AHP is not usable (WebKit)', () => {
+  /** Safari's OPFS-AHP: `PGlite.create` never settles, so it must never be called. */
+  const webKit = () => harness({
+    syncAccessHandles: false,
+    create: (dataDir) => (dataDir.startsWith('opfs-ahp://') ? new Promise<FakeDb>(() => {}) : Promise.resolve(new FakeDb(dataDir))),
+  });
+
+  test('a fresh location with an OPFS root goes to IndexedDB and never tries OPFS-AHP', async () => {
+    const h = webKit();
+    expect(await chooseDataDir('galiot', h.env)).toMatchObject({ backend: 'idb', dataDir: 'idb://galiot', source: 'fresh' });
+    expect(h.created).toEqual(['idb://galiot']);
+    expect(h.root.dirs.has('galiot')).toBe(false);
+    expect(opfsMarker(h)).toEqual({ galiot: 'idb' });
+  });
+
+  test('an OPFS-only directory whose initdb never finished is a fresh location, and is left on disk', async () => {
+    const h = webKit();
+    const dir = addOpfsDatabase(h.root, 'galiot', false);
+    expect(await chooseDataDir('galiot', h.env)).toMatchObject({ backend: 'idb', dataDir: 'idb://galiot', source: 'fresh' });
+    expect(h.created).toEqual(['idb://galiot']);
+    expect(h.root.dirs.get('galiot')).toBe(dir);
+    expect(h.logs.some((line) => /"galiot" never finished its setup/.test(line))).toBe(true);
+  });
+
+  test('an unfinished OPFS directory next to an IndexedDB database means IndexedDB', async () => {
+    const h = webKit();
+    addOpfsDatabase(h.root, 'galiot', false);
+    h.idbNames.add(idbDatabaseName('galiot'));
+    expect(await chooseDataDir('galiot', h.env)).toMatchObject({ backend: 'idb', dataDir: 'idb://galiot', source: 'existing' });
+    expect(h.created).toEqual(['idb://galiot']);
+    expect(opfsMarker(h)).toEqual({ galiot: 'idb' });
+  });
+
+  test('a finished OPFS database is still reused, never hidden', async () => {
+    const h = harness({ syncAccessHandles: false });
+    addOpfsDatabase(h.root, 'galiot');
+    expect(await chooseDataDir('galiot', h.env)).toMatchObject({ backend: 'opfs', dataDir: 'opfs-ahp://galiot', source: 'existing' });
+    expect(h.created).toEqual(['opfs-ahp://galiot']);
+  });
+
+  test('an OPFS directory whose state file cannot be read still counts as an existing database', async () => {
+    const h = harness({ syncAccessHandles: false });
+    const dir = addOpfsDatabase(h.root, 'galiot', false);
+    dir.files.get('state.txt')!.getFile = async () => { throw new DOMException('Locked', 'NoModificationAllowedError'); };
+    expect(await chooseDataDir('galiot', h.env)).toMatchObject({ backend: 'opfs', source: 'existing' });
+    expect(h.created).toEqual(['opfs-ahp://galiot']);
+  });
+});
+
+describe('chooseDataDir with an unfinished OPFS directory where OPFS-AHP works', () => {
+  test('tries OPFS-AHP again in that directory as a fresh location', async () => {
+    const h = harness({
+      create: async (dataDir, harnessRef) => {
+        if (dataDir.startsWith('opfs-ahp://')) addOpfsDatabase(harnessRef.root, 'galiot');
+        return new FakeDb(dataDir);
+      },
+    });
+    addOpfsDatabase(h.root, 'galiot', false);
+    expect(await chooseDataDir('galiot', h.env)).toMatchObject({ backend: 'opfs', dataDir: 'opfs-ahp://galiot', source: 'fresh' });
+    expect(h.created).toEqual(['opfs-ahp://galiot']);
+  });
+});
+
+describe('opfsAhpUnsupportedEngine', () => {
+  test('is true for every WebKit browser, Safari and all iOS browsers', () => {
+    for (const ua of [
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15',
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1',
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/138.0.7204.156 Mobile/15E148 Safari/604.1',
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) FxiOS/141.0 Mobile/15E148 Safari/605.1.15',
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 EdgiOS/138.3351.83 Mobile/15E148 Safari/605.1.15',
+    ]) {
+      expect(opfsAhpUnsupportedEngine(ua)).toBe(true);
+    }
+  });
+
+  test('is false for Chromium-based browsers and Firefox outside iOS', () => {
+    for (const ua of [
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36',
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0',
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:146.0) Gecko/20100101 Firefox/146.0',
+      'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36',
+    ]) {
+      expect(opfsAhpUnsupportedEngine(ua)).toBe(false);
+    }
   });
 });
