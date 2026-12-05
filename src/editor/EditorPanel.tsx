@@ -47,7 +47,7 @@ interface EditorPanelProps {
   profile: ConnectionRow;
   file: ObjectRow;
   onClose: () => void;
-  onSaved: () => void;
+  onSaved: (key: string) => void;
   /** Guard folder navigation for a modified draft or an in-flight upload. */
   onDirtyChange?: (guarded: boolean) => void;
   navigationPending?: boolean;
@@ -448,7 +448,7 @@ export function EditorPanel({
       setDirty(currentTextRef.current !== text);
       setETag(result.eTag);
       setNotice(isStrongETag(result.eTag) ? 'Changes uploaded.' : 'Uploaded. Reopen to obtain an ETag before saving again.');
-      onSaved();
+      onSaved(file.key);
     } catch (err) {
       if (operationRef.current === operation) setSaveError(err instanceof Error ? err.message : String(err));
     } finally {
