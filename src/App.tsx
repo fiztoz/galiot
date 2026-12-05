@@ -2,7 +2,8 @@ import { useEffect, useState } from 'react';
 import { Sailboat, Lock, AlertTriangle } from 'lucide-react';
 import { PGliteProvider } from '@electric-sql/pglite-react';
 import {
-  BuildMismatchError, initDb, isStorageConflictError, onBuildMismatch, onDatabaseUpgrade, requestStartFresh, type AppDB,
+  BuildMismatchError, initDb, isStorageConflictError, onBuildMismatch, onDatabaseUpgrade, requestStartFresh, requestUpgradeRetry,
+  type AppDB,
 } from './db/client';
 import { LegacyMigrationError } from './db/legacyMigration';
 import { BuildMismatchScreen } from './components/BuildMismatchScreen';
@@ -147,6 +148,17 @@ export function App() {
   // The database worker, in this tab or another, is copying the old database.
   const [upgrading, setUpgrading] = useState(false);
   const [upgradeFailure, setUpgradeFailure] = useState<LegacyMigrationError | null>(null);
+  // Retry was sent to the database worker and nothing has answered yet.
+  const [retrying, setRetrying] = useState(false);
+
+  // The worker lives in one tab, not necessarily this one, so a reload here
+  // alone would not retry anything. The worker answers with `reload`, which
+  // reloads every tab, its own included, so a fresh worker tries again. With no
+  // answer this reloads the tab, which elects a new worker.
+  const retryUpgrade = () => {
+    setRetrying(true);
+    requestUpgradeRetry();
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -158,10 +170,15 @@ export function App() {
     // Every tab follows the upgrade, so all of them show the same screen.
     const stopUpgradeWatch = onDatabaseUpgrade((event) => {
       if (cancelled) return;
-      if (event.phase === 'migrating') setUpgrading(true);
-      else if (event.phase === 'done') setUpgrading(false);
+      if (event.phase === 'migrating') {
+        // A new migration is running (for example after a reload in another tab).
+        setUpgradeFailure(null);
+        setRetrying(false);
+        setUpgrading(true);
+      } else if (event.phase === 'done') setUpgrading(false);
       else if (event.phase === 'failed') {
         setUpgrading(false);
+        setRetrying(false);
         setUpgradeFailure(new LegacyMigrationError(event.reason, event.detail));
       } else if (event.phase === 'reload') window.location.reload();
     });
@@ -187,12 +204,15 @@ export function App() {
 
   if (anotherTab) return <BuildMismatchScreen />;
   if (upgradeFailure) {
-    // Another tab still holds the old database's OPFS handles: closing it is the fix.
-    if (isStorageConflictError(upgradeFailure.detail)) return <BuildMismatchScreen />;
+    // Another tab still holds the old database's OPFS handles: closing it is the fix,
+    // and Reload then retries the upgrade in the database worker.
+    if (isStorageConflictError(upgradeFailure.detail)) return <BuildMismatchScreen onReload={retryUpgrade} />;
     return (
       <DatabaseUpgradeFailedScreen
         reason={upgradeFailure.reason}
         detail={upgradeFailure.detail}
+        onRetry={retryUpgrade}
+        retrying={retrying}
         onStartFresh={requestStartFresh}
       />
     );

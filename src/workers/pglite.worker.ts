@@ -56,7 +56,10 @@ worker({
     const channel = upgradeChannel();
     let outcome: Awaited<ReturnType<typeof runLegacyUpgrade>>;
     try {
-      outcome = await runLegacyUpgrade({ legacyDataDir, openLegacy: openLegacyDatabase, newDb: db, channel });
+      outcome = await runLegacyUpgrade({ legacyDataDir, openLegacy: openLegacyDatabase, newDb: db, channel,
+        // After a retry every tab reloads; ending this worker frees its OPFS handles first.
+        closeWorker: () => self.close(),
+      });
     } finally {
       channel.close();
     }

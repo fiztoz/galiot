@@ -4,7 +4,7 @@ import { pg_trgm } from '@electric-sql/pglite/contrib/pg_trgm';
 import { runMigrations, SCHEMA_VERSION } from './migrations';
 import {
   assertSchemaVersion, BuildMismatchError, DB_ELECTION_ID, isStorageConflictError, MIGRATION_DEADLINE_MS,
-  MIN_SERVER_VERSION_NUM, READY_DEADLINE_MS, schemaVersionMatches, watchDatabaseStartup,
+  MIN_SERVER_VERSION_NUM, READY_DEADLINE_MS, RETRY_REPLY_MS, retryDatabaseUpgrade, schemaVersionMatches, watchDatabaseStartup,
 } from './client';
 import { LegacyMigrationError } from './legacyMigration';
 
@@ -212,5 +212,67 @@ describe('startup deadline', () => {
     channel.deliver({ phase: 'failed', reason: 'late', detail: '' });
     clock.advance(MIGRATION_DEADLINE_MS);
     expect(await settled(watch.failure)).toBe('pending');
+  });
+});
+
+describe('retrying a failed upgrade from any tab', () => {
+  test('posts a retry request instead of reloading, and waits for the worker', () => {
+    const clock = manualClock();
+    const channel = fakeChannel();
+    let reloads = 0;
+    retryDatabaseUpgrade(channel, () => { reloads++; }, clock);
+    expect(channel.posted).toEqual([{ request: 'retry' }]);
+    expect(reloads).toBe(0);
+    expect(clock.pending).toBe(1);
+    clock.advance(RETRY_REPLY_MS - 1);
+    expect(reloads).toBe(0);
+  });
+
+  test('reloads once if the worker has not answered within 5 seconds', () => {
+    const clock = manualClock();
+    const channel = fakeChannel();
+    let reloads = 0;
+    retryDatabaseUpgrade(channel, () => { reloads++; }, clock);
+    expect(RETRY_REPLY_MS).toBe(5_000);
+    clock.advance(RETRY_REPLY_MS);
+    expect(reloads).toBe(1);
+    clock.advance(RETRY_REPLY_MS * 2);
+    expect(reloads).toBe(1);
+    expect(channel.listenerCount).toBe(0);
+  });
+
+  test('does not reload when the worker answers migrating, failed or reload', () => {
+    for (const reply of [
+      { phase: 'migrating' }, { phase: 'failed', reason: 'r', detail: 'd' }, { phase: 'reload' },
+    ]) {
+      const clock = manualClock();
+      const channel = fakeChannel();
+      let reloads = 0;
+      retryDatabaseUpgrade(channel, () => { reloads++; }, clock);
+      channel.deliver(reply);
+      expect(clock.pending).toBe(0);
+      expect(channel.listenerCount).toBe(0);
+      clock.advance(RETRY_REPLY_MS * 2);
+      expect(reloads).toBe(0);
+    }
+  });
+
+  test('ignores messages that are not upgrade events, and can be cancelled', () => {
+    const clock = manualClock();
+    const channel = fakeChannel();
+    let reloads = 0;
+    const cancel = retryDatabaseUpgrade(channel, () => { reloads++; }, clock);
+    channel.deliver({ request: 'status' });
+    channel.deliver('migrating');
+    expect(clock.pending).toBe(1);
+    cancel();
+    clock.advance(RETRY_REPLY_MS * 2);
+    expect(reloads).toBe(0);
+  });
+
+  test('reloads straight away where there is no BroadcastChannel', () => {
+    let reloads = 0;
+    retryDatabaseUpgrade(null, () => { reloads++; }, manualClock());
+    expect(reloads).toBe(1);
   });
 });

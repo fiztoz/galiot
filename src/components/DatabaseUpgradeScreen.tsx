@@ -48,7 +48,10 @@ export interface DatabaseUpgradeFailedScreenProps {
   reason: string;
   /** The underlying error, shown under "Technical detail". */
   detail?: string;
+  /** Asks the database worker to try again; the default reloads this tab. */
   onRetry?: () => void;
+  /** A retry was sent and no answer has arrived yet. */
+  retrying?: boolean;
   /** Records "Start fresh"; the worker then reloads every tab. */
   onStartFresh: () => void;
 }
@@ -62,6 +65,7 @@ export function DatabaseUpgradeFailedScreen({
   reason,
   detail,
   onRetry = () => window.location.reload(),
+  retrying = false,
   onStartFresh,
 }: DatabaseUpgradeFailedScreenProps) {
   const [confirming, setConfirming] = useState(false);
@@ -120,10 +124,10 @@ export function DatabaseUpgradeFailedScreen({
           </div>
         ) : (
           <div className="mt-5 flex flex-wrap gap-2">
-            <button type="button" autoFocus onClick={onRetry} className={PRIMARY}>
-              Retry
+            <button type="button" autoFocus disabled={retrying} onClick={onRetry} className={PRIMARY}>
+              {retrying ? 'Retrying…' : 'Retry'}
             </button>
-            <button type="button" onClick={() => setConfirming(true)} className={SECONDARY}>
+            <button type="button" disabled={retrying} onClick={() => setConfirming(true)} className={SECONDARY}>
               Start fresh…
             </button>
           </div>
