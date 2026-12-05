@@ -57,6 +57,29 @@ Scoped mode reads and writes only inside a fresh test prefix, skips bucket-level
 configuration (versioning, `ListBuckets`), and cleans up only that prefix. Bucket
 config belongs to its owner; when you fix a real defect, add a regression test.
 
+## Pinned versions
+
+Dependabot (`.github/dependabot.yml`) bumps the SHA-pinned actions, the
+`Dockerfile` base image and the JS dependencies. Its `bun` ecosystem opens
+version-update PRs only; the weekly `bun audit --audit-level=high` workflow
+(`.github/workflows/audit.yml`) is what flags a vulnerable package.
+
+`.bun-version` is the Bun version for CI. CI fails when it does not match the
+`oven/bun:<version>@sha256:` image in `Dockerfile` and in the chart test pod, so
+a base-image bump has to change `.bun-version` and the chart test pod with it.
+
+These pins are invisible to Dependabot and need a manual bump, re-resolved
+deliberately as the comment in `.github/workflows/deploy.yml` describes:
+
+- the Valkey image digest (`galiot.valkeyImage` in
+  `deploy/helm/galiot/templates/_helpers.tpl`)
+- the chart test pod image (`deploy/helm/galiot/templates/tests/test-connection.yaml`)
+- the helm and kubeconform versions and sha256 checksums (`deploy.yml` and
+  `chart-release.yml`; keep the two in step)
+- the CRD catalog commit (`scripts/helm-check.sh`)
+- the Zenko CloudServer digest (`scripts/live-s3-test.sh`): no versioned tag
+  points to it, so there is nothing for a bot to update
+
 ## Code conventions
 
 Summarised from [AGENTS.md](AGENTS.md), which is authoritative:

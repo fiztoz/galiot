@@ -17,6 +17,12 @@
 
 set -euo pipefail
 
+# Override either image with GALIOT_MINIO_IMAGE / GALIOT_MC_IMAGE. The defaults
+# stay on `latest` and are NOT pinned by digest: the public MinIO images are
+# gone (see scripts/live-s3-test.sh), so a digest cannot be resolved.
+MINIO_IMAGE="${GALIOT_MINIO_IMAGE:-quay.io/minio/minio:latest}"
+MC_IMAGE="${GALIOT_MC_IMAGE:-quay.io/minio/mc:latest}"
+
 CONTAINER=galiot-minio-test
 PORT="${GALIOT_MINIO_PORT:-9000}"
 ROOT_USER=galiotadmin
@@ -46,7 +52,7 @@ docker run -d --name "${CONTAINER}" \
   -e MINIO_ROOT_USER="${ROOT_USER}" \
   -e MINIO_ROOT_PASSWORD="${ROOT_PASSWORD}" \
   -e MINIO_API_CORS_ALLOW_ORIGIN='*' \
-  quay.io/minio/minio:latest server /data --console-address ":9001" >/dev/null
+  "${MINIO_IMAGE}" server /data --console-address ":9001" >/dev/null
 
 # Wait for the health endpoint rather than sleeping a fixed amount.
 for _ in $(seq 1 40); do
@@ -63,7 +69,7 @@ echo "MinIO is healthy."
 for bucket in "${BUCKETS[@]}"; do
   docker run --rm --network host \
     -e MC_HOST_galiot="http://${ROOT_USER}:${ROOT_PASSWORD}@127.0.0.1:${PORT}" \
-    quay.io/minio/mc:latest mb --ignore-existing "galiot/${bucket}" >/dev/null
+    "${MC_IMAGE}" mb --ignore-existing "galiot/${bucket}" >/dev/null
 done
 echo "Buckets ready: ${BUCKETS[*]}"
 

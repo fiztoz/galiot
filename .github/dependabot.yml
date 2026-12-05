@@ -1,0 +1,32 @@
+# Dependabot keeps the SHA-pinned actions, the digest-pinned base image and the
+# JS dependencies current. Pins it cannot see (Valkey digest, chart test pod,
+# helm/kubeconform checksums, CRD catalog commit, Zenko CloudServer digest) are
+# listed in CONTRIBUTING.md under "Pinned versions".
+#
+# The bun ecosystem covers version updates only (no Dependabot security
+# updates); the weekly `bun audit` workflow is what catches vulnerable packages.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      actions:
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      docker:
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: "bun"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      bun:
+        update-types: ["minor", "patch"]
