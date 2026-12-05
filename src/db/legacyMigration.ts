@@ -50,11 +50,42 @@ export const VAULT_KEYS = ['salt', 'wrapped_dek', 'vault_generation', 'vault_pas
 /** BroadcastChannel the worker uses to tell every tab about the upgrade. */
 export const DB_UPGRADE_CHANNEL = 'galiot-db-upgrade';
 
-/** Progress of the upgrade, as posted on `DB_UPGRADE_CHANNEL`. */
+/**
+ * What the worker posts on `DB_UPGRADE_CHANNEL`: progress, a failure, and
+ * `reload` once "Start fresh" has been recorded.
+ */
 export type UpgradeEvent =
   | { phase: 'migrating' }
   | { phase: 'done' }
-  | { phase: 'failed'; reason: string; detail: string };
+  | { phase: 'failed'; reason: string; detail: string }
+  | { phase: 'reload' };
+
+/**
+ * What a tab posts on `DB_UPGRADE_CHANNEL`: `status` asks the worker to repeat
+ * its last event (for a tab that opened later), `skip` is "Start fresh".
+ */
+export type UpgradeRequest = { request: 'status' } | { request: 'skip' };
+
+export function isUpgradeEvent(value: unknown): value is UpgradeEvent {
+  if (typeof value !== 'object' || value === null) return false;
+  const event = value as Record<string, unknown>;
+  switch (event.phase) {
+    case 'migrating':
+    case 'done':
+    case 'reload':
+      return true;
+    case 'failed':
+      return typeof event.reason === 'string' && typeof event.detail === 'string';
+    default:
+      return false;
+  }
+}
+
+export function isUpgradeRequest(value: unknown): value is UpgradeRequest {
+  if (typeof value !== 'object' || value === null) return false;
+  const request = (value as Record<string, unknown>).request;
+  return request === 'status' || request === 'skip';
+}
 
 /**
  * The migration did not complete. Nothing was committed to the new database
@@ -413,6 +444,54 @@ export async function upgradeFromLegacy(options: Omit<MigrateLegacyOptions, 'leg
   if (!legacyDataDir || !(await needsMigration(options.newDb, legacyDataDir))) return false;
   await migrateLegacy({ ...options, legacyDataDir });
   return true;
+}
+
+/** The worker's end of `DB_UPGRADE_CHANNEL`. */
+export interface UpgradeChannel {
+  post(event: UpgradeEvent): void;
+  /** Calls back for each request from a tab. Returns an unsubscribe function. */
+  onRequest(listener: (request: UpgradeRequest) => void): () => void;
+}
+
+/**
+ * The worker's upgrade step with progress on `channel`.
+ *
+ * Migrates when needed. If the migration fails, the failure is posted and
+ * this stays pending, so no tab is served, until a tab asks to skip ("Start
+ * fresh"). It then records `legacy_migration_skipped`, posts `reload` and
+ * resolves. Retry is a reload, which runs this again in the next leader.
+ */
+export async function runLegacyUpgrade(
+  options: Omit<MigrateLegacyOptions, 'legacyDataDir' | 'report'> & { legacyDataDir: string | null; channel: UpgradeChannel },
+): Promise<'not-needed' | 'migrated' | 'skipped'> {
+  const { channel, ...rest } = options;
+  let last: UpgradeEvent | null = null;
+  const post = (event: UpgradeEvent) => {
+    last = event;
+    channel.post(event);
+  };
+  let skipRequested: () => void = () => {};
+  const skip = new Promise<void>((resolve) => {
+    skipRequested = resolve;
+  });
+  const stop = channel.onRequest((request) => {
+    if (request.request === 'status' && last) channel.post(last);
+    // Only a posted failure can be skipped; a skip sent at any other time is ignored.
+    if (request.request === 'skip' && last?.phase === 'failed') skipRequested();
+  });
+  try {
+    try {
+      return (await upgradeFromLegacy({ ...rest, report: post })) ? 'migrated' : 'not-needed';
+    } catch (err) {
+      if (!(err instanceof LegacyMigrationError)) throw err;
+      await skip;
+      await skipLegacyMigration(rest.newDb);
+      post({ phase: 'reload' });
+      return 'skipped';
+    }
+  } finally {
+    stop();
+  }
 }
 
 export interface LegacyStorageDeps {

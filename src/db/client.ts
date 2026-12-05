@@ -2,6 +2,7 @@ import { PGliteWorker } from '@electric-sql/pglite/worker';
 import { live } from '@electric-sql/pglite/live';
 import type { PGliteWithLive } from '@electric-sql/pglite/live';
 import { SCHEMA_VERSION } from './migrations';
+import { DB_UPGRADE_CHANNEL, isUpgradeEvent, LegacyMigrationError, type UpgradeEvent, type UpgradeRequest } from './legacyMigration';
 
 /** The application database: a PGlite worker client with the live extension. */
 export type AppDB = PGliteWorker & PGliteWithLive;
@@ -19,15 +20,29 @@ export const DB_ELECTION_ID = 'galiot-db';
  * shape, so the app stops and asks for a reload.
  */
 export class BuildMismatchError extends Error {
-  constructor(readonly stored: string | null, readonly expected: number = SCHEMA_VERSION) {
+  constructor(
+    readonly stored: string | null,
+    readonly expected: number = SCHEMA_VERSION,
+    /** The leader's `server_version_num`, set when its engine is too old. */
+    readonly serverVersion: number | null = null,
+  ) {
     super(
-      stored === null
-        ? `The local database has no schema version; this build expects ${expected}.`
-        : `The local database uses schema ${stored}; this build expects ${expected}.`,
+      serverVersion !== null
+        ? `The local database runs PostgreSQL ${Math.floor(serverVersion / 10000)}; this build needs PostgreSQL ${Math.floor(MIN_SERVER_VERSION_NUM / 10000)}.`
+        : stored === null
+          ? `The local database has no schema version; this build expects ${expected}.`
+          : `The local database uses schema ${stored}; this build expects ${expected}.`,
     );
     this.name = 'BuildMismatchError';
   }
 }
+
+/**
+ * The engine this build's database runs: PostgreSQL 19 (PGlite 0.6). Builds
+ * from before the upgrade share the election id and schema version 11, so
+ * the engine is what tells their PostgreSQL 18 leader apart.
+ */
+export const MIN_SERVER_VERSION_NUM = 190000;
 
 /** Whether the stored `_meta.schema_version` value is the one this build runs. */
 export function schemaVersionMatches(stored: string | null | undefined, expected: number = SCHEMA_VERSION): boolean {
@@ -35,10 +50,22 @@ export function schemaVersionMatches(stored: string | null | undefined, expected
   return Number(stored) === expected;
 }
 
-/** Throws `BuildMismatchError` unless the shared database matches this build. */
+/**
+ * Throws `BuildMismatchError` unless the shared database matches this build:
+ * the leader must run PostgreSQL 19 and store this build's schema version. A
+ * leader of an older build serves the PostgreSQL 18 database, and writes made
+ * there would never reach the migrated one.
+ */
 export async function assertSchemaVersion(db: Pick<AppDB, 'query'>): Promise<void> {
-  const { rows } = await db.query<{ value: string }>(`SELECT value FROM _meta WHERE key = 'schema_version'`);
+  const { rows } = await db.query<{ value: string | null; server_version_num: string }>(
+    `SELECT (SELECT value FROM _meta WHERE key = 'schema_version') AS value,
+            current_setting('server_version_num') AS server_version_num`,
+  );
   const stored = rows[0]?.value ?? null;
+  const serverVersion = Number(rows[0]?.server_version_num);
+  if (!(serverVersion >= MIN_SERVER_VERSION_NUM)) {
+    throw new BuildMismatchError(stored, SCHEMA_VERSION, Number.isFinite(serverVersion) ? serverVersion : 0);
+  }
   if (!schemaVersionMatches(stored)) throw new BuildMismatchError(stored);
 }
 
@@ -79,6 +106,143 @@ function watchLeaderSchema(db: AppDB): void {
   });
 }
 
+/** The parts of a `BroadcastChannel` the startup watch uses. */
+export interface UpgradeChannelLike {
+  postMessage(message: UpgradeRequest): void;
+  addEventListener(type: 'message', listener: (event: { data: unknown }) => void): void;
+  removeEventListener(type: 'message', listener: (event: { data: unknown }) => void): void;
+}
+
+export interface Clock {
+  setTimeout(callback: () => void, ms: number): unknown;
+  clearTimeout(handle: unknown): void;
+}
+
+const realClock: Clock = {
+  setTimeout: (callback, ms) => setTimeout(callback, ms),
+  clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+};
+
+/** How long the worker may take to become ready outside a migration. */
+export const READY_DEADLINE_MS = 30_000;
+/** How long a migration may run before this tab stops waiting. */
+export const MIGRATION_DEADLINE_MS = 5 * 60_000;
+
+export interface StartupWatch {
+  /** Rejects on a missed deadline, a reported migration failure, or `fail()`. */
+  failure: Promise<never>;
+  fail(error: Error): void;
+  dispose(): void;
+}
+
+/**
+ * Deadlines for a tab waiting on the database worker. While the worker
+ * reports a migration, the 30 s deadline is suspended and a 5-minute ceiling
+ * applies instead; the 30 s deadline starts again when it is done. A reported
+ * failure rejects with `LegacyMigrationError`. It first asks the worker for
+ * its current phase, so a tab opened mid-migration learns it too.
+ */
+export function watchDatabaseStartup(
+  channel: UpgradeChannelLike | null,
+  clock: Clock = realClock,
+  readyMs = READY_DEADLINE_MS,
+  migrationMs = MIGRATION_DEADLINE_MS,
+): StartupWatch {
+  let reject: (error: Error) => void = () => {};
+  let settled = false;
+  const failure = new Promise<never>((_, rejectFailure) => {
+    reject = rejectFailure;
+  });
+  // The caller races this; the handler only keeps a late failure from being
+  // reported as unhandled.
+  failure.catch(() => {});
+
+  let readyTimer: unknown = null;
+  let migrationTimer: unknown = null;
+  const clearTimers = () => {
+    if (readyTimer !== null) clock.clearTimeout(readyTimer);
+    if (migrationTimer !== null) clock.clearTimeout(migrationTimer);
+    readyTimer = null;
+    migrationTimer = null;
+  };
+  const fail = (error: Error) => {
+    if (settled) return;
+    settled = true;
+    clearTimers();
+    reject(error);
+  };
+  const startReadyDeadline = () => {
+    readyTimer = clock.setTimeout(
+      () => fail(new Error(`The database worker did not become ready within ${readyMs / 1000} seconds.`)),
+      readyMs,
+    );
+  };
+
+  const onMessage = (event: { data: unknown }) => {
+    if (settled || !isUpgradeEvent(event.data)) return;
+    const message: UpgradeEvent = event.data;
+    if (message.phase === 'migrating') {
+      if (readyTimer !== null) clock.clearTimeout(readyTimer);
+      readyTimer = null;
+      migrationTimer ??= clock.setTimeout(
+        () => fail(new Error(`The local database upgrade did not finish within ${migrationMs / 60_000} minutes.`)),
+        migrationMs,
+      );
+    } else if (message.phase === 'done') {
+      clearTimers();
+      startReadyDeadline();
+    } else if (message.phase === 'failed') {
+      fail(new LegacyMigrationError(message.reason, message.detail));
+    }
+  };
+
+  startReadyDeadline();
+  channel?.addEventListener('message', onMessage);
+  channel?.postMessage({ request: 'status' });
+
+  return {
+    failure,
+    fail,
+    dispose() {
+      settled = true;
+      clearTimers();
+      channel?.removeEventListener('message', onMessage);
+    },
+  };
+}
+
+let upgradeChannelInstance: BroadcastChannel | null = null;
+
+/** This tab's end of the upgrade channel, or null where BroadcastChannel is missing. */
+function upgradeChannel(): BroadcastChannel | null {
+  if (typeof BroadcastChannel === 'undefined') return null;
+  upgradeChannelInstance ??= new BroadcastChannel(DB_UPGRADE_CHANNEL);
+  return upgradeChannelInstance;
+}
+
+/**
+ * Calls back for each upgrade event the database worker posts, whichever tab
+ * it runs in. Returns an unsubscribe function.
+ */
+export function onDatabaseUpgrade(listener: (event: UpgradeEvent) => void): () => void {
+  const channel = upgradeChannel();
+  if (!channel) return () => {};
+  const handler = (event: MessageEvent) => {
+    if (isUpgradeEvent(event.data)) listener(event.data);
+  };
+  channel.addEventListener('message', handler);
+  return () => channel.removeEventListener('message', handler);
+}
+
+/**
+ * "Start fresh" after a failed migration. The worker records that the old
+ * database will not be migrated, then tells every tab to reload. The old data
+ * stays on this device.
+ */
+export function requestStartFresh(): void {
+  upgradeChannel()?.postMessage({ request: 'skip' } satisfies UpgradeRequest);
+}
+
 let dbPromise: Promise<AppDB> | null = null;
 
 /**
@@ -96,15 +260,10 @@ export function initDb(): Promise<AppDB> {
 
     // A worker-side migration failure can leave `waitReady` pending forever,
     // which hung the vault gate with no error. Race readiness against worker
-    // errors and a deadline so init rejects readably and stays retryable.
-    let fail: (err: Error) => void = () => {};
-    const failure = new Promise<never>((_, reject) => {
-      fail = reject;
-    });
-    const timer = setTimeout(
-      () => fail(new Error('The database worker did not become ready within 30 seconds.')),
-      30_000,
-    );
+    // errors, reported upgrade failures and deadlines so init rejects
+    // readably and stays retryable. The deadline waits out a migration.
+    const startup = watchDatabaseStartup(upgradeChannel());
+    const { failure, fail } = startup;
     worker.addEventListener('error', (event) =>
       fail(new Error(`The database worker failed to start: ${event.message}`)),
     );
@@ -121,15 +280,18 @@ export function initDb(): Promise<AppDB> {
       // Block until the leader has finished migrations before first use.
       await Promise.race([db.waitReady, failure]);
       // One leader now serves every build. `waitReady` resolves after that
-      // leader's migrations, so its stored version says which build it runs.
+      // leader's migrations, so its engine and stored version say which build
+      // it runs.
       await Promise.race([assertSchemaVersion(db), failure]);
       watchLeaderSchema(db);
       return db;
     } catch (err) {
-      worker.terminate();
+      // After a failed migration the leader worker, which may be this one,
+      // waits for "Start fresh". Terminating it would leave nobody to record it.
+      if (!(err instanceof LegacyMigrationError)) worker.terminate();
       throw err;
     } finally {
-      clearTimeout(timer);
+      startup.dispose();
     }
   })();
 

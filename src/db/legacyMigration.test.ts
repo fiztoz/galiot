@@ -13,8 +13,8 @@ import { runMigrations, SCHEMA_VERSION } from './migrations';
 import {
   COPIED_TABLES, DELETE_LEGACY_STORAGE, LEGACY_MIGRATED_AT, LEGACY_MIGRATION_SKIPPED, LEGACY_SOURCE,
   LegacyMigrationError, VAULT_KEYS, deleteLegacyStorage, findLegacyDatabase, migrateLegacy, needsMigration,
-  openLegacyDatabase, skipLegacyMigration, upgradeFromLegacy,
-  type LegacyDb, type MigrationDb, type UpgradeEvent,
+  isUpgradeEvent, isUpgradeRequest, openLegacyDatabase, runLegacyUpgrade, skipLegacyMigration, upgradeFromLegacy,
+  type LegacyDb, type MigrationDb, type UpgradeChannel, type UpgradeEvent, type UpgradeRequest,
 } from './legacyMigration';
 import type { OpfsDirectoryLike, StorageEnv } from './storage';
 
@@ -379,6 +379,106 @@ describe('legacy migration with real engines', () => {
       await newDb.close();
     }
   }, SLOW);
+});
+
+/** The worker's end of the upgrade channel, with the tabs' side driven by the test. */
+function workerChannel(): UpgradeChannel & { posted: UpgradeEvent[]; send(request: UpgradeRequest): void; listeners: number } {
+  const listeners = new Set<(request: UpgradeRequest) => void>();
+  const posted: UpgradeEvent[] = [];
+  return {
+    posted,
+    get listeners() { return listeners.size; },
+    post: (event) => { posted.push(event); },
+    onRequest: (listener) => {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    send: (request) => { for (const listener of [...listeners]) listener(request); },
+  };
+}
+
+/** Waits until `check` holds, polling the event loop. */
+async function until(check: () => boolean): Promise<void> {
+  for (let i = 0; i < 500 && !check(); i++) await new Promise((resolve) => setTimeout(resolve, 5));
+  expect(check()).toBe(true);
+}
+
+describe('upgrade channel', () => {
+  test('a failed migration stays pending until "Start fresh", then records it and tells every tab to reload', async () => {
+    const newDb = await newDatabase();
+    const channel = workerChannel();
+    try {
+      const openLegacy = async (): Promise<LegacyDb> => { throw new Error('The old engine could not start'); };
+      // Assigned in a callback, so keep TypeScript from narrowing it to null.
+      let outcome = null as string | null;
+      const run = runLegacyUpgrade({ legacyDataDir: 'idb://galiot', openLegacy, newDb, channel })
+        .then((result) => { outcome = result; });
+
+      await until(() => channel.posted.some((event) => event.phase === 'failed'));
+      expect(channel.posted).toEqual([
+        { phase: 'migrating' },
+        { phase: 'failed', reason: 'The old local database could not be opened.', detail: 'Error: The old engine could not start' },
+      ]);
+      // A tab that opens now asks for the phase and is told about the failure.
+      channel.send({ request: 'status' });
+      expect(channel.posted.at(-1)).toMatchObject({ phase: 'failed' });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(outcome).toBeNull();
+      expect(await metaValue(newDb, LEGACY_MIGRATION_SKIPPED)).toBeNull();
+
+      channel.send({ request: 'skip' });
+      await run;
+      expect(outcome).toBe('skipped');
+      expect(channel.posted.at(-1)).toEqual({ phase: 'reload' });
+      expect(await metaValue(newDb, LEGACY_MIGRATION_SKIPPED)).not.toBeNull();
+      expect(await needsMigration(newDb, 'idb://galiot')).toBe(false);
+      expect(channel.listeners).toBe(0);
+    } finally {
+      await newDb.close();
+    }
+  }, SLOW);
+
+  test('a skip request before any failure is ignored', async () => {
+    const legacyDir = legacyCopy();
+    const newDb = await newDatabase();
+    const channel = workerChannel();
+    try {
+      const openLegacy = async (dir: string) => {
+        channel.send({ request: 'skip' });
+        return openLegacyDatabase(dir);
+      };
+      expect(await runLegacyUpgrade({ legacyDataDir: legacyDir, openLegacy, newDb, channel })).toBe('migrated');
+      expect(channel.posted).toEqual([{ phase: 'migrating' }, { phase: 'done' }]);
+      expect(await metaValue(newDb, LEGACY_MIGRATION_SKIPPED)).toBeNull();
+      expect(await metaValue(newDb, LEGACY_MIGRATED_AT)).not.toBeNull();
+    } finally {
+      await newDb.close();
+    }
+  }, SLOW);
+
+  test('nothing is posted when there is nothing to migrate', async () => {
+    const newDb = await newDatabase();
+    const channel = workerChannel();
+    try {
+      expect(await runLegacyUpgrade({ legacyDataDir: null, openLegacy: openLegacyDatabase, newDb, channel })).toBe('not-needed');
+      expect(channel.posted).toEqual([]);
+      expect(channel.listeners).toBe(0);
+    } finally {
+      await newDb.close();
+    }
+  }, SLOW);
+
+  test('only well-formed messages count', () => {
+    expect(isUpgradeEvent({ phase: 'migrating' })).toBe(true);
+    expect(isUpgradeEvent({ phase: 'failed', reason: 'r', detail: '' })).toBe(true);
+    expect(isUpgradeEvent({ phase: 'failed', reason: 'r' })).toBe(false);
+    expect(isUpgradeEvent({ phase: 'other' })).toBe(false);
+    expect(isUpgradeEvent(null)).toBe(false);
+    expect(isUpgradeRequest({ request: 'skip' })).toBe(true);
+    expect(isUpgradeRequest({ request: 'status' })).toBe(true);
+    expect(isUpgradeRequest({ request: 'delete' })).toBe(false);
+    expect(isUpgradeRequest('skip')).toBe(false);
+  });
 });
 
 /** Minimal OPFS root: a directory per name, optionally with PGlite's state file. */
