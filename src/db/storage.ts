@@ -3,7 +3,8 @@
  *
  * PGlite has two durable browser backends. OPFS-AHP (`opfs-ahp://<name>`)
  * keeps a directory `<name>` in the OPFS root and needs sync access handles,
- * which Safari caps at 252 while Postgres opens more files than that. The
+ * which Safari caps at 252 while Postgres opens more files than that, so the
+ * WebKit engine always uses IndexedDB (see `opfsAhpUnsupportedEngine`). The
  * IndexedDB backend (`idb://<name>`) keeps one IndexedDB database named
  * `/pglite/<name>` (PGlite mounts IDBFS at `/pglite/<dataDir>`, and IDBFS names
  * the database after the mount point).
@@ -75,7 +76,10 @@ export interface StorageEnv<DB> {
   listIdbDatabases: (() => Promise<ReadonlyArray<{ name?: string }>>) | null;
   /** The small IndexedDB marker store, used only when OPFS is absent. */
   idbMarker: MarkerStore | null;
-  /** Whether `FileSystemFileHandle.prototype.createSyncAccessHandle` exists. */
+  /**
+   * Whether OPFS-AHP is usable here: sync access handles exist and the engine
+   * does not cap them below what PGlite needs (see `opfsAhpUnsupportedEngine`).
+   */
   syncAccessHandles: boolean;
   /** Opens a database, normally `PGlite.create(dataDir, options)`. */
   create(dataDir: string): Promise<DB>;
@@ -272,12 +276,15 @@ async function recordChoice(
  *
  * 1. A marker for `name` wins.
  * 2. Otherwise a database that exists in exactly one backend is reused. When
- *    both hold one, OPFS wins and a warning is logged.
- * 3. Otherwise, for a fresh location, OPFS-AHP is tried when the OPFS root and
- *    sync access handles exist. If that fails, the directory the attempt
- *    created is removed (only when its state file shows no finished
- *    database) and IndexedDB is used. An attempt that did finish initdb is
- *    rethrown instead.
+ *    both hold one, OPFS wins and a warning is logged. An OPFS directory whose
+ *    state file shows initdb never finished holds no data and does not count:
+ *    alone it means a fresh location, next to IndexedDB it means IndexedDB. A
+ *    state file that cannot be read still counts as a database.
+ * 3. Otherwise, for a fresh location, OPFS-AHP is tried when the OPFS root
+ *    exists and OPFS-AHP is usable (`syncAccessHandles`). If that fails, the
+ *    directory the attempt created is removed (only when its state file shows
+ *    no finished database) and IndexedDB is used. An attempt that did finish
+ *    initdb is rethrown instead.
  * 4. The choice is recorded in the marker.
  *
  * An existing OPFS database that fails to open is rethrown, never replaced by
@@ -300,7 +307,13 @@ export async function chooseDataDir<DB>(name: string, env: StorageEnv<DB>): Prom
     return { backend: recorded, dataDir: dataDirFor(recorded, name), db: await env.create(dataDirFor(recorded, name)), source: 'marker' };
   }
 
-  const existing = await detect(root, name, env);
+  let existing = await detect(root, name, env);
+  if ((existing === 'opfs' || existing === 'both') && root && (await opfsHasCompletedDatabase(root, name)) === false) {
+    // What a stalled OPFS-AHP attempt leaves (Safari). Reopening it as existing
+    // would skip the `syncAccessHandles` check and hang again on every load.
+    log(`The OPFS directory "${name}" never finished its setup; not reusing it.`);
+    existing = existing === 'both' ? 'idb' : null;
+  }
   if (existing) {
     if (existing === 'both') {
       log(`Both OPFS and IndexedDB hold a database "${name}"; using OPFS.`);
@@ -340,7 +353,7 @@ export async function chooseDataDir<DB>(name: string, env: StorageEnv<DB>): Prom
     }
   } else {
     log(root
-      ? `This browser has no sync access handles; using IndexedDB for "${name}".`
+      ? `OPFS-AHP is not usable in this browser; using IndexedDB for "${name}".`
       : `OPFS is unavailable; using IndexedDB for "${name}".`);
   }
 
@@ -391,6 +404,18 @@ export function indexedDbMarkerStore(factory: IDBFactory): MarkerStore {
   };
 }
 
+/**
+ * Whether `userAgent` is the WebKit engine, where OPFS-AHP cannot work. Safari
+ * caps sync access handles at 252 (docs/STACK_DECISION.md §11 item 5, citing
+ * PGlite's Filesystems docs) and PGlite's opfs-ahp opens a pool of 1000. It does
+ * not reject there: each refused handle leaves a pool promise pending, so
+ * `PGlite.create` never settles and trying first, then falling back, is
+ * impossible. Every iOS browser (CriOS, FxiOS, EdgiOS) is WebKit as well.
+ */
+export function opfsAhpUnsupportedEngine(userAgent: string): boolean {
+  return userAgent.includes('AppleWebKit') && !/Chrome\/|Chromium\/|Edg\//.test(userAgent);
+}
+
 /** The real browser dependencies, for use inside the PGlite worker. */
 export function browserStorageEnv<DB>(create: (dataDir: string) => Promise<DB>): StorageEnv<DB> {
   const idb = typeof indexedDB === 'undefined' ? null : indexedDB;
@@ -408,7 +433,8 @@ export function browserStorageEnv<DB>(create: (dataDir: string) => Promise<DB>):
     listIdbDatabases: idb && typeof idb.databases === 'function' ? () => idb.databases() : null,
     idbMarker: idb ? indexedDbMarkerStore(idb) : null,
     syncAccessHandles: typeof FileSystemFileHandle !== 'undefined' &&
-      typeof (FileSystemFileHandle.prototype as { createSyncAccessHandle?: unknown }).createSyncAccessHandle === 'function',
+      typeof (FileSystemFileHandle.prototype as { createSyncAccessHandle?: unknown }).createSyncAccessHandle === 'function' &&
+      !(typeof navigator !== 'undefined' && opfsAhpUnsupportedEngine(navigator.userAgent)),
     create,
     log: (message) => console.warn(`[galiot storage] ${message}`),
   };
