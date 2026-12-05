@@ -167,6 +167,24 @@ test('a peer rename preserves a dirty editor and its obsolete snapshot cannot sa
     expect(writes).toBe(0);
     expect(draft().state.sliceDoc()).toBe('dirty draft');
 
+    // Recovery: a new editor bound to the current revision carries the draft.
+    // The obsolete snapshot is replaced and never writes.
+    const obsolete = container.querySelector('.cm-editor');
+    await act(async () => button('Reopen with this draft')!.click());
+    await until(() => {
+      const editor = container.querySelector('.cm-editor');
+      return !!editor && editor !== obsolete && EditorView.findFromDOM(editor as HTMLElement)?.state.sliceDoc() === 'dirty draft';
+    });
+    expect(writes).toBe(0);
+    expect(container.textContent).toContain('unsaved changes');
+    expect(container.textContent).not.toContain('changed in another tab');
+    await until(() => button('Save & upload')?.disabled === false);
+    await act(async () => button('Save & upload')!.click());
+    await until(() => writes === 1);
+    await until(() => container.textContent!.includes('Changes uploaded.'));
+    expect(writes).toBe(1);
+
+    await act(async () => draft().dispatch({ changes: { from: 0, to: 11, insert: 'another draft' } }));
     await act(async () => button('Close editor')!.click());
     await act(async () => button('Discard')!.click());
     await until(() => container.textContent!.includes('1 loaded item'));

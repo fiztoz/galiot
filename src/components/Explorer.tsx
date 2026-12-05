@@ -121,6 +121,8 @@ type BusyAction = 'delete' | 'download' | 'stats' | null;
 
 type ProfileSnapshot = ConnectionRow & { profile_revision: string };
 type DraftSnapshot = { profile: ProfileSnapshot; prefix: string };
+/** A draft carried from an editor on an obsolete connection snapshot to a fresh one. */
+type ReopenDraft = { profileId: string; prefix: string; file: ObjectRow; text: string };
 interface DeleteSnapshot {
   profile: ProfileSnapshot;
   keys: string[];
@@ -180,6 +182,14 @@ export function Explorer(props: ExplorerProps) {
   const [viewMode, setViewMode] = useState<ViewMode>('list');
   const [showLocal, setShowLocal] = useState(false);
   const [guardedDraft, setGuardedDraft] = useState<DraftSnapshot | null>(null);
+  const [reopenDraft, setReopenDraft] = useState<ReopenDraft | null>(null);
+  // Releasing the pinned snapshot remounts the workspace on the current
+  // revision; the draft rides along in this state and is consumed on mount.
+  const reopenWithDraft = useCallback((file: ObjectRow, text: string) => {
+    setReopenDraft({ profileId: props.profile.id, prefix, file, text });
+    setGuardedDraft(null);
+  }, [props.profile.id, prefix]);
+  const consumeReopenDraft = useCallback(() => setReopenDraft(null), []);
   // Results of work that outlives a folder view (bulk queueing, deletes). The
   // folder workspace unmounts on navigation, so it cannot show them itself.
   const [backgroundResult, setBackgroundResult] = useState<BackgroundResult | null>(null);
@@ -205,6 +215,8 @@ export function Explorer(props: ExplorerProps) {
     staleProfile={workspaceProfile.profile_revision !== profile?.profile_revision} setGuardedDraft={setGuardedDraft}
     filters={filters} setFilters={setFilters} viewMode={viewMode} setViewMode={setViewMode}
     showLocal={showLocal} setShowLocal={setShowLocal}
+    reopenDraft={reopenDraft?.profileId === props.profile.id && reopenDraft.prefix === prefix ? reopenDraft : null}
+    onReopenDraft={reopenWithDraft} consumeReopenDraft={consumeReopenDraft}
     backgroundResult={backgroundResult?.profileId === props.profile.id ? backgroundResult : null}
     reportResult={reportResult} dismissResult={dismissResult} />;
 }
@@ -212,8 +224,11 @@ export function Explorer(props: ExplorerProps) {
 function FolderWorkspace({
   db, profile: profileSnapshot, onBack, prefix, pathname, navigateTo, onEditorDirtyChange, navigationPending,
   staleProfile, setGuardedDraft, filters, setFilters, viewMode, setViewMode, showLocal, setShowLocal,
-  backgroundResult, reportResult, dismissResult,
+  backgroundResult, reportResult, dismissResult, reopenDraft, onReopenDraft, consumeReopenDraft,
 }: Omit<ExplorerProps, 'profile'> & {
+  reopenDraft: ReopenDraft | null;
+  onReopenDraft: (file: ObjectRow, text: string) => void;
+  consumeReopenDraft: () => void;
   profile: ProfileSnapshot;
   prefix: string;
   navigateTo: (prefix: string) => void;
@@ -262,7 +277,9 @@ function FolderWorkspace({
   const [containerWidth, setContainerWidth] = useState(0);
   const [lasso, setLasso] = useState<LassoState | null>(null);
   const [draggingFiles, setDraggingFiles] = useState(false);
-  const [editing, setEditing] = useState<ObjectRow | null>(null);
+  const [editing, setEditing] = useState<ObjectRow | null>(reopenDraft?.file ?? null);
+  const [carriedDraft, setCarriedDraft] = useState(reopenDraft);
+  useEffect(() => { if (reopenDraft) consumeReopenDraft(); }, [reopenDraft, consumeReopenDraft]);
   /** Pending overwrite confirmation for a local download (replaces window.confirm). */
   const [replacePrompt, setReplacePrompt] = useState<{
     files: { key: string; size: number; name: string }[];
@@ -2112,8 +2129,10 @@ function FolderWorkspace({
               file={editing}
               onPreviousImage={adjacentImages?.previous}
               onNextImage={adjacentImages?.next}
-              onClose={() => setEditing(null)}
+              onClose={() => { setEditing(null); setCarriedDraft(null); }}
               onSaved={refreshForKey}
+              initialDraft={carriedDraft?.file.key === editing.key ? carriedDraft.text : undefined}
+              onReopenWithDraft={staleProfile ? (text) => onReopenDraft(editing, text) : undefined}
               onDirtyChange={handleEditorDirtyChange}
               navigationPending={navigationPending}
             />

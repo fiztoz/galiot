@@ -26,6 +26,7 @@ import { TransferDrawer } from './TransferDrawer';
 import { LocalPane } from './LocalPane';
 import { ExplorerFilterBar, EMPTY_FILTER_PANEL } from './ExplorerFilterBar';
 import { CustomHeadersField } from './CustomHeadersField';
+import { BuildMismatchScreen } from './BuildMismatchScreen';
 import type { AppDB } from '../db/client';
 import type { TransferTaskRow } from '../transfer/manager';
 
@@ -471,5 +472,22 @@ describe('rendered dialog accessibility', () => {
     expect(labelledby).toBe('galeon-import-title');
     expect(el.querySelector(`#${labelledby}`)?.textContent).toBe('Import from Galeon');
     expect(el.querySelector('button[aria-label="Close import dialog"]')).not.toBeNull();
+  });
+
+  test('BuildMismatchScreen names the other-tab problem and offers a focusable Reload button', () => {
+    const el = render(<BuildMismatchScreen />);
+    const alert = el.querySelector('[role="alert"]');
+    expect(alert).not.toBeNull();
+    const labelledby = alert?.getAttribute('aria-labelledby');
+    expect(labelledby).toBe('build-mismatch-title');
+    expect(el.querySelector(`#${labelledby}`)?.textContent).toBeTruthy();
+    expect(alert?.textContent).toContain('was updated in another tab');
+    expect(alert?.textContent).toContain('Close or reload your other');
+    expect(alert?.textContent).not.toContain('private browsing');
+    const reload = [...el.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Reload');
+    expect(reload).toBeDefined();
+    expect(reload?.disabled).toBe(false);
+    act(() => reload?.focus());
+    expect(document.activeElement === reload).toBe(true);
   });
 });
