@@ -1687,6 +1687,52 @@ CRD. The live 0.6.0 pods reached the chart's Valkey with its password ("Redis
 is reachable"); one pod that started before Valkey was ready logged
 "not reachable" once, which the on-demand reconnect covers.
 
+## 43. Re-verification — documentation drift (2026-12-05)
+
+A read of the contributor and security documents against the shipped server and
+CI found statements that no longer hold. Corrected in place, in the documents
+that are not frozen specs:
+
+- **`SECURITY.md`.** The share-grant bounds described a per-grant credential
+  snapshot and said a link dies on server restart. Since §41 a link record holds
+  presigned URLs for one object, sealed under a key derived from the link token
+  and `GALIOT_LINK_KEY`, and with `GALIOT_REDIS_URL` links survive restarts and
+  every replica serves them. It now says so, adds that revocation deletes the
+  record while the presigned URL inside stays valid at S3 until its expiry
+  (rotate the access key to cut off every link), and has a link-store bullet
+  covering `GALIOT_LINK_KEY`, the store-writer limit recorded in §41, and the
+  plaintext `redis://` versus TLS `rediss://` choice. The claim "There is no
+  skip-verification switch" was wrong: `GALIOT_INSECURE_S3_ORIGINS` is an
+  operator-set list of exact HTTPS origins that skip certificate verification
+  (`src/server/upstream.ts`); the TLS bullet now says TLS is verified by default
+  and names the exception.
+- **`AGENTS.md`.** The Database row said "IDB VFS primary". The worker
+  (`src/workers/pglite.worker.ts`) tries `opfs-ahp://` first and falls back to
+  `idb://`; the row now says that. Whether OPFS-AHP actually runs on Safari is
+  the open question recorded in §11 item 5 and is not decided here.
+- **`CONTRIBUTING.md`.** "CI runs exactly these" was wrong. CI also runs the
+  no-source-map assertion, a server smoke test with header checks, a container
+  build and smoke test, and `scripts/helm-check.sh`. The page now lists them and
+  drops the fixed test count ("400+").
+- **`IMPLEMENTATION_ROADMAP.md`.** The 2026-09-24 hosting banner is marked
+  superseded by the 2026-11-17 banner, as `TECH_STACK.md` and `ARCHITECTURE.md`
+  already do. Only the banner lines changed; the roadmap body is untouched.
+
+Superseded without editing the text above, which stays as the dated record:
+
+- §0 Scope ("100% client-side ... static bundle") and the §4/§8 summary rows
+  ("IDB first, OPFS-AHP progressive only") are superseded by §22 (self-hosted
+  server) and by the storage choice in `src/workers/pglite.worker.ts`
+  (OPFS-AHP first, IndexedDB fallback).
+- **pgvector is not shipped.** `package.json` has no pgvector dependency,
+  `src/workers/pglite.worker.ts` loads no such extension (only `live` and
+  `pg_trgm`), and `src/db/schema.sql` does not use it. The "optional pgvector"
+  lines in §4 and `PGLITE_SPEC.md` §4.3 describe unbuilt intent. Whether to build
+  semantic search is an open product decision and is not made here.
+
+Verified: each corrected statement was re-read against the cited code and
+`docs/OPERATIONS.md` before editing. No code changed.
+
 ---
 
 *End of stack decision. Update this file when spikes close; do not edit the

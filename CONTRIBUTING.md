@@ -22,16 +22,27 @@ bun run build && bun run server   # production, serves dist/ and /api/s3 on :878
 
 ## Checks that must pass
 
-Run all four before opening a pull request — CI runs exactly these:
+Run all four before opening a pull request; CI runs them first:
 
 ```bash
 bun run type-check   # tsc --noEmit, strict; covers src/, scripts/ and tests/
 bun run lint         # oxlint, React hook rules; new warnings fail
-bun test             # unit suites, 400+ tests, colocated *.test.ts
+bun test             # unit suites, colocated *.test.ts
 bun run build        # vite build; dist/ must contain no .map files
 ```
 
 A change that only passes by relaxing a type or shipping source maps is not ready.
+
+CI (`.github/workflows/deploy.yml`) runs more than those four, in three jobs:
+
+- `verify`: type-check, lint, test and build, then the no-source-map assertion
+  (source maps are opt-in with `GALIOT_SOURCEMAPS=1`; CI fails if `dist/` holds
+  any `.map` file), then a server smoke test that checks the health endpoint,
+  the security headers and a large upload body.
+- `image`: a container build and smoke test (non-root user, health check).
+- `helm`: `bash scripts/helm-check.sh` (Helm lint, a render matrix and
+  kubeconform). Run it locally when you change `deploy/helm/`; it needs `helm`
+  and, optionally, `kubeconform`. Chart changes must pass it.
 
 ## Live verification
 

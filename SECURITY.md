@@ -60,16 +60,22 @@ an S3 credential and grants nothing in the bucket.
 - Server-streamed share and upload links are revocable: deleting the grant stops
   new requests immediately. A download already streaming is stopped on the
   replica that receives the revoke; one streaming from another replica runs to
-  its end. The URL dies at its expiry or on server restart.
+  its end. The link ends at its expiry or at revocation. Without
+  `GALIOT_REDIS_URL` the record lives in process memory and also ends on a server
+  restart; with it, links survive restarts and every replica serves them.
 - HSTS is sent as `max-age=63072000` on HTTPS responses. `includeSubDomains`
   and `preload` are off unless the operator sets `GALIOT_HSTS_INCLUDE_SUBDOMAINS=1`
   and `GALIOT_HSTS_PRELOAD=1` (preload needs the former).
 - Upload links through the server accept one PUT to one fixed key, up to the byte
   cap chosen at creation (10 MiB / 100 MiB / 1 GiB) and refused with `413` above
   it; `Content-Length` is required.
-- A share grant keeps its own expiring credential snapshot in server memory, so
-  it survives the operator locking the vault; that snapshot is delegated
-  authority for the grant's lifetime.
+- A link record holds presigned URLs for its one object (GET and HEAD, or PUT),
+  not S3 keys, so it survives the operator locking the vault. The record is
+  sealed with AES-256-GCM under a key derived (HKDF-SHA256) from the link token
+  and `GALIOT_LINK_KEY`; those presigned URLs are delegated authority until the
+  link expires. Revocation deletes the server's record, but a presigned URL that
+  was inside it stays valid at S3 until its expiry; rotate the access key to cut
+  off every link at the storage side at once.
 - Preview grants (the same-origin media URLs behind image/PDF/audio/video
   previews and type sniffing) are bound to the issuing session: they are wiped
   when the vault locks or the session closes, and the preview hands its grant
@@ -90,9 +96,21 @@ an S3 credential and grants nothing in the bucket.
 - **Presigned ("Direct S3") links cannot be revoked.** A presigned URL is a
   self-contained bearer token; it stays valid until it expires. Prefer the
   server-streamed grant when revocation matters.
-- **TLS is always verified.** There is no skip-verification switch; a private or
-  self-signed CA belongs in the trust store of the host running Galiot, not
-  pasted into a connection.
+- **TLS is verified by default.** A private or self-signed CA belongs in the
+  trust store of the host running Galiot (`NODE_EXTRA_CA_CERTS`), not pasted into
+  a connection. The one exception is operator-set: `GALIOT_INSECURE_S3_ORIGINS`
+  lists exact HTTPS origins for which the server skips certificate verification;
+  it never extends to subdomains. Prefer `NODE_EXTRA_CA_CERTS`.
+- **Link store.** Without `GALIOT_REDIS_URL`, link records live in process memory.
+  With it, `GALIOT_LINK_KEY` is required (at least 32 characters, the same on
+  every replica) and is never stored in Redis. Without that key a store writer
+  cannot seal a record Galiot accepts, and a store dump opens no link without
+  the link's own token. A
+  process that can write to the store can still delete a record or put back a
+  copy of one, reviving a revoked or used link until its sealed expiry. The
+  connection to Redis is whatever the URL scheme says (`redis://` is plaintext,
+  `rediss://` is TLS), so restrict network access to it. See
+  `docs/STACK_DECISION.md` §41 and `docs/OPERATIONS.md`.
 - **Private S3 routing is operator-controlled.** Public destinations work by
   default. Loopback, private, carrier-grade NAT and IPv6 ULA destinations require
   an exact `GALIOT_S3_PRIVATE_ORIGINS` entry (plus its `<bucket>.<host>`
