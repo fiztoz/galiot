@@ -19,6 +19,7 @@ import {
   S3_API_PREFIX,
   S3_HEALTH_PATH,
   S3_PROXY_TOKEN_HEADER,
+  SERVER_MAX_REQUEST_BODY_BYTES,
 } from './protocol.ts';
 import { SessionStore, SessionStoreCapacityError, type SessionView } from './sessions.ts';
 import {
@@ -32,15 +33,16 @@ import { checkProxyTarget, isLoopbackHost } from './proxy.ts';
 import { forwardRequest } from './upstream.ts';
 
 const JSON_LIMIT = 1_000_000;
-const TEXT_LIMIT = 2 * 1024 * 1024;
 /** AWS CopyObject limit; above it the copy must go through UploadPartCopy. */
 const COPY_SINGLE_LIMIT = 5 * 1024 ** 3;
 const COPY_PART_SIZE = 512 * 1024 ** 2;
 const MAX_TREE_ENTRIES = 10_000;
 const SHARE_MIN_SECONDS = 60;
 const SHARE_MAX_SECONDS = 7 * 24 * 3600;
+const SESSION_TOKEN_MAX = 4096;
+const SESSION_TOKEN_TOO_LONG = 'Session token is longer than 4096 characters.';
 const UPLOAD_CAP_DEFAULT = 100 * 1024 * 1024;
-const UPLOAD_CAP_MAX = 1024 * 1024 * 1024;
+export const UPLOAD_CAP_MAX = SERVER_MAX_REQUEST_BODY_BYTES;
 
 export interface AppApiOptions {
   expectedToken: string | null;
@@ -73,6 +75,9 @@ const defaultLinks = new LinkStore(new MemoryLinkBackend());
 
 /** Caller mistake, not an upstream failure. Surfaced as 400, not 502. */
 class BadRequestError extends Error {}
+
+/** A control request body over the JSON limit. Surfaced as 413. */
+class PayloadTooLargeError extends Error {}
 
 function json(payload: unknown, status: number): Response {
   return new Response(JSON.stringify(payload), {
@@ -206,21 +211,39 @@ function requireString(value: unknown, name: string, max = 2048): string {
   return text;
 }
 
-function grantKey(value: unknown): string {
-  const key = requireString(value, 'key', 1024);
+function grantKey(value: unknown, name = 'key'): string {
+  const key = requireString(value, name, 1024);
   try {
     assertSafeObjectKey(key);
   } catch {
-    throw new BadRequestError('This object key cannot be represented exactly by the S3 transport.');
+    throw new BadRequestError(`${name}: this object key cannot be represented exactly by the S3 transport.`);
   }
   return key;
+}
+
+/** A 400 response when a query-string key cannot be addressed exactly, else null. */
+function keyError(key: string): Response | null {
+  try {
+    assertSafeObjectKey(key);
+    return null;
+  } catch (error) {
+    return json({ ok: false, error: error instanceof Error ? error.message : 'Invalid object key.' }, 400);
+  }
 }
 
 async function readJson(request: Request): Promise<Record<string, unknown>> {
   if (request.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() !== 'application/json') {
     throw new BadRequestError('Control requests require application/json.');
   }
-  const text = await readBoundedText(request, JSON_LIMIT);
+  let text: string;
+  try {
+    text = await readBoundedText(request, JSON_LIMIT);
+  } catch (error) {
+    if (error instanceof Error && /^Body is too large/.test(error.message)) {
+      throw new PayloadTooLargeError('Control requests must be at most 1 MB.');
+    }
+    throw error;
+  }
   if (!text) return {};
   const parsed = JSON.parse(text) as unknown;
   return asRecord(parsed);
@@ -357,9 +380,13 @@ async function handleCall(
         if (body.continuationToken !== undefined && !isValidListingToken(body.continuationToken)) {
           throw new BadRequestError('Invalid listing continuation token.');
         }
+        if (body.maxKeys !== undefined &&
+            (typeof body.maxKeys !== 'number' || !Number.isInteger(body.maxKeys) || body.maxKeys < 1 || body.maxKeys > 1000)) {
+          throw new BadRequestError('maxKeys must be an integer from 1 to 1000.');
+        }
         const result = await s3.listObjects(asString(body.prefix, 1024), {
           delimiter: asString(body.delimiter, 8),
-          maxKeys: typeof body.maxKeys === 'number' ? body.maxKeys : undefined,
+          maxKeys: body.maxKeys,
           continuationToken: body.continuationToken as string | undefined,
         });
         if (!s3.supportsCondition('put')) void verify();
@@ -376,17 +403,20 @@ async function handleCall(
         return json({ ok: true, result }, 200);
       }
       case 'putText': {
-        const key = requireString(body.key, 'key', 1024);
-        const text = asString(body.body, TEXT_LIMIT);
-        if (text === undefined || new TextEncoder().encode(text).byteLength > TEXT_LIMIT) {
-          throw new BadRequestError('Text must be at most 2 MiB in UTF-8.');
+        // The app's editor saves through PUT /sessions/:id/object. This op
+        // serves tooling (scripts/server-minio-test.ts) and is bounded by the
+        // control-request JSON limit.
+        const key = grantKey(body.key);
+        const text = asString(body.body, JSON_LIMIT);
+        if (text === undefined || new TextEncoder().encode(text).byteLength > JSON_LIMIT) {
+          throw new BadRequestError('Text must fit in a 1 MB control request; larger saves use the streamed object PUT.');
         }
         return json({ ok: true, result: await s3.putObject(key, text, asString(body.contentType, 256)) }, 200);
       }
       case 'createMultipart':
         return json({
           ok: true,
-          result: { uploadId: await s3.createMultipartUpload(requireString(body.key, 'key', 1024), asString(body.contentType, 256)) },
+          result: { uploadId: await s3.createMultipartUpload(grantKey(body.key), asString(body.contentType, 256)) },
         }, 200);
       case 'completeMultipart': {
         // A dropped entry would complete a silently truncated object, so any
@@ -404,14 +434,14 @@ async function handleCall(
           }
           return { PartNumber: partNumber as number, ETag: eTag };
         });
-        await s3.completeMultipartUpload(requireString(body.key, 'key', 1024), requireString(body.uploadId, 'uploadId'), parts);
+        await s3.completeMultipartUpload(grantKey(body.key), requireString(body.uploadId, 'uploadId'), parts);
         return json({ ok: true, result: { completed: true } }, 200);
       }
       case 'abortMultipart':
-        await s3.abortMultipartUpload(requireString(body.key, 'key', 1024), requireString(body.uploadId, 'uploadId'));
+        await s3.abortMultipartUpload(grantKey(body.key), requireString(body.uploadId, 'uploadId'));
         return json({ ok: true, result: { aborted: true } }, 200);
       case 'listParts': {
-        const key = requireString(body.key, 'key', 1024);
+        const key = grantKey(body.key);
         const uploadId = requireString(body.uploadId, 'uploadId');
         // ListParts returns at most 1000 parts per page; an upload may have 10000.
         const parts: { partNumber: number; eTag: string; size: number }[] = [];
@@ -437,21 +467,21 @@ async function handleCall(
         return json({ ok: true, result: { parts } }, 200);
       }
       case 'head':
-        return json({ ok: true, result: await s3.headObject(requireString(body.key, 'key', 1024)) }, 200);
+        return json({ ok: true, result: await s3.headObject(grantKey(body.key)) }, 200);
       case 'editorWriteSupport': {
         const check = s3.supportsCondition('put') ? { verified: true } : await verify();
         session.signal?.throwIfAborted();
         return json({ ok: true, result: { conditionalPut: check?.verified === true, issue: check?.issue } }, 200);
       }
       case 'listVersions':
-        return json({ ok: true, result: await s3.listVersions(requireString(body.key, 'key', 1024)) }, 200);
+        return json({ ok: true, result: await s3.listVersions(grantKey(body.key)) }, 200);
       case 'deleteVersion':
-        await s3.deleteVersion(requireString(body.key, 'key', 1024), requireString(body.versionId, 'versionId', 1024));
+        await s3.deleteVersion(grantKey(body.key), requireString(body.versionId, 'versionId', 1024));
         return json({ ok: true, result: { deleted: true } }, 200);
       case 'restoreVersion': {
         // Restoring is a server-side copy of the old version onto the same key:
         // it becomes the new latest version, and nothing is overwritten lossily.
-        const key = requireString(body.key, 'key', 1024);
+        const key = grantKey(body.key);
         await s3.copyObject(key, key, requireString(body.versionId, 'versionId', 1024));
         return json({ ok: true, result: { restored: true } }, 200);
       }
@@ -461,7 +491,7 @@ async function handleCall(
           result: { objects: await listTreeObjects(s3, asString(body.prefix, 1024) ?? '') },
         }, 200);
       case 'restore':
-        await s3.restoreObject(requireString(body.key, 'key', 1024), Math.max(1, Math.trunc(numberOr(body.days, 1))));
+        await s3.restoreObject(grantKey(body.key), Math.max(1, Math.trunc(numberOr(body.days, 1))));
         return json({ ok: true, result: { requested: true } }, 200);
       case 'search': {
         const needle = requireString(body.query, 'query', 256);
@@ -471,7 +501,7 @@ async function handleCall(
         }, 200);
       }
       case 'createFolder': {
-        const key = requireString(body.key, 'key', 1024);
+        const key = grantKey(body.key);
         if (!key.endsWith('/')) throw new BadRequestError('A folder key must end with /.');
         await s3.putObject(key, '');
         return json({ ok: true, result: { created: true } }, 200);
@@ -479,14 +509,14 @@ async function handleCall(
       case 'copy': {
         const result = await copyTree(
           s3,
-          requireString(body.sourceKey, 'sourceKey', 1024),
-          requireString(body.destKey, 'destKey', 1024),
+          grantKey(body.sourceKey, 'sourceKey'),
+          grantKey(body.destKey, 'destKey'),
         );
         return json({ ok: true, result: { copied: result.length } }, 200);
       }
       case 'rename': {
-        const sourceKey = requireString(body.sourceKey, 'sourceKey', 1024);
-        const destKey = requireString(body.destKey, 'destKey', 1024);
+        const sourceKey = grantKey(body.sourceKey, 'sourceKey');
+        const destKey = grantKey(body.destKey, 'destKey');
         const copied = await copyTree(s3, sourceKey, destKey, true);
         session.signal?.throwIfAborted();
         return json({ ok: false, error: `Copied ${copied.length} objects. All sources were retained. ` +
@@ -523,7 +553,7 @@ async function handleCall(
         const url = await presignGetUrl(
           signer(session),
           targetOf(session),
-          requireString(body.key, 'key', 1024),
+          grantKey(body.key),
           presignExpiry(body.expiresIn),
         );
         session.signal?.throwIfAborted();
@@ -537,7 +567,7 @@ async function handleCall(
         const url = await presignPutUrl(
           signer(session),
           targetOf(session),
-          requireString(body.key, 'key', 1024),
+          grantKey(body.key),
           body.contentType === undefined ? undefined : requireString(body.contentType, 'contentType', 256),
           presignExpiry(body.expiresIn),
         );
@@ -663,6 +693,8 @@ async function copyTree(
   moving = false,
 ): Promise<{ key: string; eTag: string; versioned: boolean }[]> {
   const folder = sourceKey.endsWith('/');
+  if (!destKey) throw new BadRequestError('destKey is required.');
+  if (folder && !destKey.endsWith('/')) throw new BadRequestError('A folder destination must end with /.');
   if (sourceKey === destKey || (folder && destKey.startsWith(sourceKey))) {
     throw new BadRequestError('Source and destination overlap.');
   }
@@ -730,6 +762,14 @@ function sessionMaterial(
   if (!bucket || !region || !accessKeyId || !secretAccessKey) {
     return { ok: false, detail: 'Region, bucket, and credentials are required.' };
   }
+  if (typeof body.sessionToken === 'string' && body.sessionToken.length > SESSION_TOKEN_MAX) {
+    return { ok: false, detail: SESSION_TOKEN_TOO_LONG };
+  }
+  try {
+    buildS3Url({ endpoint, bucket, pathStyle: body.pathStyle === true });
+  } catch {
+    return { ok: false, detail: 'Invalid bucket name for this addressing style.' };
+  }
   return {
     ok: true,
     material: {
@@ -741,7 +781,7 @@ function sessionMaterial(
       headers: parseStoredHeaders(body.headers),
       accessKeyId,
       secretAccessKey,
-      sessionToken: asString(body.sessionToken, 4096),
+      sessionToken: asString(body.sessionToken, SESSION_TOKEN_MAX),
     },
   };
 }
@@ -898,6 +938,9 @@ export async function handleAppRequest(request: Request, options: AppApiOptions)
       if (!endpoint || !region || !accessKeyId || !secretAccessKey) {
         return json({ ok: false, error: 'Endpoint, region, and credentials are required.' }, 400);
       }
+      if (typeof body.sessionToken === 'string' && body.sessionToken.length > SESSION_TOKEN_MAX) {
+        return json({ ok: false, error: SESSION_TOKEN_TOO_LONG }, 400);
+      }
       try {
         assertConnectionEndpoint(endpoint);
       } catch {
@@ -913,7 +956,7 @@ export async function handleAppRequest(request: Request, options: AppApiOptions)
         headers: {},
         accessKeyId,
         secretAccessKey,
-        sessionToken: asString(body.sessionToken, 4096),
+        sessionToken: asString(body.sessionToken, SESSION_TOKEN_MAX),
       };
       try {
         const names = await client(view, options).listBuckets();
@@ -965,6 +1008,8 @@ export async function handleAppRequest(request: Request, options: AppApiOptions)
     if (rest === '/object' && (request.method === 'GET' || request.method === 'HEAD' || request.method === 'PUT')) {
       const key = url.searchParams.get('key');
       if (!key) return json({ ok: false, error: 'Object key is required.' }, 400);
+      const invalidKey = keyError(key);
+      if (invalidKey) return invalidKey;
       if (request.method === 'PUT') {
         const length = uploadLength(request);
         if (!length.ok) {
@@ -1004,6 +1049,8 @@ export async function handleAppRequest(request: Request, options: AppApiOptions)
       const uploadId = url.searchParams.get('uploadId');
       const partNumber = url.searchParams.get('partNumber');
       if (!key || !uploadId || !partNumber) return json({ ok: false, error: 'Part upload is missing key, uploadId, or partNumber.' }, 400);
+      const invalidKey = keyError(key);
+      if (invalidKey) return invalidKey;
       const length = uploadLength(request);
       if (!length.ok) {
         return json(
@@ -1028,8 +1075,9 @@ export async function handleAppRequest(request: Request, options: AppApiOptions)
     if (err instanceof LinkStoreUnavailableError) return linkStoreFailure(err);
     if (err instanceof SyntaxError) return json({ ok: false, error: 'Request body is not JSON.' }, 400);
     if (err instanceof BadRequestError) return json({ ok: false, error: err.message }, 400);
+    if (err instanceof PayloadTooLargeError) return json({ ok: false, error: err.message }, 413);
     const message = err instanceof Error ? err.message : String(err);
-    const status = /too large/i.test(message) ? 413 : 502;
-    return json({ ok: false, error: status === 502 ? `The Galiot server could not reach the S3 endpoint (502): ${message}` : message }, status);
+    const detail = /Body is too large/.test(message) ? 'The S3 response was larger than Galiot accepts.' : message;
+    return json({ ok: false, error: `The Galiot server could not reach the S3 endpoint (502): ${detail}` }, 502);
   }
 }

@@ -20,7 +20,7 @@ import {
   logoResponseHeaders,
 } from '../src/server/branding';
 import { linkStoreFromEnv } from '../src/server/links';
-import { BRANDING_LOGO_PATH, isAppApiPath } from '../src/server/protocol';
+import { BRANDING_LOGO_PATH, isAppApiPath, SERVER_MAX_REQUEST_BODY_BYTES } from '../src/server/protocol';
 import { injectPresets, presetsFromEnv } from '../src/server/presets';
 import { proxyListenConfig, publicOrigins } from '../src/server/proxy';
 import { headersForPath } from '../src/server/securityHeaders';
@@ -56,6 +56,7 @@ const compressed = new CompressedAssets();
 const server = Bun.serve({
   hostname,
   port,
+  maxRequestBodySize: SERVER_MAX_REQUEST_BODY_BYTES,
   async fetch(request) {
     const url = new URL(request.url);
     if (isAppApiPath(url.pathname)) {

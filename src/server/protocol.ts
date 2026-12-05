@@ -5,6 +5,8 @@ export const S3_ACCESS_TOKEN_HEADER = 'x-galiot-access-token';
 /** Accepted alias for servers and tabs that still send the previous name. */
 export const S3_PROXY_TOKEN_HEADER = 'x-galiot-proxy-token';
 export const S3_PROXY_DEFAULT_PORT = 8788;
+/** Largest upload-link cap, and above any S3 part size Galiot plans. */
+export const SERVER_MAX_REQUEST_BODY_BYTES = 1024 * 1024 * 1024;
 
 /** Deployment branding (white-label). The server injects these into the shell. */
 export const BRANDING_META_NAME = 'galiot-branding';

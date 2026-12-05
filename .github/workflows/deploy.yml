@@ -61,6 +61,11 @@ jobs:
           headers=$(curl -sI http://127.0.0.1:8788/)
           echo "$headers" | grep -qi "content-security-policy: default-src 'none'" || { echo "::error::CSP header missing"; exit 1; }
           echo "$headers" | grep -qi "x-content-type-options: nosniff" || { echo "::error::nosniff header missing"; exit 1; }
+          # A body above Bun's default 128 MiB limit must reach the handler (404 for an unknown token), not get a bare 413.
+          code=$(head -c 135000000 /dev/zero | curl -s -o /dev/null -w '%{http_code}' -X PUT \
+            -H 'content-length: 135000000' --data-binary @- \
+            "http://127.0.0.1:8788/api/s3/upload/$(printf 'a%.0s' $(seq 1 43))")
+          test "$code" = "404" || { echo "::error::large upload body refused before the handler (HTTP $code)"; exit 1; }
 
   # The release image is otherwise only built on a tag. Build it here too, and
   # check that it runs as the unprivileged user and answers its health check.
