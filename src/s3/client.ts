@@ -97,6 +97,13 @@ export interface ObjectMeta {
   objectLockMode: string | null;
   retainUntil: string | null;
   legalHold: string | null;
+  /** Every `x-amz-meta-*` response header, keyed by the full lowercase header name. */
+  metadata?: Record<string, string>;
+  cacheControl?: string | null;
+  contentDisposition?: string | null;
+  contentEncoding?: string | null;
+  contentLanguage?: string | null;
+  expires?: string | null;
 }
 
 /** Storage classes whose objects must be restored before they can be read. */
@@ -490,11 +497,15 @@ export class S3Client {
     return { objects, prefixes, isTruncated, nextContinuationToken };
   }
 
-  public async headObject(key: string): Promise<ObjectMeta> {
-    const url = this.buildUrl(key);
+  public async headObject(key: string, versionId?: string): Promise<ObjectMeta> {
+    const url = this.buildUrl(key, versionId ? { versionId } : undefined);
     const res = await this.request(url, { method: 'HEAD' });
     if (!res.ok) await throwS3Error(res, 'HeadObject');
 
+    const metadata: Record<string, string> = {};
+    res.headers.forEach((value, name) => {
+      if (name.toLowerCase().startsWith('x-amz-meta-')) metadata[name.toLowerCase()] = value;
+    });
     return {
       contentLength: parseInt(res.headers.get('content-length') || '0', 10),
       versionId: res.headers.get('x-amz-version-id'),
@@ -506,6 +517,12 @@ export class S3Client {
       objectLockMode: res.headers.get('x-amz-object-lock-mode'),
       retainUntil: res.headers.get('x-amz-object-lock-retain-until-date'),
       legalHold: res.headers.get('x-amz-object-lock-legal-hold'),
+      metadata,
+      cacheControl: res.headers.get('cache-control'),
+      contentDisposition: res.headers.get('content-disposition'),
+      contentEncoding: res.headers.get('content-encoding'),
+      contentLanguage: res.headers.get('content-language'),
+      expires: res.headers.get('expires'),
     };
   }
 
@@ -783,9 +800,9 @@ export class S3Client {
     return { deleted: [...confirmed], errors: knownErrors };
   }
 
-  public async createMultipartUpload(key: string, contentType?: string): Promise<string> {
+  public async createMultipartUpload(key: string, contentType?: string, extraHeaders?: Record<string, string>): Promise<string> {
     const url = this.buildUrl(key, { uploads: '' });
-    const headers: Record<string, string> = {};
+    const headers: Record<string, string> = { ...extraHeaders };
     if (contentType) headers['content-type'] = contentType;
 
     const res = await this.request(url, { method: 'POST', headers });

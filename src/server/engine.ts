@@ -36,7 +36,12 @@ export function clientForSession(
   forward = forwardRequest,
   allowConditionalPut = false,
   policy: ProxyTargetPolicy = DEFAULT_PROXY_TARGET_POLICY,
+  requestSignal?: AbortSignal,
+  bindSessionSignal = true,
 ): S3Client {
+  const signals = [bindSessionSignal ? session.signal : undefined, requestSignal]
+    .filter((signal): signal is AbortSignal => signal !== undefined);
+  const signal = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
   const profile: S3ProfileConfig = {
     endpoint: session.endpoint,
     region: session.region,
@@ -51,7 +56,7 @@ export function clientForSession(
   };
   return s3ClientForProfile(profile, creds, {
     dispatch: pinnedDispatch(lookup, forward, policy, new URL(session.endpoint)),
-    signal: session.signal,
+    signal,
     allowConditionalPut,
   });
 }

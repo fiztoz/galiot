@@ -389,6 +389,25 @@ describe('automatic editor verification', () => {
     expect((await save(id, options)).status).toBe(404);
   });
 
+  test('closing the session mid-check still removes the acknowledged test object', async () => {
+    const fake = gateway('enforce');
+    const sessions = new SessionStore();
+    let id = '';
+    const forward: typeof fake.forward = async (url, addresses, request, headers) => {
+      const response = await fake.forward(url, addresses, request, headers);
+      if (request.method === 'PUT') sessions.destroy(id);
+      return response;
+    };
+    const options = { expectedToken: GATE, sessions, lookup: LOOKUP, forward };
+    id = await editorSession(options);
+    const response = await handleAppRequest(callRequest(id, { op: 'editorWriteSupport' }), options);
+    expect(response.status).toBe(404);
+    expect(fake.writes).toHaveLength(1);
+    expect(fake.deletes).toEqual([{ path: fake.writes[0]?.path ?? '', versionId: 'version-1' }]);
+    expect(fake.deletes[0]?.path).toStartWith('/staging-bucket/.galiot-editor-check/');
+    expect(fake.versions.size).toBe(0);
+  });
+
   for (const [mode, message] of [
     ['ignore', 'mismatched ETag'], ['reject-all', 'current ETag'], ['deny-cleanup', '.galiot-editor-check/'],
   ] as const) {
@@ -773,16 +792,151 @@ describe('server-side file operations', () => {
 
   test('restoreVersion copies the old version onto the same key', async () => {
     const sessions = new SessionStore();
-    const { calls, forward } = scripted([{ body: '<CopyObjectResult><ETag>"r"</ETag></CopyObjectResult>' }]);
+    const { calls, forward } = scripted([
+      { headers: { 'content-length': '12', etag: '"v1tag"', 'x-amz-version-id': 'v1' } },
+      { body: '<CopyObjectResult><ETag>"r"</ETag></CopyObjectResult>' },
+    ]);
     const options = { expectedToken: GATE, sessions, lookup: LOOKUP, forward };
     const created = await open(options);
     const sessionId = ((await created.json()) as { result: { sessionId: string } }).result.sessionId;
     const response = await handleAppRequest(callRequest(sessionId, { op: 'restoreVersion', key: 'a.txt', versionId: 'v1' }), options);
     expect(response.status).toBe(200);
-    expect(calls[0]?.method).toBe('PUT');
-    expect(calls[0]?.headers['x-amz-copy-source']).toBe('/archive/a.txt?versionId=v1');
-    expect(calls[0]?.headers['if-none-match']).toBeUndefined();
-    expect(calls[0]?.url).toBe('https://s3.example.com/archive/a.txt');
+    expect(calls[0]?.method).toBe('HEAD');
+    expect(calls[0]?.url).toBe('https://s3.example.com/archive/a.txt?versionId=v1');
+    expect(calls[1]?.method).toBe('PUT');
+    expect(calls[1]?.headers['x-amz-copy-source']).toBe('/archive/a.txt?versionId=v1');
+    expect(calls[1]?.headers['if-none-match']).toBeUndefined();
+    expect(calls[1]?.url).toBe('https://s3.example.com/archive/a.txt');
+  });
+
+  test('a version above 5 GiB is restored by a pinned multipart copy that overwrites by design', async () => {
+    const { calls, forward } = scripted([
+      { headers: { 'content-length': String(6 * 1024 ** 3), etag: '"big"', 'x-amz-version-id': 'v1' } },
+      { body: '<InitiateMultipartUploadResult><UploadId>upload</UploadId></InitiateMultipartUploadResult>' },
+      ...Array.from({ length: 12 }, () => ({ body: '<CopyPartResult><ETag>"part"</ETag></CopyPartResult>' })),
+      { body: '<CompleteMultipartUploadResult><ETag>"done"</ETag></CompleteMultipartUploadResult>' },
+    ]);
+    const options = { expectedToken: GATE, sessions: new SessionStore(), lookup: LOOKUP, forward };
+    const { result } = await (await open(options)).json() as { result: { sessionId: string } };
+    const response = await handleAppRequest(callRequest(result.sessionId, { op: 'restoreVersion', key: 'big.bin', versionId: 'v1' }), options);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ ok: true, result: { restored: true } });
+    expect(calls[0]).toMatchObject({ method: 'HEAD', url: 'https://s3.example.com/archive/big.bin?versionId=v1' });
+    expect(calls[1]?.method).toBe('POST');
+    expect(new URL(calls[1]!.url).searchParams.has('uploads')).toBe(true);
+    const parts = calls.filter(call => call.method === 'PUT');
+    expect(parts).toHaveLength(12);
+    for (const part of parts) {
+      expect(new URL(part.url).searchParams.has('partNumber')).toBe(true);
+      expect(part.headers['x-amz-copy-source']).toContain('versionId=v1');
+    }
+    const complete = calls.at(-1)!;
+    expect(complete.method).toBe('POST');
+    expect(new URL(complete.url).searchParams.get('uploadId')).toBe('upload');
+    expect(complete.headers['if-none-match']).toBeUndefined();
+    expect(calls.some(call => call.method === 'DELETE')).toBe(false);
+  });
+
+  test('a multipart copy carries the source metadata and content headers', async () => {
+    const { calls, forward } = scripted([
+      {
+        headers: {
+          'content-length': String(6 * 1024 ** 3),
+          etag: '"big"',
+          'x-amz-version-id': 'v1',
+          'content-type': 'video/mp4',
+          'x-amz-meta-owner': 'a',
+          'cache-control': 'max-age=60',
+          'content-disposition': 'inline',
+          'x-amz-storage-class': 'STANDARD_IA',
+        },
+      },
+      { body: '<InitiateMultipartUploadResult><UploadId>upload</UploadId></InitiateMultipartUploadResult>' },
+      ...Array.from({ length: 12 }, () => ({ body: '<CopyPartResult><ETag>"part"</ETag></CopyPartResult>' })),
+      { body: '<CompleteMultipartUploadResult><ETag>"done"</ETag></CompleteMultipartUploadResult>' },
+    ]);
+    const options = { expectedToken: GATE, sessions: new SessionStore(), lookup: LOOKUP, forward };
+    const { result } = await (await open(options)).json() as { result: { sessionId: string } };
+    const response = await handleAppRequest(callRequest(result.sessionId, { op: 'copy', sourceKey: 'big.bin', destKey: 'copy.bin' }), options);
+    expect(await response.json()).toMatchObject({ ok: true, result: { copied: 1 } });
+    const create = calls.find(call => call.method === 'POST' && new URL(call.url).searchParams.has('uploads'));
+    expect(create?.headers).toMatchObject({
+      'x-amz-meta-owner': 'a',
+      'cache-control': 'max-age=60',
+      'content-disposition': 'inline',
+      'content-type': 'video/mp4',
+    });
+    expect(create?.headers['x-amz-storage-class']).toBeUndefined();
+  });
+
+  test('a client that disconnects mid-copy stops the remaining copies', async () => {
+    const copyResult = { body: '<CopyObjectResult><ETag>"copy"</ETag></CopyObjectResult>' };
+    const source = { headers: { 'content-length': '1', etag: '"source"' } };
+    const upstream = scripted([
+      { body: '<ListBucketResult><IsTruncated>false</IsTruncated>' +
+        ['a', 'b', 'c'].map(name => `<Contents><Key>dir/${name}</Key><Size>1</Size></Contents>`).join('') +
+        '</ListBucketResult>' },
+      { status: 404 }, { status: 404 }, { status: 404 },
+      source, copyResult, source, copyResult, source, copyResult,
+    ]);
+    const disconnect = new AbortController();
+    const forward: typeof upstream.forward = async (...args) => {
+      const response = await upstream.forward(...args);
+      if (args[2].method === 'PUT') disconnect.abort();
+      return response;
+    };
+    const options = { expectedToken: GATE, sessions: new SessionStore(), lookup: LOOKUP, forward };
+    const { result } = await (await open(options)).json() as { result: { sessionId: string } };
+    const response = await handleAppRequest(new Request(`http://127.0.0.1/api/s3/sessions/${result.sessionId}/call`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-galiot-access-token': GATE },
+      body: JSON.stringify({ op: 'copy', sourceKey: 'dir/', destKey: 'out/' }),
+      signal: disconnect.signal,
+    }), options);
+    expect(response.status).toBe(502);
+    expect(upstream.calls.filter(call => call.method === 'PUT')).toHaveLength(1);
+  });
+
+  test('a client that disconnects mid multipart copy still aborts the upload upstream', async () => {
+    const upstream = scripted([
+      { headers: { 'content-length': String(6 * 1024 ** 3), etag: '"big"', 'x-amz-version-id': 'v1' } },
+      { body: '<InitiateMultipartUploadResult><UploadId>upload</UploadId></InitiateMultipartUploadResult>' },
+      ...Array.from({ length: 12 }, () => ({ body: '<CopyPartResult><ETag>"part"</ETag></CopyPartResult>' })),
+      { status: 204 },
+    ]);
+    const disconnect = new AbortController();
+    const forward: typeof upstream.forward = async (...args) => {
+      const response = await upstream.forward(...args);
+      if (args[2].method === 'PUT' && new URL(args[0]).searchParams.has('partNumber')) disconnect.abort();
+      return response;
+    };
+    const options = { expectedToken: GATE, sessions: new SessionStore(), lookup: LOOKUP, forward };
+    const { result } = await (await open(options)).json() as { result: { sessionId: string } };
+    const response = await handleAppRequest(new Request(`http://127.0.0.1/api/s3/sessions/${result.sessionId}/call`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-galiot-access-token': GATE },
+      body: JSON.stringify({ op: 'copy', sourceKey: 'big.bin', destKey: 'copy.bin' }),
+      signal: disconnect.signal,
+    }), options);
+    expect(response.status).toBe(502);
+    expect(upstream.calls.filter(call => call.method === 'PUT')).toHaveLength(1);
+    const aborts = upstream.calls.filter(call => call.method === 'DELETE');
+    expect(aborts).toHaveLength(1);
+    expect(new URL(aborts[0]!.url).pathname).toBe('/archive/copy.bin');
+    expect(new URL(aborts[0]!.url).searchParams.get('uploadId')).toBe('upload');
+  });
+
+  test('an unreachable endpoint ends a probe within the attempt timeout', async () => {
+    const forward = (_url: URL, _addresses: readonly ProxyAddress[], request: Request): Promise<Response> =>
+      new Promise((_resolve, reject) => {
+        request.signal.addEventListener('abort', () => reject(request.signal.reason), { once: true });
+      });
+    const options = { expectedToken: GATE, sessions: new SessionStore(), lookup: LOOKUP, forward, reachTimeoutMs: 20 };
+    const { result } = await (await open(options)).json() as { result: { sessionId: string } };
+    const started = Date.now();
+    const response = await handleAppRequest(callRequest(result.sessionId, { op: 'probe' }), options);
+    expect(await response.json()).toMatchObject({ ok: true, result: { reachable: false, alternateReachable: false } });
+    expect(Date.now() - started).toBeLessThan(5_000);
   });
 
   test('search walks pages and caps matches', async () => {
