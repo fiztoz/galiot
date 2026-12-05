@@ -1,0 +1,460 @@
+/**
+ * Runs the migration against both real engines: PGlite 0.5.17
+ * (`pglite-legacy`, PostgreSQL 18) for the old database on a temporary
+ * directory, and PGlite 0.6 (PostgreSQL 19) in memory for the new one.
+ */
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { cpSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PGlite } from '@electric-sql/pglite';
+import { pg_trgm } from '@electric-sql/pglite/contrib/pg_trgm';
+import { runMigrations, SCHEMA_VERSION } from './migrations';
+import {
+  COPIED_TABLES, DELETE_LEGACY_STORAGE, LEGACY_MIGRATED_AT, LEGACY_MIGRATION_SKIPPED, LEGACY_SOURCE,
+  LegacyMigrationError, VAULT_KEYS, deleteLegacyStorage, findLegacyDatabase, migrateLegacy, needsMigration,
+  openLegacyDatabase, skipLegacyMigration, upgradeFromLegacy,
+  type LegacyDb, type MigrationDb, type UpgradeEvent,
+} from './legacyMigration';
+import type { OpfsDirectoryLike, StorageEnv } from './storage';
+
+const SLOW = 120_000;
+
+const PROFILE_A = '11111111-1111-4111-8111-111111111111';
+const PROFILE_B = '22222222-2222-4222-8222-222222222222';
+const TASK_UP = '33333333-3333-4333-8333-333333333333';
+const TASK_DOWN = '44444444-4444-4444-8444-444444444444';
+const OWNER = '55555555-5555-4555-8555-555555555555';
+const VAULT = {
+  salt: 'q83vEjRWeJA=',
+  wrapped_dek: '{"iv":"AAECAwQFBgcICQoL","ciphertext":"8J+UkfCfkpw="}',
+  vault_generation: '0f6b3c1e-9d2a-4c55-8e77-2b1f4a6d9c30',
+  vault_passkey: '{"credentialId":"Y3JlZA","prfSalt":"cHJm","wrappedDek":{"iv":"aXY","ciphertext":"Y3Q"}}',
+};
+
+const SEED = `
+  INSERT INTO _meta (key, value) VALUES
+    ('salt', '${VAULT.salt}'), ('wrapped_dek', '${VAULT.wrapped_dek}'),
+    ('vault_generation', '${VAULT.vault_generation}'), ('vault_passkey', '${VAULT.vault_passkey}');
+  INSERT INTO profiles (id, name, protocol, endpoint, region, bucket, path_style, network, encrypted_credentials,
+                        storage_class, custom_headers, verify_editor_writes, created_at, updated_at) VALUES
+    ('${PROFILE_A}', 'Archive', 's3', 'https://s3.example.com', 'us-east-1', 'archive', true, 'server',
+     '{"iv":"aXYx","ciphertext":"Y3Qx"}', 'STANDARD_IA', '{"x-amz-meta-team":"ops"}', true,
+     '2026-01-02 03:04:05.123456+00', '2026-02-03 04:05:06.654321+00'),
+    ('${PROFILE_B}', 'Média ✓ "quoted"', 's3', 'https://bucket.example.com', 'eu-west-1', 'media', false, 'server',
+     '{"iv":"aXYy","ciphertext":"Y3Qy"}', NULL, NULL, false,
+     '2025-12-31 23:59:59.999999+00', '2026-01-01 00:00:00+00');
+  INSERT INTO listing_pages (profile_id, bucket, prefix, generation, profile_revision, page_count, cursors,
+                             has_more, capped, malformed)
+    VALUES ('${PROFILE_A}', 'archive', 'docs/', nextval('listing_generation_seq'), '1', 1, ARRAY['token'], false, false, false);
+  INSERT INTO objects_cache (profile_id, bucket, key, prefix, filename, size, etag, last_modified) VALUES
+    ('${PROFILE_A}', 'archive', 'docs/a.txt', 'docs/', 'a.txt', 12, '"e1"', '2026-03-01 10:00:00+00'),
+    ('${PROFILE_A}', 'archive', 'docs/b.txt', 'docs/', 'b.txt', 9007199254740993, NULL, NULL);
+  INSERT INTO transfer_tasks (id, profile_id, direction, remote_key, local_path, file_size, bytes_transferred, status,
+                              speed_bytes_sec, upload_id, upload_fingerprint, owner_id, target_identity, part_size,
+                              error_message, created_at, updated_at) VALUES
+    ('${TASK_UP}', '${PROFILE_A}', 'upload', 'big/video.mov', NULL, 9007199254740993, 5368709120, 'paused',
+     0, 'upload-id-1', 'fp-1', '${OWNER}', 'archive@s3.example.com', 8388608, NULL,
+     '2026-04-01 12:00:00.000001+00', '2026-04-01 12:30:00.5+00'),
+    ('${TASK_DOWN}', '${PROFILE_B}', 'download', 'media/a.jpg', 'a.jpg', 1024, 1024, 'completed',
+     2048, NULL, NULL, NULL, NULL, NULL, 'none', '2026-04-02 08:00:00+00', '2026-04-02 08:00:01+00');
+  INSERT INTO transfer_parts (task_id, part_number, start_byte, end_byte, etag, status)
+    SELECT '${TASK_UP}', n, (n - 1)::bigint * 8388608, n::bigint * 8388608 - 1,
+           CASE WHEN n % 3 = 0 THEN NULL ELSE '"etag-' || n || '"' END,
+           CASE WHEN n <= 400 THEN 'completed' ELSE 'pending' END
+      FROM generate_series(1, 450) AS n;
+  INSERT INTO presigned_history (id, profile_id, target_identity, bucket, key, encrypted_url, link_type, permission,
+                                 expires_at, created_at) VALUES
+    ('66666666-6666-4666-8666-666666666666', '${PROFILE_A}', 'archive@s3.example.com', 'archive', 'docs/a.txt',
+     '{"iv":"aXYz","ciphertext":"Y3Qz"}', 's3', 'read', '2026-12-31 00:00:00+00', '2026-06-01 00:00:00+00'),
+    ('77777777-7777-4777-8777-777777777777', '${PROFILE_B}', NULL, 'media', 'media/a.jpg',
+     NULL, 'legacy', 'write', '2026-07-01 00:00:00+00', '2026-06-02 00:00:00+00');
+`;
+
+let workDir = '';
+let seededLegacy = '';
+let seededSnapshot: Record<string, string[]> = {};
+let counter = 0;
+
+/** Every row of `table` as canonical JSON text, sorted. */
+async function tableText(db: Pick<MigrationDb, 'query' | 'exec'>, table: string, columns = '*'): Promise<string[]> {
+  await db.exec(`SET TimeZone TO 'UTC'; SET DateStyle TO 'ISO, YMD'`);
+  const { rows } = await db.query<{ r: string }>(
+    `SELECT row_to_json(t)::text AS r FROM (SELECT ${columns} FROM ${table}) t ORDER BY 1`,
+  );
+  return rows.map((row) => row.r);
+}
+
+async function snapshot(db: Pick<MigrationDb, 'query' | 'exec'>): Promise<Record<string, string[]>> {
+  const out: Record<string, string[]> = {};
+  for (const table of [...COPIED_TABLES, 'listing_pages', 'objects_cache']) out[table] = await tableText(db, table);
+  return out;
+}
+
+/** A private copy of the seeded PostgreSQL 18 database. */
+function legacyCopy(): string {
+  const dir = join(workDir, `legacy-${counter++}`);
+  cpSync(seededLegacy, dir, { recursive: true });
+  return dir;
+}
+
+async function newDatabase(): Promise<PGlite> {
+  const db = await PGlite.create(undefined, { extensions: { pg_trgm } });
+  await runMigrations(db);
+  return db;
+}
+
+async function metaValue(db: Pick<MigrationDb, 'query'>, key: string): Promise<string | null> {
+  const { rows } = await db.query<{ value: string }>('SELECT value FROM _meta WHERE key = $1', [key]);
+  return rows[0]?.value ?? null;
+}
+
+async function count(db: Pick<MigrationDb, 'query'>, table: string): Promise<number> {
+  const { rows } = await db.query<{ n: number }>(`SELECT count(*)::int AS n FROM ${table}`);
+  return rows[0]?.n ?? -1;
+}
+
+beforeAll(async () => {
+  workDir = mkdtempSync(join(tmpdir(), 'galiot-legacy-migration-'));
+  seededLegacy = join(workDir, 'seeded');
+  const legacy = await openLegacyDatabase(seededLegacy);
+  try {
+    const { rows } = await legacy.query<{ v: string }>("SELECT current_setting('server_version_num') AS v");
+    expect(Number(rows[0]?.v)).toBeLessThan(190000);
+    await runMigrations(legacy as unknown as PGlite);
+    await legacy.exec(SEED);
+    seededSnapshot = await snapshot(legacy);
+  } finally {
+    await legacy.close();
+  }
+}, SLOW);
+
+afterAll(() => {
+  if (workDir) rmSync(workDir, { recursive: true, force: true });
+});
+
+describe('legacy migration with real engines', () => {
+  test('copies every table but the caches, keeps the vault keys, records the source, and leaves the old database as it was', async () => {
+    const legacyDir = legacyCopy();
+    const newDb = await newDatabase();
+    const events: UpgradeEvent[] = [];
+    try {
+      const { rows } = await newDb.query<{ v: string }>("SELECT current_setting('server_version_num') AS v");
+      expect(Number(rows[0]?.v)).toBeGreaterThanOrEqual(190000);
+      expect(await needsMigration(newDb, legacyDir)).toBe(true);
+
+      await migrateLegacy({ legacyDataDir: legacyDir, openLegacy: openLegacyDatabase, newDb, report: (e) => events.push(e) });
+      expect(events).toEqual([{ phase: 'migrating' }, { phase: 'done' }]);
+
+      // The seed is not empty, so the comparisons below mean something.
+      expect(seededSnapshot.profiles).toHaveLength(2);
+      expect(seededSnapshot.transfer_tasks).toHaveLength(2);
+      expect(seededSnapshot.presigned_history).toHaveLength(2);
+      expect(seededSnapshot.listing_pages).toHaveLength(1);
+      expect(seededSnapshot.objects_cache).toHaveLength(2);
+
+      const after = await snapshot(newDb);
+      for (const table of ['profiles', 'transfer_tasks', 'transfer_parts', 'presigned_history']) {
+        expect(after[table]).toEqual(seededSnapshot[table]!);
+      }
+      expect(after.transfer_parts).toHaveLength(450);
+      expect(after.listing_pages).toEqual([]);
+      expect(after.objects_cache).toEqual([]);
+
+      for (const key of VAULT_KEYS) expect(await metaValue(newDb, key)).toBe(VAULT[key]);
+      expect(await metaValue(newDb, 'schema_version')).toBe(String(SCHEMA_VERSION));
+      expect(await metaValue(newDb, LEGACY_SOURCE)).toBe(legacyDir);
+      const migratedAt = await metaValue(newDb, LEGACY_MIGRATED_AT);
+      expect(migratedAt).not.toBeNull();
+      expect(new Date(migratedAt!).toISOString()).toBe(migratedAt!);
+      // Nothing else arrived in _meta.
+      expect(await count(newDb, '_meta')).toBe(VAULT_KEYS.length + 3);
+
+      // The old database is still there, unchanged, for a rollback.
+      const legacy = await openLegacyDatabase(legacyDir);
+      try {
+        expect(await snapshot(legacy)).toEqual(seededSnapshot);
+      } finally {
+        await legacy.close();
+      }
+    } finally {
+      await newDb.close();
+    }
+  }, SLOW);
+
+  test('new rows continue after the copied ones without colliding', async () => {
+    const legacyDir = legacyCopy();
+    const newDb = await newDatabase();
+    try {
+      await migrateLegacy({ legacyDataDir: legacyDir, openLegacy: openLegacyDatabase, newDb });
+      await newDb.exec(`
+        INSERT INTO profiles (id, name, protocol, endpoint, region, bucket, encrypted_credentials)
+          VALUES ('88888888-8888-4888-8888-888888888888', 'New', 's3', 'https://s3.example.com', 'r', 'b', '{}');
+        INSERT INTO transfer_tasks (id, profile_id, direction, remote_key, file_size, status)
+          VALUES ('99999999-9999-4999-8999-999999999999', '${PROFILE_A}', 'upload', 'k', 1, 'queued');
+        INSERT INTO transfer_parts (task_id, part_number, start_byte, end_byte, status)
+          VALUES ('${TASK_UP}', 451, 0, 1, 'pending');
+        INSERT INTO presigned_history (id, profile_id, bucket, key, link_type, permission, expires_at)
+          VALUES ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', '${PROFILE_B}', 'media', 'k', 'legacy', 'read', NOW());
+        INSERT INTO objects_cache (profile_id, bucket, key, prefix, filename, size)
+          VALUES ('${PROFILE_A}', 'archive', 'docs/a.txt', 'docs/', 'a.txt', 1);
+      `);
+      expect(await count(newDb, 'profiles')).toBe(3);
+      expect(await count(newDb, 'transfer_parts')).toBe(451);
+    } finally {
+      await newDb.close();
+    }
+  }, SLOW);
+
+  test('brings a sequence-backed column to the old value so the next insert does not collide', async () => {
+    // No copied table uses a sequence in schema 11. Add one to both sides to
+    // exercise the setval path the migration takes when one does.
+    const legacyDir = legacyCopy();
+    const legacy = await openLegacyDatabase(legacyDir);
+    try {
+      await legacy.exec('ALTER TABLE transfer_parts ADD COLUMN row_no BIGSERIAL UNIQUE');
+    } finally {
+      await legacy.close();
+    }
+    const newDb = await newDatabase();
+    try {
+      await newDb.exec('ALTER TABLE transfer_parts ADD COLUMN row_no BIGSERIAL UNIQUE');
+      await migrateLegacy({ legacyDataDir: legacyDir, openLegacy: openLegacyDatabase, newDb });
+      const { rows } = await newDb.query<{ row_no: string }>(
+        `INSERT INTO transfer_parts (task_id, part_number, start_byte, end_byte, status)
+           VALUES ('${TASK_UP}', 451, 0, 1, 'pending') RETURNING row_no::text`,
+      );
+      expect(rows[0]?.row_no).toBe('451');
+    } finally {
+      await newDb.close();
+    }
+  }, SLOW);
+
+  test('a second run does nothing', async () => {
+    const legacyDir = legacyCopy();
+    const newDb = await newDatabase();
+    try {
+      expect(await upgradeFromLegacy({ legacyDataDir: legacyDir, openLegacy: openLegacyDatabase, newDb })).toBe(true);
+      const before = await snapshot(newDb);
+      const migratedAt = await metaValue(newDb, LEGACY_MIGRATED_AT);
+      let opened = 0;
+      const openLegacy = async (dir: string) => { opened++; return openLegacyDatabase(dir); };
+      expect(await needsMigration(newDb, legacyDir)).toBe(false);
+      expect(await upgradeFromLegacy({ legacyDataDir: legacyDir, openLegacy, newDb })).toBe(false);
+      expect(opened).toBe(0);
+      expect(await snapshot(newDb)).toEqual(before);
+      expect(await metaValue(newDb, LEGACY_MIGRATED_AT)).toBe(migratedAt);
+    } finally {
+      await newDb.close();
+    }
+  }, SLOW);
+
+  test('"Start fresh" and an existing vault both stop the migration', async () => {
+    const legacyDir = legacyCopy();
+    let opened = 0;
+    const openLegacy = async (dir: string) => { opened++; return openLegacyDatabase(dir); };
+
+    const skipped = await newDatabase();
+    try {
+      await skipLegacyMigration(skipped);
+      expect(await metaValue(skipped, LEGACY_MIGRATION_SKIPPED)).not.toBeNull();
+      expect(await needsMigration(skipped, legacyDir)).toBe(false);
+      expect(await upgradeFromLegacy({ legacyDataDir: legacyDir, openLegacy, newDb: skipped })).toBe(false);
+      expect(await count(skipped, 'profiles')).toBe(0);
+    } finally {
+      await skipped.close();
+    }
+
+    const withVault = await newDatabase();
+    try {
+      await withVault.query("INSERT INTO _meta (key, value) VALUES ('salt', 'bmV3')");
+      expect(await needsMigration(withVault, legacyDir)).toBe(false);
+      expect(await upgradeFromLegacy({ legacyDataDir: legacyDir, openLegacy, newDb: withVault })).toBe(false);
+      expect(await metaValue(withVault, 'salt')).toBe('bmV3');
+      expect(await count(withVault, 'profiles')).toBe(0);
+    } finally {
+      await withVault.close();
+    }
+
+    const noLegacy = await newDatabase();
+    try {
+      expect(await needsMigration(noLegacy, null)).toBe(false);
+      expect(await upgradeFromLegacy({ legacyDataDir: null, openLegacy, newDb: noLegacy })).toBe(false);
+    } finally {
+      await noLegacy.close();
+    }
+    expect(opened).toBe(0);
+  }, SLOW);
+
+  test('an error in the middle of the copy leaves the new database without user rows or the marker', async () => {
+    const legacyDir = legacyCopy();
+    const newDb = await newDatabase();
+    const events: UpgradeEvent[] = [];
+    let closed = 0;
+    const openLegacy = async (dir: string): Promise<LegacyDb> => {
+      const legacy = await openLegacyDatabase(dir);
+      const close = legacy.close.bind(legacy);
+      legacy.close = async () => { closed++; await close(); };
+      return legacy;
+    };
+    // Profiles go in first; the failure comes at the next table.
+    const failing: MigrationDb = {
+      query: (sql, params) => newDb.query(sql, params),
+      exec: (sql) => newDb.exec(sql),
+      transaction: (callback) => newDb.transaction((tx) => callback({
+        query: async (sql, params) => {
+          if (sql.startsWith('INSERT INTO "transfer_tasks"')) throw new Error('Simulated disk full');
+          return tx.query(sql, params);
+        },
+        exec: (sql) => tx.exec(sql),
+      })),
+    };
+    try {
+      const error = await migrateLegacy({ legacyDataDir: legacyDir, openLegacy, newDb: failing, report: (e) => events.push(e) })
+        .then(() => null, (err: unknown) => err);
+      expect(error).toBeInstanceOf(LegacyMigrationError);
+      expect((error as LegacyMigrationError).detail).toContain('Simulated disk full');
+      expect(events.map((e) => e.phase)).toEqual(['migrating', 'failed']);
+      expect(closed).toBe(1);
+
+      for (const table of COPIED_TABLES) {
+        if (table !== '_meta') expect(await count(newDb, table)).toBe(0);
+      }
+      const { rows } = await newDb.query<{ key: string }>('SELECT key FROM _meta ORDER BY key');
+      expect(rows.map((row) => row.key)).toEqual(['schema_version']);
+      // The next load tries again.
+      expect(await needsMigration(newDb, legacyDir)).toBe(true);
+    } finally {
+      await newDb.close();
+    }
+  }, SLOW);
+
+  test('a column whose type differs between the two databases stops the copy', async () => {
+    const legacyDir = legacyCopy();
+    const newDb = await newDatabase();
+    try {
+      await newDb.exec('ALTER TABLE presigned_history ALTER COLUMN bucket TYPE VARCHAR(200)');
+      await expect(migrateLegacy({ legacyDataDir: legacyDir, openLegacy: openLegacyDatabase, newDb }))
+        .rejects.toThrow(/Column types changed in presigned_history: bucket text -> character varying\(200\)/);
+      expect(await count(newDb, 'profiles')).toBe(0);
+      expect(await metaValue(newDb, LEGACY_MIGRATED_AT)).toBeNull();
+    } finally {
+      await newDb.close();
+    }
+  }, SLOW);
+
+  test('an old database at an earlier schema is brought to the current one first', async () => {
+    const legacyDir = legacyCopy();
+    const legacy = await openLegacyDatabase(legacyDir);
+    try {
+      await legacy.exec("UPDATE _meta SET value = '10' WHERE key = 'schema_version'");
+    } finally {
+      await legacy.close();
+    }
+    const newDb = await newDatabase();
+    try {
+      await migrateLegacy({ legacyDataDir: legacyDir, openLegacy: openLegacyDatabase, newDb });
+      expect(await metaValue(newDb, 'schema_version')).toBe(String(SCHEMA_VERSION));
+      expect(await count(newDb, 'transfer_parts')).toBe(450);
+    } finally {
+      await newDb.close();
+    }
+  }, SLOW);
+
+  test('an old database held by another tab fails with the conflict in its detail', async () => {
+    const newDb = await newDatabase();
+    const events: UpgradeEvent[] = [];
+    try {
+      const openLegacy = async (): Promise<LegacyDb> => {
+        throw new DOMException('Access handle is already open', 'NoModificationAllowedError');
+      };
+      const error = await migrateLegacy({ legacyDataDir: 'opfs-ahp://galiot', openLegacy, newDb, report: (e) => events.push(e) })
+        .then(() => null, (err: unknown) => err);
+      expect(error).toBeInstanceOf(LegacyMigrationError);
+      expect((error as LegacyMigrationError).reason).toBe('The old local database could not be opened.');
+      expect((error as LegacyMigrationError).detail).toContain('NoModificationAllowedError');
+      expect(events.at(-1)).toMatchObject({ phase: 'failed', detail: expect.stringContaining('NoModificationAllowedError') });
+      expect(await needsMigration(newDb, 'opfs-ahp://galiot')).toBe(true);
+    } finally {
+      await newDb.close();
+    }
+  }, SLOW);
+});
+
+/** Minimal OPFS root: a directory per name, optionally with PGlite's state file. */
+function opfsRoot(entries: Record<string, string | null>): OpfsDirectoryLike & { removed: string[] } {
+  const removed: string[] = [];
+  const missing = () => Promise.reject(new DOMException('Missing', 'NotFoundError'));
+  return {
+    removed,
+    getDirectoryHandle: async (name: string) => {
+      if (!(name in entries)) return missing();
+      const state = entries[name];
+      return {
+        getDirectoryHandle: missing,
+        getFileHandle: async (file: string) => (file === 'state.txt' && state !== null && state !== undefined
+          ? { getFile: async () => ({ text: async () => state }) }
+          : missing()),
+        removeEntry: async () => {},
+      };
+    },
+    getFileHandle: missing,
+    removeEntry: async (name: string) => { removed.push(name); },
+  } as OpfsDirectoryLike & { removed: string[] };
+}
+
+function storageEnv(root: OpfsDirectoryLike | null, idbNames: string[]): StorageEnv<unknown> {
+  return {
+    getOpfsRoot: async () => root,
+    listIdbDatabases: async () => idbNames.map((name) => ({ name })),
+    idbMarker: null,
+    syncAccessHandles: true,
+    create: async () => { throw new Error('detection must not open a database'); },
+  };
+}
+
+describe('finding the old database', () => {
+  test('finds it on OPFS or IndexedDB without opening it, and prefers a finished OPFS database', async () => {
+    const finished = '{"root":{"children":{"PG_VERSION":{}}}}';
+    expect(await findLegacyDatabase(storageEnv(opfsRoot({}), []))).toBeNull();
+    expect(await findLegacyDatabase(storageEnv(opfsRoot({ galiot: finished }), []))).toBe('opfs-ahp://galiot');
+    expect(await findLegacyDatabase(storageEnv(opfsRoot({}), ['/pglite/galiot']))).toBe('idb://galiot');
+    expect(await findLegacyDatabase(storageEnv(null, ['/pglite/galiot']))).toBe('idb://galiot');
+    expect(await findLegacyDatabase(storageEnv(opfsRoot({ galiot: finished }), ['/pglite/galiot']))).toBe('opfs-ahp://galiot');
+    // Both exist but the OPFS one never finished initdb: the IndexedDB copy holds the data.
+    expect(await findLegacyDatabase(storageEnv(opfsRoot({ galiot: '{"root":{"children":{}}}' }), ['/pglite/galiot'])))
+      .toBe('idb://galiot');
+    // The new database's own location is not mistaken for the old one.
+    expect(await findLegacyDatabase(storageEnv(opfsRoot({ 'galiot-pg19': finished }), ['/pglite/galiot-pg19']))).toBeNull();
+  });
+});
+
+describe('deleting the old database', () => {
+  test('stays off in this release', () => {
+    expect(DELETE_LEGACY_STORAGE).toBe(false);
+  });
+
+  test('refuses without legacy_migrated_at, and removes only the old location after it', async () => {
+    const newDb = await newDatabase();
+    try {
+      const root = opfsRoot({ galiot: '{}', 'galiot-pg19': '{}' });
+      const deletedIdb: string[] = [];
+      const deps = { getOpfsRoot: async () => root, deleteIdbDatabase: async (name: string) => { deletedIdb.push(name); } };
+
+      expect(await deleteLegacyStorage(newDb, 'opfs-ahp://galiot', deps)).toBe(false);
+      await skipLegacyMigration(newDb);
+      expect(await deleteLegacyStorage(newDb, 'idb://galiot', deps)).toBe(false);
+      expect(root.removed).toEqual([]);
+      expect(deletedIdb).toEqual([]);
+
+      await newDb.query(`INSERT INTO _meta (key, value) VALUES ('${LEGACY_MIGRATED_AT}', '2026-12-05T00:00:00.000Z')`);
+      expect(await deleteLegacyStorage(newDb, 'opfs-ahp://galiot', deps)).toBe(true);
+      expect(await deleteLegacyStorage(newDb, 'idb://galiot', deps)).toBe(true);
+      expect(await deleteLegacyStorage(newDb, 'opfs-ahp://galiot-pg19', deps)).toBe(false);
+      expect(root.removed).toEqual(['galiot']);
+      expect(deletedIdb).toEqual(['/pglite/galiot']);
+    } finally {
+      await newDb.close();
+    }
+  }, SLOW);
+});
