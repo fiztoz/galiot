@@ -48,6 +48,14 @@ export interface UploadOptions {
   relativePaths?: string[];
 }
 
+/** A batch of uploads stopped partway. `queued` holds the ids that were already started. */
+export class PartialEnqueueError extends Error {
+  constructor(readonly queued: string[], readonly total: number, override readonly cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause));
+    this.name = 'PartialEnqueueError';
+  }
+}
+
 type Listener = (event: TransferEvent) => void;
 type TerminalEvent = Extract<TransferEvent, { type: 'done' | 'error' | 'paused' | 'canceled' }>;
 interface Attempt {
@@ -381,20 +389,30 @@ class TransferManager {
       const key = `${prefix}${relative}`;
       const taskId = crypto.randomUUID();
 
-      await this.start(taskId, generation, async attempt => {
-        await db.query(
-          `INSERT INTO transfer_tasks
-             (id, profile_id, direction, remote_key, local_path, file_size, bytes_transferred, status, target_identity, owner_id)
-           VALUES ($1, $2, 'upload', $3, $4, $5, 0, 'queued', $6, $7)`,
-          [taskId, profile.id, key, relative, file.size, identity, attempt.ownerId],
-        );
-        attempt.claimed = true;
-        return {
-          taskId, profileId: profile.id, target, credentials, key, prefix, file,
-          partSize: options.partSize ?? DEFAULT_PART_SIZE,
-          concurrency: clampConcurrency(options.concurrency ?? 4),
-        };
-      });
+      try {
+        await this.start(taskId, generation, async attempt => {
+          // The id is fresh, so a retry after an uncertain commit is a no-op.
+          // Settle during a wipe too: this insert is not conditional on one.
+          const written = await persistOwned(attempt, () => db.query(
+            `INSERT INTO transfer_tasks
+               (id, profile_id, direction, remote_key, local_path, file_size, bytes_transferred, status, target_identity, owner_id)
+             VALUES ($1, $2, 'upload', $3, $4, $5, 0, 'queued', $6, $7)
+             ON CONFLICT (id) DO NOTHING`,
+            [taskId, profile.id, key, relative, file.size, identity, attempt.ownerId],
+          ), true);
+          if (!written) throw new Error('Transfer worker stopped.');
+          attempt.claimed = true;
+          return {
+            taskId, profileId: profile.id, target, credentials, key, prefix, file,
+            partSize: options.partSize ?? DEFAULT_PART_SIZE,
+            concurrency: clampConcurrency(options.concurrency ?? 4),
+          };
+        });
+      } catch (error) {
+        // Report what was already queued so the caller does not queue it again.
+        if (taskIds.length > 0) throw new PartialEnqueueError(taskIds, files.length, error);
+        throw error;
+      }
       taskIds.push(taskId);
     }
 

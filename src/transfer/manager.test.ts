@@ -5,7 +5,7 @@ import { LeaderChangedError } from '@electric-sql/pglite/worker';
 import type { AppDB, ConnectionRow } from '../db/client';
 import { runMigrations } from '../db/migrations';
 import { vaultService } from '../vault/vaultService';
-import { transferManager } from './manager';
+import { PartialEnqueueError, transferManager } from './manager';
 import type { TransferEvent, TransferWorkerEvent } from './protocol';
 
 const profileId = '11111111-1111-4111-8111-111111111111';
@@ -37,7 +37,7 @@ class TestWorker extends EventTarget {
 }
 
 type Timing = 'before commit' | 'after commit';
-type Operation = 'checkpoint' | 'readiness' | 'terminal';
+type Operation = 'checkpoint' | 'readiness' | 'terminal' | 'enqueue';
 const GRACE_MS = 30_000;
 const deadlineKey = (id: string) => `galiot-staging-deadline-${id}`;
 
@@ -106,7 +106,9 @@ async function handoff(timing: Timing, operation: Operation, run: (test: {
         const query = () => db.query(sql, params);
         const terminal = sql.includes('error_message = $4, owner_id = NULL');
         const readiness = sql.includes("SET status = 'transferring', bytes_transferred = $2");
-        return (operation === 'terminal' && terminal || operation === 'readiness' && readiness) ? interrupt(query) : query();
+        const enqueue = sql.includes('INSERT INTO transfer_tasks');
+        return (operation === 'terminal' && terminal || operation === 'readiness' && readiness || operation === 'enqueue' && enqueue)
+          ? interrupt(query) : query();
       },
       transaction: (fn: Parameters<PGlite['transaction']>[0]) => {
         const transaction = () => db.transaction(fn);
@@ -229,6 +231,17 @@ for (const timing of ['before commit', 'after commit'] as const) {
     });
   });
 
+  test(`upload enqueue retries a leader change ${timing} and leaves exactly one task row`, async () => {
+    await handoff(timing, 'enqueue', async ({ worker, calls }) => {
+      const ids = await transferManager.enqueueUploads(profile, 'retry/', [new File(['abc'], 'object')]);
+      expect(ids).toHaveLength(1);
+      expect(calls()).toBe(2);
+      expect(worker.jobs).toHaveLength(1);
+      const rows = (await db.query('SELECT status FROM transfer_tasks WHERE id = $1', [ids[0]])).rows;
+      expect(rows).toEqual([{ status: 'queued' }]);
+    });
+  });
+
   test(`failed wipe leaves a staged task parked when it suppresses click during readiness ${timing}`, async () => {
     const pending = Promise.withResolvers<void>();
     const respond = Promise.withResolvers<void>();
@@ -315,3 +328,21 @@ for (const timing of ['before commit', 'after commit'] as const) {
     });
   }
 }
+
+test('a non-retryable failure on file 3 of 5 reports the two uploads already queued', async () => {
+  await handoff('before commit', 'terminal', async ({ worker }) => {
+    const files = Array.from({ length: 5 }, (_, i) => new File(['abc'], `partial-${i}`));
+    Object.defineProperty(files[2]!, 'size', { get() { throw new Error('unreadable file'); } });
+    const failure = await transferManager.enqueueUploads(profile, 'partial/', files).then(
+      () => { throw new Error('Expected enqueueUploads to reject'); }, error => error);
+    expect(failure).toBeInstanceOf(PartialEnqueueError);
+    const partial = failure as PartialEnqueueError;
+    expect(partial.queued).toHaveLength(2);
+    expect(partial.total).toBe(5);
+    expect(partial.message).toBe('unreadable file');
+    expect(worker.jobs).toHaveLength(2);
+    const rows = (await db.query<{ id: string }>(
+      `SELECT id FROM transfer_tasks WHERE remote_key LIKE 'partial/%' ORDER BY remote_key`)).rows;
+    expect(rows.map(row => row.id)).toEqual(partial.queued);
+  });
+});

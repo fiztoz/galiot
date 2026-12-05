@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test';
+import { expect, spyOn, test } from 'bun:test';
 import { EditorView } from '@codemirror/view';
 import { PGlite } from '@electric-sql/pglite';
 import { live } from '@electric-sql/pglite/live';
@@ -10,6 +10,7 @@ import type { AppDB, ConnectionRow } from '../db/client';
 import { runMigrations } from '../db/migrations';
 import { loadListing, loadNextListingPage } from '../db/objects';
 import type { ListObjectsResult } from '../s3/client';
+import { transferManager } from '../transfer/manager';
 import { vaultService } from '../vault/vaultService';
 import { Explorer } from './Explorer';
 
@@ -432,5 +433,69 @@ test('a retry belongs to its listing generation and provider cursor errors are n
     await act(async () => { await db.exec('UPDATE listing_pages SET malformed = FALSE'); });
     await until(() => container.textContent!.includes('listing limit reached'));
     expect(container.textContent).not.toContain('invalid continuation token');
+  });
+});
+
+function fiveFiles(): ListObjectsResult {
+  return {
+    objects: Array.from({ length: 5 }, (_, i) => ({
+      key: `file-${i}.txt`, size: 1, lastModified: '2025-01-01', eTag: '', storageClass: null,
+    })),
+    prefixes: [], isTruncated: false,
+  };
+}
+
+/** Queues five downloads, holding the second enqueue until `release` so the test can act mid-loop. */
+async function startBulkDownload(
+  { render, profile, until, container, button }: Parameters<Parameters<typeof withExplorer>[0]>[0],
+) {
+  const gate = Promise.withResolvers<void>();
+  let enqueued = 0;
+  let calls = 0;
+  vaultService.call = (async (op: string) => {
+    if (op === 's3.list') return fiveFiles();
+    throw new Error(`Unexpected operation: ${op}`);
+  }) as typeof vaultService.call;
+  const spy = spyOn(transferManager, 'enqueueDownload').mockImplementation(async () => {
+    if (++calls === 2) await gate.promise;
+    enqueued++;
+    return crypto.randomUUID();
+  });
+  await render(profile);
+  await until(() => container.textContent!.includes('5 loaded items'));
+  await act(async () => container.querySelector<HTMLInputElement>('input[aria-label="Select all objects in view"]')!.click());
+  await act(async () => button('Download')!.click());
+  await until(() => calls === 2);
+  return { spy, release: () => gate.resolve(), enqueued: () => enqueued };
+}
+
+test('navigating away keeps queueing a bulk download and reports it afterwards', async () => {
+  await withExplorer(async fixture => {
+    const { render, profile, until, container } = fixture;
+    const { spy, release, enqueued } = await startBulkDownload(fixture);
+    try {
+      await render(profile, 'sub/');
+      await until(() => container.textContent!.includes('5 loaded items'));
+      release();
+      await until(() => enqueued() === 5);
+      await until(() => container.textContent!.includes('Queued 5 downloads'));
+      expect(spy).toHaveBeenCalledTimes(5);
+    } finally { release(); spy.mockRestore(); }
+  });
+});
+
+test('a connection edit mid-loop stops the bulk download and reports how many were queued', async () => {
+  await withExplorer(async fixture => {
+    const { db, render, profile, until, container } = fixture;
+    const { spy, release, enqueued } = await startBulkDownload(fixture);
+    try {
+      await db.query(`UPDATE profiles SET endpoint = 'https://replacement.example.com' WHERE id = $1`, [profile.id]);
+      await render(profile, 'sub/');
+      await until(() => container.textContent!.includes('5 loaded items'));
+      release();
+      await until(() => container.textContent!.includes('Queued 2 of 5 downloads. The rest were not queued'));
+      expect(enqueued()).toBe(2);
+      expect(spy).toHaveBeenCalledTimes(2);
+    } finally { release(); spy.mockRestore(); }
   });
 });
