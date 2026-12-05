@@ -1,5 +1,5 @@
 import { Suspense, lazy, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { canAutoLoadInTab, readFolderAutoLoad, saveFolderAutoLoad, useFolderAutoLoad, useFolderAutoLoadPreference } from '../lib/useFolderAutoLoad';
+import { saveFolderAutoLoad, useFolderAutoLoad, useFolderAutoLoadPreference } from '../lib/useFolderAutoLoad';
 import { useLiveQuery } from '@electric-sql/pglite-react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
@@ -24,13 +24,12 @@ import {
   ExternalLink,
 } from 'lucide-react';
 import { PROFILE_SELECT_COLUMNS, type AppDB, type ConnectionRow, type ObjectRow } from '../db/client';
-import { applyUploadedKey, loadListing, loadNextListingPage, listingCredentials, profileConfig, type DeletionPlan } from '../db/objects';
+import { listingCredentials, profileConfig, type DeletionPlan } from '../db/objects';
 import { DeleteDialog } from './DeleteDialog';
 import { ConfirmDialog } from './ConfirmDialog';
 import { Checkbox } from './Checkbox';
 import { ShortcutsDialog } from './ShortcutsDialog';
 import { vaultService } from '../vault/vaultService';
-import { classifyConnectionFailure } from '../db/connectionDiagnostics';
 import {
   buildObjectQuery,
   buildSubtreeSizeQuery,
@@ -46,6 +45,7 @@ import {
 } from './ExplorerFilterBar';
 import { formatBytes, formatDate } from '../lib/format';
 import { useExplorerSelection } from '../lib/useExplorerSelection';
+import { useListingPages } from '../lib/useListingPages';
 import { CONNECTION_CHANGED, useExplorerBulkActions, type DeleteSnapshot, type ProfileSnapshot } from '../lib/useExplorerBulkActions';
 import { scheduleListingRefresh } from '../transfer/listingRefresh';
 import { PartialEnqueueError, transferManager } from '../transfer/manager';
@@ -121,18 +121,6 @@ type BusyAction = 'delete' | 'download' | 'stats' | null;
 type DraftSnapshot = { profile: ProfileSnapshot; prefix: string };
 /** A draft carried from an editor on an obsolete connection snapshot to a fresh one. */
 type ReopenDraft = { profileId: string; prefix: string; file: ObjectRow; text: string };
-interface ListingPosition {
-  generation: string;
-  page_count: number;
-}
-interface ListingPage extends ListingPosition {
-  has_more: boolean;
-  capped: boolean;
-  malformed: boolean;
-  current_revision: boolean;
-}
-const samePage = (a: ListingPosition | null, b: ListingPosition | null) =>
-  a !== null && b !== null && a.generation === b.generation && a.page_count === b.page_count;
 
 /** A result that must stay visible after the folder view that produced it unmounts. */
 interface BackgroundResult {
@@ -141,8 +129,6 @@ interface BackgroundResult {
   profileId: string;
 }
 
-/** More uploaded keys than this in one burst trigger one refresh instead of a request per key. */
-const MAX_KEY_APPLIES = 20;
 
 function lastSegment(key: string): string {
   const trimmed = key.endsWith('/') ? key.slice(0, -1) : key;
@@ -228,30 +214,15 @@ function FolderWorkspace({
   const [profile] = useState(profileSnapshot);
   const [search, setSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
-  const [loading, setLoading] = useState(true);
-  const [committedGeneration, setCommittedGeneration] = useState<string | null>(null);
   const autoLoad = useFolderAutoLoadPreference();
   const autoLoadHintId = useId();
   const autoLoadAllowed = useRef(false);
-  const [loadingPage, setLoadingPage] = useState<ListingPosition | null>(null);
-  const [failedPage, setFailedPage] = useState<(ListingPosition & { message: string }) | null>(null);
-  const nextRequestRef = useRef<{ page: ListingPosition; controller: AbortController } | null>(null);
   const [error, setError] = useState<string | null>(null);
   /** The dialog plans and confirms only this selection, with its original profile. */
   const [deleteSelection, setDeleteSelection] = useState<DeleteSnapshot | null>(null);
   const deletionRef = useRef<{ snapshot: DeleteSnapshot; plan?: DeletionPlan } | null>(null);
   const [busyAction, setBusyAction] = useState<BusyAction>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [reloadNonce, setReloadNonce] = useState(0);
-  /** A full refresh is running or about to start. Automatic triggers wait for it instead of aborting it. */
-  const refreshing = useRef(true);
-  const refreshQueued = useRef(false);
-  const autoRefreshScheduled = useRef(false);
-  /** Whether more than the first page is loaded, so a full refresh would drop rows. */
-  const pagedListing = useRef(false);
-  const keyUpdates = useRef<Promise<void>>(Promise.resolve());
-  const pendingKeyApplies = useRef(0);
-  const keyOverflow = useRef(false);
   const [containerWidth, setContainerWidth] = useState(0);
   const [draggingFiles, setDraggingFiles] = useState(false);
   const [editing, setEditing] = useState<ObjectRow | null>(reopenDraft?.file ?? null);
@@ -294,6 +265,12 @@ function FolderWorkspace({
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
+  const {
+    listingPage, stalePartial, appendPage, loadingNext, nextError, loading, committedGeneration, nextRequestRef,
+    handleRefresh, autoRefresh, refreshForKey, loadMore,
+  } = useListingPages({
+    db, profile, prefix, staleProfile, navigationPending, activeWorkspace, autoLoadAllowed, setError,
+  });
   useLayoutEffect(() => {
     activeWorkspace.current = !staleProfile;
     return () => {
@@ -301,7 +278,7 @@ function FolderWorkspace({
       nextRequestRef.current?.controller.abort();
       nextRequestRef.current = null;
     };
-  }, [staleProfile]);
+  }, [staleProfile, nextRequestRef]);
   const draftSnapshot = useMemo(() => ({ profile, prefix }), [profile, prefix]);
   const handleEditorDirtyChange = useCallback((guarded: boolean) => {
     setGuardedDraft(guarded ? draftSnapshot : null);
@@ -331,34 +308,6 @@ function FolderWorkspace({
     else setNotice(text);
   }, [reportResult, profileId]);
 
-  const listingPage = useLiveQuery<ListingPage>(
-    `SELECT generation::text, page_count, has_more, capped, malformed, profile_revision = $4 AS current_revision
-       FROM listing_pages WHERE profile_id = $1 AND bucket = $2 AND prefix = $3`,
-    [profileId, bucket, prefix, profileRevision],
-  )?.rows[0] ?? null;
-  const stalePartial = listingPage && !listingPage.current_revision && (listingPage.has_more || listingPage.capped);
-  // The live query can lag behind a successful refresh or show an old partial
-  // cache after a failed one. Only resume at or beyond our committed refresh.
-  const appendPage = listingPage?.current_revision && listingPage.has_more && !listingPage.capped && !listingPage.malformed &&
-    committedGeneration !== null && BigInt(listingPage.generation) >= BigInt(committedGeneration) ? listingPage : null;
-  const loadingNext = samePage(appendPage, loadingPage);
-  const nextError = failedPage && samePage(appendPage, failedPage) ? failedPage.message : null;
-
-  const paged = !!listingPage && (listingPage.page_count > 1 || listingPage.has_more);
-  useEffect(() => {
-    pagedListing.current = paged;
-  }, [paged]);
-
-  useLayoutEffect(() => {
-    const pending = nextRequestRef.current;
-    if (pending && !samePage(appendPage, pending.page)) {
-      pending.controller.abort();
-      nextRequestRef.current = null;
-      setLoadingPage(null);
-    }
-    if (failedPage && !samePage(appendPage, failedPage)) setFailedPage(null);
-  }, [appendPage, failedPage]);
-
   useEffect(() => {
     const nav = breadcrumbNavRef.current;
     if (nav) nav.scrollLeft = nav.scrollWidth;
@@ -368,65 +317,6 @@ function FolderWorkspace({
     const handle = setTimeout(() => setDebouncedSearch(search.trim()), 200);
     return () => clearTimeout(handle);
   }, [search]);
-
-  // Network refresh of the current folder (also runs on first mount).
-  useEffect(() => {
-    if (staleProfile) {
-      refreshing.current = false;
-      return;
-    }
-    const controller = new AbortController();
-    let cancelled = false;
-    refreshing.current = true;
-    refreshQueued.current = false;
-    nextRequestRef.current?.controller.abort();
-    nextRequestRef.current = null;
-    setLoadingPage(null);
-    setFailedPage(null);
-    setLoading(true);
-    setCommittedGeneration(null);
-    setError(null);
-
-    loadListing(db, profile, prefix, controller.signal)
-      .then(({ generation }) => {
-        if (!cancelled) setCommittedGeneration(generation);
-      })
-      .catch(async (err: unknown) => {
-        if (cancelled) return;
-        // A raw `Failed to fetch` tells the user nothing; classify it so the
-        // banner can say whether this is CORS, addressing or reachability.
-        try {
-          const diagnosis = await classifyConnectionFailure(profile, err);
-          if (!cancelled) {
-            setError(
-              [diagnosis.detail, diagnosis.hint].filter(Boolean).join(' '),
-            );
-          }
-        } catch {
-          if (!cancelled) setError(err instanceof Error ? err.message : String(err));
-        }
-      })
-      .finally(() => {
-        if (cancelled) return;
-        // Run exactly one more refresh for automatic triggers that arrived
-        // meanwhile, even when this one failed.
-        if (refreshQueued.current) {
-          refreshQueued.current = false;
-          setReloadNonce((n) => n + 1);
-        } else {
-          refreshing.current = false;
-          setLoading(false);
-        }
-      });
-
-    return () => {
-      cancelled = true;
-      controller.abort();
-      nextRequestRef.current?.controller.abort();
-      nextRequestRef.current = null;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [db, profileId, bucket, endpoint, region, pathStyle, prefix, profileRevision, reloadNonce, staleProfile]);
 
   // Track list width for the responsive grid layout.
   useEffect(() => {
@@ -605,88 +495,6 @@ function FolderWorkspace({
     },
     [navigateTo, handleDownload],
   );
-
-  const handleRefresh = useCallback(() => {
-    nextRequestRef.current?.controller.abort();
-    nextRequestRef.current = null;
-    setLoadingPage(null);
-    setFailedPage(null);
-    setCommittedGeneration(null);
-    setLoading(true);
-    refreshing.current = true;
-    setReloadNonce((n) => n + 1);
-  }, []);
-
-  /** Automatic refresh: never aborts one in flight; at most one more runs after it settles. */
-  const autoRefresh = useCallback(() => {
-    if (refreshing.current) {
-      refreshQueued.current = true;
-      return;
-    }
-    if (autoRefreshScheduled.current) return;
-    // Several triggers in the same tick become one refresh.
-    autoRefreshScheduled.current = true;
-    queueMicrotask(() => {
-      autoRefreshScheduled.current = false;
-      if (refreshing.current) refreshQueued.current = true;
-      else handleRefresh();
-    });
-  }, [handleRefresh]);
-
-  /**
-   * An upload or save changed one key. With several pages loaded, add just that
-   * object so the loaded pages, scroll position and selection stay; otherwise,
-   * or when that is not possible, refresh the folder.
-   */
-  const refreshForKey = useCallback((key: string) => {
-    if (!pagedListing.current) {
-      autoRefresh();
-      return;
-    }
-    // A large burst would mean one HEAD request per file. Past the cap, drop
-    // the queued key updates and run a single refresh instead.
-    if (keyOverflow.current || pendingKeyApplies.current >= MAX_KEY_APPLIES) {
-      keyOverflow.current = true;
-      autoRefresh();
-      return;
-    }
-    pendingKeyApplies.current += 1;
-    keyUpdates.current = keyUpdates.current.then(async () => {
-      try {
-        if (keyOverflow.current) return;
-        if (refreshing.current) return autoRefresh();
-        if (!await applyUploadedKey(db, profile, prefix, key)) autoRefresh();
-      } catch {
-        autoRefresh();
-      } finally {
-        // Once the chain drains, later small uploads use the key path again.
-        pendingKeyApplies.current -= 1;
-        if (pendingKeyApplies.current === 0) keyOverflow.current = false;
-      }
-    });
-  }, [db, profile, prefix, autoRefresh]);
-
-  const loadMore = useCallback((automatic: boolean) => {
-    if (!activeWorkspace.current || loading || navigationPending || !appendPage || nextRequestRef.current) return;
-    const canFetch = automatic ? () => autoLoadAllowed.current && readFolderAutoLoad() && canAutoLoadInTab() : undefined;
-    if (canFetch && !canFetch()) return;
-    const controller = new AbortController();
-    const request = { page: appendPage, controller };
-    nextRequestRef.current = request;
-    setLoadingPage(appendPage);
-    setFailedPage(null);
-    // Keep the request slot after success until the live query shows a new
-    // cursor, so a click cannot race the commit and request the same page.
-    void loadNextListingPage(db, profile, prefix, controller.signal, { ...appendPage, canFetch })
-      .catch((err: unknown) => {
-        if (nextRequestRef.current !== request || controller.signal.aborted) return;
-        if (!(err instanceof DOMException && err.name === 'AbortError')) {
-          setFailedPage({ ...appendPage, message: err instanceof Error ? err.message : String(err) });
-        }
-        nextRequestRef.current = null;
-        setLoadingPage(null);
-      });
-  }, [db, profile, prefix, loading, navigationPending, appendPage]);
 
   const dialogOpen = paletteOpen || action !== null || details !== null || sharing !== null || bucketSearch !== null || editing !== null ||
     deleteSelection !== null || replacePrompt !== null || shortcutsOpen;
