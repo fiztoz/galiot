@@ -1,9 +1,83 @@
 import { PGliteWorker } from '@electric-sql/pglite/worker';
 import { live } from '@electric-sql/pglite/live';
 import type { PGliteWithLive } from '@electric-sql/pglite/live';
+import { SCHEMA_VERSION } from './migrations';
 
 /** The application database: a PGlite worker client with the live extension. */
 export type AppDB = PGliteWorker & PGliteWithLive;
+
+/**
+ * Election id shared by every Galiot tab. PGlite's default folds the bundled
+ * worker's URL in, and that file name is content-hashed, so two builds would
+ * otherwise elect separate leaders over the same storage.
+ */
+export const DB_ELECTION_ID = 'galiot-db';
+
+/**
+ * The tabs of two different builds now share one database leader, and its
+ * schema does not match this build. Continuing could read or write the wrong
+ * shape, so the app stops and asks for a reload.
+ */
+export class BuildMismatchError extends Error {
+  constructor(readonly stored: string | null, readonly expected: number = SCHEMA_VERSION) {
+    super(
+      stored === null
+        ? `The local database has no schema version; this build expects ${expected}.`
+        : `The local database uses schema ${stored}; this build expects ${expected}.`,
+    );
+    this.name = 'BuildMismatchError';
+  }
+}
+
+/** Whether the stored `_meta.schema_version` value is the one this build runs. */
+export function schemaVersionMatches(stored: string | null | undefined, expected: number = SCHEMA_VERSION): boolean {
+  if (stored === null || stored === undefined || !/^\d+$/.test(stored.trim())) return false;
+  return Number(stored) === expected;
+}
+
+/** Throws `BuildMismatchError` unless the shared database matches this build. */
+export async function assertSchemaVersion(db: Pick<AppDB, 'query'>): Promise<void> {
+  const { rows } = await db.query<{ value: string }>(`SELECT value FROM _meta WHERE key = 'schema_version'`);
+  const stored = rows[0]?.value ?? null;
+  if (!schemaVersionMatches(stored)) throw new BuildMismatchError(stored);
+}
+
+/**
+ * Whether a failure means another tab (usually of another build) holds the
+ * exclusive OPFS access handles, which is not a private-browsing problem.
+ */
+export function isStorageConflictError(err: unknown): boolean {
+  const name = err instanceof Error ? err.name : '';
+  const message = err instanceof Error ? err.message : String(err);
+  return name === 'NoModificationAllowedError' ||
+    /NoModificationAllowedError|access ?handle/i.test(message);
+}
+
+const mismatchListeners = new Set<(error: BuildMismatchError) => void>();
+
+/**
+ * Calls back when a later leader election hands this tab a database whose
+ * schema no longer matches this build. Returns an unsubscribe function.
+ */
+export function onBuildMismatch(listener: (error: BuildMismatchError) => void): () => void {
+  mismatchListeners.add(listener);
+  return () => { mismatchListeners.delete(listener); };
+}
+
+function watchLeaderSchema(db: AppDB): void {
+  db.onLeaderChange(() => {
+    void (async () => {
+      try {
+        // `waitReady` settles once the new leader has finished its migrations.
+        await db.waitReady;
+        await assertSchemaVersion(db);
+      } catch (err) {
+        if (err instanceof BuildMismatchError) for (const listener of mismatchListeners) listener(err);
+        // Anything else is a transient leader hand-over; queries retry on their own.
+      }
+    })();
+  });
+}
 
 let dbPromise: Promise<AppDB> | null = null;
 
@@ -40,12 +114,16 @@ export function initDb(): Promise<AppDB> {
 
     try {
       const db = (await Promise.race([
-        PGliteWorker.create(worker, { extensions: { live } }),
+        PGliteWorker.create(worker, { id: DB_ELECTION_ID, extensions: { live } }),
         failure,
       ])) as AppDB;
 
       // Block until the leader has finished migrations before first use.
       await Promise.race([db.waitReady, failure]);
+      // One leader now serves every build. `waitReady` resolves after that
+      // leader's migrations, so its stored version says which build it runs.
+      await Promise.race([assertSchemaVersion(db), failure]);
+      watchLeaderSchema(db);
       return db;
     } catch (err) {
       worker.terminate();

@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { Sailboat, Lock, AlertTriangle } from 'lucide-react';
 import { PGliteProvider } from '@electric-sql/pglite-react';
-import { initDb, type AppDB } from './db/client';
+import { BuildMismatchError, initDb, isStorageConflictError, onBuildMismatch, type AppDB } from './db/client';
+import { BuildMismatchScreen } from './components/BuildMismatchScreen';
 import { VaultGate } from './components/VaultGate';
 import { ConnectionsView } from './components/ConnectionsView';
 import { TransferDrawer } from './components/TransferDrawer';
@@ -137,22 +138,33 @@ export function App() {
   const [db, setDb] = useState<AppDB | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  // Another tab holds the database, or a new leader runs another build.
+  const [anotherTab, setAnotherTab] = useState(false);
+
   useEffect(() => {
     let cancelled = false;
 
+    // A later leader election can hand this tab a database of another build.
+    const stopWatching = onBuildMismatch(() => {
+      if (!cancelled) setAnotherTab(true);
+    });
     initDb()
       .then((instance) => {
         if (!cancelled) setDb(instance);
       })
       .catch((err: unknown) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+        if (cancelled) return;
+        if (err instanceof BuildMismatchError || isStorageConflictError(err)) setAnotherTab(true);
+        else setError(err instanceof Error ? err.message : String(err));
       });
 
     return () => {
       cancelled = true;
+      stopWatching();
     };
   }, []);
 
+  if (anotherTab) return <BuildMismatchScreen />;
   if (error) return <FatalError message={error} />;
   if (!db) return <Splash label={`Starting ${BRAND.name}…`} />;
 

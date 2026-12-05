@@ -48,6 +48,17 @@ interface EditorPanelProps {
   file: ObjectRow;
   onClose: () => void;
   onSaved: (key: string) => void;
+  /**
+   * Draft carried over from an editor bound to a connection revision that has
+   * since changed. It is shown against the freshly read remote text and counts
+   * as unsaved, so nothing is written until the user saves it.
+   */
+  initialDraft?: string;
+  /**
+   * Offered after a refused save when this editor's connection snapshot is
+   * obsolete. Receives the current draft text; the caller replaces this editor.
+   */
+  onReopenWithDraft?: (draft: string) => void;
   /** Guard folder navigation for a modified draft or an in-flight upload. */
   onDirtyChange?: (guarded: boolean) => void;
   navigationPending?: boolean;
@@ -144,7 +155,7 @@ function baseExtensions(support: Extension | undefined): Extension[] {
 }
 
 export function EditorPanel({
-  db, profile, file, onClose, onSaved, onDirtyChange, navigationPending, onPreviousImage, onNextImage,
+  db, profile, file, onClose, onSaved, initialDraft, onReopenWithDraft, onDirtyChange, navigationPending, onPreviousImage, onNextImage,
 }: EditorPanelProps) {
   const filename = useMemo(() => file.filename || file.key.split('/').pop() || file.key, [file]);
   const [mode, setMode] = useState<Mode>('edit');
@@ -227,6 +238,8 @@ export function EditorPanel({
 
   const containerRef = useRef<HTMLDivElement>(null);
   const currentTextRef = useRef('');
+  // Applied once, to the first successful load; later reloads start clean.
+  const pendingDraftRef = useRef(initialDraft);
 
   const trapRef = useFocusTrap<HTMLDivElement>(!docked);
   useEffect(() => {
@@ -363,7 +376,10 @@ export function EditorPanel({
         setOriginal(result.text);
         setETag(result.conditionalPut ? result.eTag : null);
         setContentType(result.contentType);
-        currentTextRef.current = result.text;
+        const carriedDraft = pendingDraftRef.current;
+        pendingDraftRef.current = undefined;
+        currentTextRef.current = carriedDraft ?? result.text;
+        if (carriedDraft !== undefined) setDirty(carriedDraft !== result.text);
         setMedia(mediaKind(filename, result.contentType));
         setLangSupport(support);
         if (!result.conditionalPut) {
@@ -661,6 +677,11 @@ export function EditorPanel({
           <AlertTriangle size={14} className="flex-none mt-0.5" />
           <span className="break-words">{error || saveError}</span>
           {saveError && <button type="button" disabled={saving} onClick={() => void compareLatest()} className="underline">Compare with latest</button>}
+          {saveError && onReopenWithDraft && (
+            <button type="button" disabled={saving} onClick={() => onReopenWithDraft(currentTextRef.current)} className="underline">
+              Reopen with this draft
+            </button>
+          )}
         </div>
       )}
 
