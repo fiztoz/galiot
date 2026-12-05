@@ -77,6 +77,10 @@ an S3 credential and grants nothing in the bucket.
 - Each session may hold at most 50 live preview grants and create at most 50
   share or upload links; one client cannot fill the process-wide tables. The
   process-wide limits remain.
+- Opening new sessions is rate limited per server process
+  (`GALIOT_SESSION_RATE_LIMIT`, default 50 per minute, `0` turns it off). Over
+  the limit the server answers 429 with `Retry-After`. The count is per
+  process, so with several replicas the ceiling is their number times the limit.
 - `GALIOT_PUBLIC_ORIGINS` without a gate is accepted only with explicit open
   mode (`GALIOT_GATE_OPEN=1`), which states that the reverse proxy
   authenticates every request. Otherwise the server refuses to start.

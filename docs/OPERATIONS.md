@@ -111,6 +111,7 @@ browser vault; server sessions are memory-only.
 | `GALIOT_S3_CONDITIONS` | JSON map of private gateway bucket URLs to verified conditional operations. See below. |
 | `GALIOT_REDIS_URL` | Optional `redis://`, `rediss://`, `valkey://` or `valkeys://` URL (Redis or Valkey 6.2+, one instance). Stores through-server share and upload links so every replica serves them and they survive restarts. Redis holds sealed records only, never S3 credentials. Unset keeps links in this process's memory. Needs `GALIOT_LINK_KEY`. A malformed value refuses startup; an unreachable Redis does not, and only links answer 503. |
 | `GALIOT_LINK_KEY` | Required with `GALIOT_REDIS_URL`: a secret of at least 32 characters (`openssl rand -base64 32`), the same on every replica, never stored in Redis. It is mixed into every link record, so the Redis contents alone neither open a link nor create one that Galiot serves. Changing it ends every live link. Without Redis, each process makes its own. |
+| `GALIOT_SESSION_RATE_LIMIT` | New S3 sessions this server process opens per minute, as a token bucket (a burst of this many, then a steady refill). Default `50`. `0` turns the limit off. Over the limit, opening a session answers 429 with `Retry-After`. Any other value refuses startup. The count is per process, so with N replicas the cluster-wide ceiling is N times this. The chart sets it from `rateLimit.sessionsPerMinute`. |
 
 A non-loopback bind refuses to start without a gate. On loopback no gate is
 needed for direct local connections. A request that carries `Forwarded`,

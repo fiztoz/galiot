@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { handleAppRequest } from './api';
 import { LinkStore, MemoryLinkBackend, RedisLinkBackend } from './links';
 import { FakeRedis } from './redis.fixture';
+import { SessionRateLimiter } from './rateLimit';
 import { SessionStore } from './sessions';
 import { publicOrigins } from './proxy';
 import {
@@ -105,6 +106,26 @@ describe('browser control and share boundaries', () => {
     expect((await submit({ forwarded: 'for=198.51.100.7' })).status).toBe(403);
     expect((await submit({ 'x-forwarded-host': 'galiot.example.com' })).status).toBe(403);
     expect((await submit({ 'x-real-ip': '198.51.100.7' })).status).toBe(403);
+  });
+
+  test('new sessions open at a limited rate when a limiter is configured', async () => {
+    let now = 0;
+    const sessionRateLimiter = new SessionRateLimiter(2, () => now);
+    const limited = { expectedToken: GATE, sessions: new SessionStore(), lookup: LOOKUP, sessionRateLimiter };
+    expect((await open(limited)).status).toBe(200);
+    expect((await open(limited)).status).toBe(200);
+    const refused = await open(limited);
+    expect(refused.status).toBe(429);
+    expect(Number(refused.headers.get('retry-after'))).toBeGreaterThan(0);
+    expect(refused.headers.get('cache-control')).toBe('no-store');
+    const body = await refused.json() as { ok: boolean; reason: string; error: string };
+    expect(body.reason).toBe('capacity');
+    expect(body.error).toContain('Too many new sessions');
+    now += 30_000;
+    expect((await open(limited)).status).toBe(200);
+
+    const unlimited = { expectedToken: GATE, sessions: new SessionStore(), lookup: LOOKUP };
+    for (let index = 0; index < 10; index++) expect((await open(unlimited)).status).toBe(200);
   });
 
   test('one session cannot create more than its allowance of share links', async () => {

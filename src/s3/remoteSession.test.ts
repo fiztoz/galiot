@@ -74,3 +74,13 @@ test('aborting an upload S3 has already forgotten counts as aborted', async () =
   stub(() => Response.json({ ok: false, status: 403, code: 'AccessDenied', error: 'denied' }));
   await expect(new RemoteS3('live', undefined).abortMultipart('a.bin', 'u1')).rejects.toThrow(/AccessDenied/);
 });
+
+test('a rate-limited session open reads as a capacity answer with the server message', async () => {
+  stub(() => Response.json(
+    { ok: false, reason: 'capacity', error: 'Too many new sessions on this server right now. Try again in a minute.' },
+    { status: 429, headers: { 'retry-after': '30' } },
+  ));
+  const failure = await openServerSession(profile, fixtureKeys, undefined).catch((error: unknown) => error);
+  expect(failure).toBeInstanceOf(ServerCapacityError);
+  expect((failure as Error).message).toBe('Too many new sessions on this server right now. Try again in a minute.');
+});

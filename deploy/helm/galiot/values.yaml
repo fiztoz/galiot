@@ -309,6 +309,12 @@ resources:
     # proxy many concurrent large objects.
     memory: 512Mi
 
+# How fast this server opens new S3 sessions (GALIOT_SESSION_RATE_LIMIT).
+rateLimit:
+  # -- New sessions per minute, per pod. With N replicas the cluster-wide
+  # ceiling is N times this. 0 turns the limit off. Must be a whole number.
+  sessionsPerMinute: 50
+
 # -- Extra environment variables as {name, value} or {name, valueFrom}.
 # In open mode, GALIOT_PUBLIC_ORIGINS here replaces the origins inferred
 # from ingress.hosts and ingress.tls. Include every public origin you use.

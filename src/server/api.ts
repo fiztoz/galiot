@@ -21,6 +21,7 @@ import {
   S3_PROXY_TOKEN_HEADER,
   SERVER_MAX_REQUEST_BODY_BYTES,
 } from './protocol.ts';
+import { SessionRateLimiter } from './rateLimit.ts';
 import { SessionStore, SessionStoreCapacityError, type SessionView } from './sessions.ts';
 import {
   BlockedProxyTargetError,
@@ -54,6 +55,8 @@ export interface AppApiOptions {
   targetPolicy?: ProxyTargetPolicy;
   forward?: typeof forwardRequest;
   sessions?: SessionStore;
+  /** Limits how fast new sessions open. Unset means no limit. */
+  sessionRateLimiter?: SessionRateLimiter;
   /** Share and upload links. Memory by default; Redis to share them across replicas. */
   links?: LinkStore;
 }
@@ -1134,6 +1137,12 @@ export async function handleAppRequest(request: Request, options: AppApiOptions)
       const built = sessionMaterial(await readJson(request), policyOf(options));
       if (!built.ok) return json({ ok: false, error: built.detail, reason: 'bad-target' }, 400);
       await resolveProxyAddresses(new URL(built.material.endpoint), options.lookup, policyOf(options));
+      const taken = options.sessionRateLimiter?.take();
+      if (taken && !taken.ok) {
+        const refused = json({ ok: false, error: 'Too many new sessions on this server right now. Try again in a minute.', reason: 'capacity' }, 429);
+        refused.headers.set('retry-after', String(taken.retryAfterSeconds));
+        return refused;
+      }
       const id = sessions.create(built.material);
       return json({ ok: true, result: { sessionId: id } }, 200);
     }
