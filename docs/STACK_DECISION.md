@@ -1758,5 +1758,28 @@ Verified: the first `live` run on the pull request passed.
 
 ---
 
+## 45. Re-verification — AWS S3 copy and write conditions (2026-12-05)
+
+Single-file copies on standard AWS endpoints rely only on `If-None-Match: *`
+on CopyObject; folders also get a HEAD preflight. `supportsCondition` in
+`src/s3/client.ts` assumes every condition, including `copy-create`, is
+enforced on standard AWS hostnames, but that had only been measured on MinIO.
+Issue #31 step 6 closed the gap:
+
+- **Run.** `bun run test:minio-server` against the standard regional AWS S3
+  endpoint in us-east-1, with temporary credentials and a disposable bucket
+  (public access blocked) created for the run and deleted afterwards.
+- **Result.** 40/40 checks passed. The provider enforced stale ETags for
+  `put`, `copy`, `part` and `delete`, and destination create conditions
+  for `copyCreate` and `multipartCreate`.
+- **Consequence.** The AWS default in `supportsCondition` is correct. A
+  single-file copy can rely on `If-None-Match: *` without a HEAD preflight. No
+  code change.
+- **Contrast.** Zenko CloudServer, used in CI (§44), reports `copyCreate` and
+  `multipartCreate` as `false`, so a provider-specific default is still needed
+  for gateways that do not enforce them.
+
+---
+
 *End of stack decision. Update this file when spikes close; do not edit the
 original spec docs retroactively - link corrections from here instead.*
