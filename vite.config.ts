@@ -5,6 +5,19 @@ import { s3ProxyPlugin } from "./src/server/vite.ts";
 
 import { buildMarkerPlugin } from "./scripts/buildMarker.ts";
 
+// `pglite-legacy` is PGlite 0.5.17 (PostgreSQL 18), kept only to read a
+// database written before the PGlite 0.6 upgrade. It is reached through a
+// dynamic import alone, so it stays in its own chunk and never loads with the
+// main or worker entry.
+function legacyChunk(id: string): string | undefined {
+  return id.includes("/node_modules/pglite-legacy/") ? "pglite-legacy" : undefined;
+}
+
+function manualChunks(id: string): string | undefined {
+  if (id.includes("@electric-sql/pglite")) return "pglite";
+  return legacyChunk(id);
+}
+
 export default defineConfig({
   plugins: [react(), tailwindcss(), s3ProxyPlugin(), buildMarkerPlugin()],
   resolve: {
@@ -22,19 +35,21 @@ export default defineConfig({
     sourcemap: process.env.GALIOT_SOURCEMAPS === "1",
     rollupOptions: {
       output: {
-        manualChunks(id: string) {
-          if (id.includes("@electric-sql/pglite")) {
-            return "pglite";
-          }
-          return undefined;
-        },
+        manualChunks,
       },
     },
   },
   worker: {
     format: "es",
+    rollupOptions: {
+      output: {
+        // Only the legacy reader is split here; the current engine stays in
+        // the worker entry as before.
+        manualChunks: legacyChunk,
+      },
+    },
   },
   optimizeDeps: {
-    exclude: ["@electric-sql/pglite"],
+    exclude: ["@electric-sql/pglite", "pglite-legacy"],
   },
 });
