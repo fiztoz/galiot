@@ -197,3 +197,24 @@ describe('searchKeys paging guards', () => {
     expect(dispatches).toBeLessThanOrEqual(5);
   });
 });
+
+describe('large malformed XML bodies', () => {
+  test('an 8 MiB listing of unclosed elements settles quickly', async () => {
+    const body = '<Contents>'.repeat(Math.ceil((8 * 1024 * 1024) / '<Contents>'.length));
+    const client = new S3Client({
+      endpoint: 'https://s3.example.com',
+      bucket: 'archive',
+      region: 'us-east-1',
+      pathStyle: true,
+      accessKeyId: 'AKIA',
+      secretAccessKey: 'secret',
+      dispatch: async () => new Response(body, { status: 200 }),
+    });
+    const started = performance.now();
+    await client.listObjects().then(
+      () => undefined,
+      () => undefined,
+    );
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
+});
