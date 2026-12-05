@@ -1829,3 +1829,158 @@ describe('custom headers on session creation', () => {
     expect(response.status).toBe(200);
   });
 });
+
+describe('call operations pinned before the api.ts split', () => {
+  async function callSession(responses: ScriptedResponse[]) {
+    const { calls, forward } = scripted(responses);
+    const options = { expectedToken: GATE, sessions: new SessionStore(), lookup: LOOKUP, forward };
+    const { result: { sessionId } } = await (await open(options)).json() as { result: { sessionId: string } };
+    return { calls, options, sessionId };
+  }
+  const call = (
+    context: { options: Parameters<typeof handleAppRequest>[1]; sessionId: string },
+    body: Record<string, unknown>,
+  ) => handleAppRequest(callRequest(context.sessionId, body), context.options);
+
+  test('an unknown operation is a 400 and reaches no upstream', async () => {
+    const context = await callSession([]);
+    const response = await call(context, { op: 'frobnicate' });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ ok: false, error: 'Unknown S3 operation.' });
+    expect((await call(context, {})).status).toBe(400);
+    expect(context.calls).toHaveLength(0);
+  });
+
+  test('delete sends one batched DeleteObjects request and reports the confirmed keys', async () => {
+    const context = await callSession([{
+      body: '<DeleteResult><Deleted><Key>a.txt</Key></Deleted><Error><Key>b.txt</Key><Code>AccessDenied</Code><Message>no</Message></Error></DeleteResult>',
+    }]);
+    const response = await call(context, { op: 'delete', keys: ['a.txt', 'b.txt'] });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      ok: true,
+      result: { deleted: ['a.txt'], errors: [{ key: 'b.txt', code: 'AccessDenied', message: 'no' }] },
+    });
+    expect(context.calls).toHaveLength(1);
+    expect(context.calls[0]?.method).toBe('POST');
+    expect(context.calls[0]?.url).toContain('delete=');
+  });
+
+  test('delete refuses an entry that is not a valid key before any S3 call', async () => {
+    const context = await callSession([]);
+    for (const keys of [[''], [7], 'a.txt', ['x'.repeat(1025)]]) {
+      const response = await call(context, { op: 'delete', keys });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({ ok: false, error: 'Every delete entry must be a valid object key.' });
+    }
+    expect(context.calls).toHaveLength(0);
+  });
+
+  test('createMultipart returns the upload id and sends the content type', async () => {
+    const context = await callSession([{
+      body: '<InitiateMultipartUploadResult><Bucket>archive</Bucket><Key>big.bin</Key><UploadId>upload-9</UploadId></InitiateMultipartUploadResult>',
+    }]);
+    const response = await call(context, { op: 'createMultipart', key: 'big.bin', contentType: 'application/zip' });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true, result: { uploadId: 'upload-9' } });
+    expect(context.calls[0]?.method).toBe('POST');
+    expect(context.calls[0]?.url).toContain('/archive/big.bin?uploads=');
+    expect(context.calls[0]?.headers['content-type']).toBe('application/zip');
+  });
+
+  test('createMultipart refuses a missing or unsafe key before any S3 call', async () => {
+    const context = await callSession([]);
+    expect((await call(context, { op: 'createMultipart' })).status).toBe(400);
+    expect((await call(context, { op: 'createMultipart', key: 'a/../b' })).status).toBe(400);
+    expect(context.calls).toHaveLength(0);
+  });
+
+  test('deleteVersion deletes exactly the named version', async () => {
+    const context = await callSession([{ status: 204 }]);
+    const response = await call(context, { op: 'deleteVersion', key: 'a.txt', versionId: 'v2' });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true, result: { deleted: true } });
+    expect(context.calls[0]?.method).toBe('DELETE');
+    expect(context.calls[0]?.url).toBe('https://s3.example.com/archive/a.txt?versionId=v2');
+  });
+
+  test('deleteVersion without a version id is a 400, never a delete marker', async () => {
+    const context = await callSession([]);
+    const response = await call(context, { op: 'deleteVersion', key: 'a.txt' });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ ok: false, error: 'versionId is required.' });
+    expect(context.calls).toHaveLength(0);
+  });
+
+  test('presignGet signs a URL locally, clamps the expiry and makes no upstream call', async () => {
+    const context = await callSession([]);
+    const response = await call(context, { op: 'presignGet', key: 'dir/file name.txt', expiresIn: 99_999_999 });
+    expect(response.status).toBe(200);
+    const { result: { url } } = await response.json() as { result: { url: string } };
+    const signed = new URL(url);
+    expect(signed.origin).toBe('https://s3.example.com');
+    expect(signed.pathname).toBe('/archive/dir/file%20name.txt');
+    expect(signed.searchParams.get('X-Amz-Expires')).toBe(String(7 * 24 * 3600));
+    expect(signed.searchParams.get('X-Amz-Signature')).toMatch(/^[0-9a-f]{64}$/);
+    expect(signed.searchParams.get('X-Amz-Credential')).toStartWith('AKIA/');
+    expect(context.calls).toHaveLength(0);
+    expect((await call(context, { op: 'presignGet', key: 'a/./b' })).status).toBe(400);
+  });
+
+  test('presignPut signs the content type and floors the expiry at one second', async () => {
+    const context = await callSession([]);
+    const response = await call(context, { op: 'presignPut', key: 'up.bin', contentType: 'image/png', expiresIn: 0 });
+    expect(response.status).toBe(200);
+    const { result: { url } } = await response.json() as { result: { url: string } };
+    const signed = new URL(url);
+    expect(signed.pathname).toBe('/archive/up.bin');
+    expect(signed.searchParams.get('X-Amz-Expires')).toBe('1');
+    expect(signed.searchParams.get('X-Amz-SignedHeaders')).toContain('content-type');
+    expect(signed.searchParams.get('X-Amz-Signature')).toMatch(/^[0-9a-f]{64}$/);
+    expect((await call(context, { op: 'presignPut', key: 'up.bin', contentType: 7 })).status).toBe(400);
+    expect(context.calls).toHaveLength(0);
+  });
+
+  test('media mints a session-bound preview URL that streams the object and mediaRevoke ends it', async () => {
+    const context = await callSession([{ body: 'preview bytes', headers: { 'content-type': 'text/plain' } }]);
+    const minted = await call(context, { op: 'media', key: 'notes.txt' });
+    expect(minted.status).toBe(200);
+    const { result: { url } } = await minted.json() as { result: { url: string } };
+    expect(url).toMatch(/^\/api\/s3\/media\/[A-Za-z0-9_-]{32,128}$/);
+    const token = url.slice('/api/s3/media/'.length);
+    const read = await handleAppRequest(new Request(`http://127.0.0.1${url}`), context.options);
+    expect(read.status).toBe(200);
+    expect(await read.text()).toBe('preview bytes');
+    expect(context.calls[0]?.url).toBe('https://s3.example.com/archive/notes.txt');
+
+    const revoked = await call(context, { op: 'mediaRevoke', token });
+    expect(await revoked.json()).toEqual({ ok: true, result: { revoked: true } });
+    const gone = await handleAppRequest(new Request(`http://127.0.0.1${url}`), context.options);
+    expect(gone.status).toBe(404);
+    expect(context.calls).toHaveLength(1);
+    const again = await call(context, { op: 'mediaRevoke', token });
+    expect(await again.json()).toEqual({ ok: true, result: { revoked: false } });
+  });
+
+  test('media pins the requested version and refuses an unsafe key', async () => {
+    const context = await callSession([{ body: 'old' }]);
+    const minted = await call(context, { op: 'media', key: 'notes.txt', versionId: 'v1' });
+    const { result: { url } } = await minted.json() as { result: { url: string } };
+    expect((await handleAppRequest(new Request(`http://127.0.0.1${url}`), context.options)).status).toBe(200);
+    expect(context.calls[0]?.url).toBe('https://s3.example.com/archive/notes.txt?versionId=v1');
+    expect((await call(context, { op: 'media', key: 'a/../b' })).status).toBe(400);
+  });
+
+  test('mediaRevoke needs a token, and a preview token from another session is not revoked', async () => {
+    const context = await callSession([]);
+    const missing = await call(context, { op: 'mediaRevoke' });
+    expect(missing.status).toBe(400);
+    expect(await missing.json()).toEqual({ ok: false, error: 'token is required.' });
+    const other = await open(context.options);
+    const { result: { sessionId: otherId } } = await other.json() as { result: { sessionId: string } };
+    const token = context.options.sessions.mintMedia(otherId, 'theirs.txt')!;
+    const refused = await call(context, { op: 'mediaRevoke', token });
+    expect(await refused.json()).toEqual({ ok: true, result: { revoked: false } });
+    expect(context.options.sessions.useMedia(token)).not.toBeNull();
+  });
+});
