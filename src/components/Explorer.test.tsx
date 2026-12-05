@@ -681,3 +681,244 @@ test('a burst of more than 20 uploads into a paged folder falls back to one refr
     }
   });
 });
+
+// Characterization tests for the selection, paging and bulk-action seams of FolderWorkspace.
+type Fixture = Parameters<Parameters<typeof withExplorer>[0]>[0];
+
+const selectAll = (container: HTMLElement) =>
+  act(async () => container.querySelector<HTMLInputElement>('input[aria-label="Select all objects in view"]')!.click());
+
+test('a search drops the selection and narrows the rows', async () => {
+  await withExplorer(async ({ profile, render, until, container }) => {
+    vaultService.call = (async (op: string) => {
+      if (op === 's3.list') return classedPage();
+      throw new Error(`Unexpected operation: ${op}`);
+    }) as typeof vaultService.call;
+    await render(profile);
+    await until(() => container.textContent!.includes('3 loaded items'));
+    await selectAll(container);
+    expect(container.textContent).toContain('3 selected');
+
+    const input = container.querySelector<HTMLInputElement>('input[placeholder="Search objects…"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!.call(input, 'b.txt');
+      input.dispatchEvent(new window.Event('input', { bubbles: true }) as unknown as Event);
+    });
+    await until(() => container.textContent!.includes('1 cached result'));
+    expect(container.textContent).not.toContain('selected');
+  });
+});
+
+test('Load more appends the next page and a manual refresh restarts at the first page', async () => {
+  await withExplorer(async ({ profile, render, until, container, button }) => {
+    const lists: (string | undefined)[] = [];
+    vaultService.call = (async (op: string, args: { continuationToken?: string }) => {
+      expect(op).toBe('s3.list');
+      lists.push(args.continuationToken);
+      return args.continuationToken ? page(undefined, 'second.txt') : page('next', 'first.txt');
+    }) as typeof vaultService.call;
+    await render(profile);
+    await until(() => button('Load more objects')?.disabled === false);
+    await act(async () => button('Load more objects')!.click());
+    await until(() => container.textContent!.includes('2 loaded items'));
+    expect(lists).toEqual([undefined, 'next']);
+    expect(button('Load more objects')).toBeUndefined();
+
+    await selectAll(container);
+    expect(container.textContent).toContain('2 selected');
+    await until(() => button('Refresh listing')?.disabled === false);
+    await act(async () => button('Refresh listing')!.click());
+    await until(() => lists.length === 3 && container.textContent!.includes('1 loaded item') && !!button('Load more objects'));
+    expect(lists).toEqual([undefined, 'next', undefined]);
+    expect(container.textContent).not.toContain('selected');
+  });
+});
+
+test('a lasso selects the rows it spans and a ctrl lasso adds to the selection', async () => {
+  await withExplorer(async ({ profile, render, until, container }) => {
+    vaultService.call = (async (op: string) => {
+      if (op === 's3.list') return classedPage();
+      throw new Error(`Unexpected operation: ${op}`);
+    }) as typeof vaultService.call;
+    await render(profile);
+    await until(() => container.textContent!.includes('3 loaded items'));
+
+    // happy-dom reports a zero rect and no scroll offset, so clientY is the offset in the list.
+    // Comfortable rows are 36px tall: 0-35 a.txt, 36-71 b.txt, 72-107 c.txt.
+    const scroller = container.querySelector('[role="grid"]')!.parentElement!;
+    const lasso = async (from: number, to: number, ctrlKey = false) => {
+      const fire = (type: string, clientY: number) => act(async () => {
+        scroller.dispatchEvent(new window.MouseEvent(type, { bubbles: true, button: 0, clientX: 10, clientY, ctrlKey }) as unknown as Event);
+      });
+      await fire('mousedown', from);
+      await fire('mousemove', (from + to) / 2);
+      await fire('mouseup', to);
+    };
+    await lasso(37, 50);
+    await until(() => container.textContent!.includes('1 selected · 200 B'));
+    await lasso(80, 90, true);
+    await until(() => container.textContent!.includes('2 selected · 500 B'));
+    await lasso(0, 200);
+    await until(() => container.textContent!.includes('3 selected · 600 B'));
+  });
+});
+
+test('arrow keys move the selection and shift extends it from the anchor', async () => {
+  await withExplorer(async ({ profile, render, until, container }) => {
+    vaultService.call = (async (op: string) => {
+      if (op === 's3.list') return classedPage();
+      throw new Error(`Unexpected operation: ${op}`);
+    }) as typeof vaultService.call;
+    await render(profile);
+    await until(() => container.textContent!.includes('3 loaded items'));
+    const press = (key: string, shiftKey = false) => act(async () => {
+      window.dispatchEvent(new window.KeyboardEvent('keydown', { key, shiftKey, bubbles: true }) as unknown as Event);
+    });
+    await press('ArrowDown');
+    expect(container.textContent).toContain('1 selected · 100 B');
+    await press('ArrowDown');
+    expect(container.textContent).toContain('1 selected · 200 B');
+    await press('ArrowDown', true);
+    expect(container.textContent).toContain('2 selected · 500 B');
+    await press('ArrowUp', true);
+    expect(container.textContent).toContain('1 selected · 200 B');
+    await press('ArrowUp');
+    expect(container.textContent).toContain('1 selected · 100 B');
+  });
+});
+
+test('a bulk download queues every file under a selected folder with its relative name', async () => {
+  await withExplorer(async ({ profile, render, until, container, button }) => {
+    const trees: string[] = [];
+    vaultService.call = (async (op: string, args: { prefix?: string }) => {
+      if (op === 's3.list') {
+        return { objects: [{ key: 'a.txt', size: 100, lastModified: '2025-01-01', eTag: '', storageClass: null }],
+          prefixes: ['docs/'], isTruncated: false } satisfies ListObjectsResult;
+      }
+      if (op === 's3.listTree') {
+        trees.push(args.prefix!);
+        return { objects: [
+          { key: 'docs/x.txt', size: 5, storageClass: 'STANDARD' },
+          { key: 'docs/deep/y.txt', size: 7, storageClass: 'GLACIER' },
+          { key: 'docs/empty/', size: 0, storageClass: null },
+        ] };
+      }
+      throw new Error(`Unexpected operation: ${op}`);
+    }) as typeof vaultService.call;
+    const batches: { key: string; localPath?: string | null }[][] = [];
+    const spy = spyOn(transferManager, 'enqueueDownloads').mockImplementation(async (_profile, items) => {
+      batches.push(items.map(item => ({ key: item.key, localPath: item.localPath })));
+      return { queued: items.map(() => crypto.randomUUID()), failed: [] };
+    });
+    try {
+      await render(profile);
+      await until(() => container.textContent!.includes('2 loaded items'));
+      await selectAll(container);
+      await act(async () => button('Download')!.click());
+      await until(() => container.textContent!.includes('Queued 3 downloads'));
+      expect(trees).toEqual(['docs/']);
+      expect(batches).toHaveLength(1);
+      expect([...batches[0]!].sort((a, b) => a.key.localeCompare(b.key))).toEqual([
+        { key: 'a.txt', localPath: 'a.txt' },
+        { key: 'docs/deep/y.txt', localPath: 'docs/deep/y.txt' },
+        { key: 'docs/x.txt', localPath: 'docs/x.txt' },
+      ]);
+      expect(container.textContent).toContain('1 archived object included');
+    } finally { spy.mockRestore(); }
+  });
+});
+
+async function startDelete({ render, profile, until, container, button }: Fixture,
+  respond: () => Promise<{ deleted: string[]; errors: { key: string; code: string; message: string }[] }>) {
+  let deleting = false;
+  vaultService.call = (async (op: string) => {
+    if (op === 's3.list') return classedPage();
+    if (op === 's3.delete') { deleting = true; return respond(); }
+    throw new Error(`Unexpected operation: ${op}`);
+  }) as typeof vaultService.call;
+  await render(profile);
+  await until(() => container.textContent!.includes('3 loaded items'));
+  await selectAll(container);
+  await act(async () => button('Delete…')!.click());
+  await until(() => button('Delete 3 objects')?.disabled === false);
+  await act(async () => button('Delete 3 objects')!.click());
+  await until(() => deleting);
+}
+
+test('a delete reports each key that failed and clears the selection', async () => {
+  await withExplorer(async fixture => {
+    const { until, container } = fixture;
+    await startDelete(fixture, async () => ({ deleted: ['a.txt', 'c.txt'],
+      errors: [{ key: 'b.txt', code: 'AccessDenied', message: 'Access Denied' }] }));
+    await until(() => container.textContent!.includes('Some keys failed to delete: b.txt (Access Denied)'));
+    // A live view shows the failure in its own error banner, not the outer one.
+    expect(container.textContent).toContain('Requests go through your Galiot server');
+    await until(() => container.textContent!.includes('1 loaded item'));
+    expect(container.textContent).not.toContain('selected');
+    expect(container.querySelector('[role="alertdialog"]')).toBeNull();
+  });
+});
+
+test('a delete that finishes after navigating away is reported in the outer banner', async () => {
+  await withExplorer(async fixture => {
+    const { render, profile, until, container } = fixture;
+    const gate = Promise.withResolvers<void>();
+    await startDelete(fixture, async () => {
+      await gate.promise;
+      return { deleted: ['a.txt', 'b.txt', 'c.txt'], errors: [] };
+    });
+    try {
+      await render(profile, 'sub/');
+      await until(() => container.textContent!.includes('3 loaded items'));
+      expect(container.textContent).not.toContain('Deleted');
+      gate.resolve();
+      await until(() => container.textContent!.includes('Deleted 3 object(s).'));
+    } finally { gate.resolve(); }
+  });
+});
+
+test('Copy URI copies every selected key and reports an unavailable clipboard', async () => {
+  await withExplorer(async ({ profile, render, until, container, button }) => {
+    vaultService.call = (async (op: string) => {
+      if (op === 's3.list') return classedPage();
+      throw new Error(`Unexpected operation: ${op}`);
+    }) as typeof vaultService.call;
+    const copied: string[] = [];
+    let blocked = false;
+    Object.defineProperty(window.navigator, 'clipboard', { configurable: true, value: {
+      writeText: async (text: string) => { if (blocked) throw new Error('denied'); copied.push(text); },
+    } });
+    await render(profile);
+    await until(() => container.textContent!.includes('3 loaded items'));
+    await selectAll(container);
+    await act(async () => button('Copy URI')!.click());
+    await until(() => container.textContent!.includes('Copied 3 S3 URIs.'));
+    expect(copied).toEqual(['s3://archive/a.txt\ns3://archive/b.txt\ns3://archive/c.txt']);
+
+    blocked = true;
+    await act(async () => button('Copy URI')!.click());
+    await until(() => container.textContent!.includes('Clipboard unavailable in this context.'));
+  });
+});
+
+test('Exact size walks the selected folder and reports the scan', async () => {
+  await withExplorer(async ({ profile, render, until, container, button }) => {
+    const roots: string[] = [];
+    vaultService.call = (async (op: string, args: { rootKey?: string }) => {
+      if (op === 's3.list') return { objects: [], prefixes: ['docs/'], isTruncated: false } satisfies ListObjectsResult;
+      if (op === 's3.folderStats') {
+        roots.push(args.rootKey!);
+        return { directories: ['docs/sub/'], truncated: false, entryCount: 2,
+          files: [{ key: 'docs/a.bin', size: 2048, lastModified: '2025-01-01T00:00:00.000Z', eTag: '"e"', storageClass: null }] };
+      }
+      throw new Error(`Unexpected operation: ${op}`);
+    }) as typeof vaultService.call;
+    await render(profile);
+    await until(() => container.textContent!.includes('1 loaded item'));
+    await selectAll(container);
+    await until(() => !!button('Exact size'));
+    await act(async () => button('Exact size')!.click());
+    await until(() => container.textContent!.includes('Scanned 2 entries — exact subtree size computed.'));
+    expect(roots).toEqual(['docs/']);
+  });
+});
