@@ -883,7 +883,7 @@ describe('server-side file operations', () => {
     const put = () => handleAppRequest(new Request('http://localhost' + url, {
       method: 'PUT', headers: { 'content-length': '0' },
     }), options);
-    expect((await put()).status).toBe(503);
+    expect((await put()).status).toBe(502);
     expect((await put()).status).toBe(404);
     expect(calls).toHaveLength(1);
   });
@@ -1152,6 +1152,120 @@ describe('share link failures', () => {
     } finally {
       console.error = original;
     }
+  });
+
+  const ERROR_XML = (code: string) =>
+    `<?xml version="1.0"?><Error><Code>${code}</Code><BucketName>archive</BucketName><AWSAccessKeyId>AKIAEXAMPLE</AWSAccessKeyId><RequestId>r1</RequestId></Error>`;
+
+  async function readLink(responses: ScriptedResponse[]) {
+    const { forward } = scripted(responses);
+    const options = { expectedToken: GATE, sessions: new SessionStore(), lookup: LOOKUP, forward };
+    const { result: { sessionId } } = await (await open(options)).json() as { result: { sessionId: string } };
+    const shared = await handleAppRequest(callRequest(sessionId, { op: 'share', key: 'report.pdf', expiresIn: 3600 }), options);
+    const { url } = ((await shared.json()) as { result: { url: string } }).result;
+    return { options, url, sessionId };
+  }
+
+  async function quietly<T>(run: () => Promise<T>): Promise<T> {
+    const original = console.error;
+    console.error = () => {};
+    try {
+      return await run();
+    } finally {
+      console.error = original;
+    }
+  }
+
+  test('a read link answers an S3 error with a fixed message, not the S3 body', async () => {
+    const cases: [number, string, number][] = [
+      [404, 'NoSuchKey', 404],
+      [403, 'SignatureDoesNotMatch', 403],
+      [503, 'SlowDown', 502],
+    ];
+    for (const [upstreamStatus, code, expected] of cases) {
+      const { options, url } = await readLink([{ status: upstreamStatus, body: ERROR_XML(code), headers: { 'content-type': 'application/xml' } }]);
+      const response = await quietly(() => handleAppRequest(new Request(`http://127.0.0.1${url}`), options));
+      expect(response.status).toBe(expected);
+      expect(response.headers.get('content-type')).toBe('application/json');
+      expect(response.headers.get('content-disposition')).toBeNull();
+      const text = await response.text();
+      for (const forbidden of ['archive', 'AWSAccessKeyId', 'AKIAEXAMPLE', '<Error>', code]) expect(text).not.toContain(forbidden);
+      expect(JSON.parse(text)).toMatchObject({ ok: false });
+    }
+  });
+
+  test('a read link HEAD answers a refusal with a status and no body', async () => {
+    const { options, url } = await readLink([{ status: 404, body: ERROR_XML('NoSuchKey') }]);
+    const response = await quietly(() => handleAppRequest(new Request(`http://127.0.0.1${url}`, { method: 'HEAD' }), options));
+    expect(response.status).toBe(404);
+    expect(await response.text()).toBe('');
+  });
+
+  test('read links still relay partial content and not-modified answers', async () => {
+    const partial = await readLink([{ status: 206, body: 'ab', headers: { 'content-range': 'bytes 0-1/10' } }]);
+    const ranged = await handleAppRequest(new Request(`http://127.0.0.1${partial.url}`, { headers: { range: 'bytes=0-1' } }), partial.options);
+    expect(ranged.status).toBe(206);
+    expect(ranged.headers.get('content-range')).toBe('bytes 0-1/10');
+    expect(await ranged.text()).toBe('ab');
+
+    const unchanged = await readLink([{ status: 304 }]);
+    const cached = await handleAppRequest(new Request(`http://127.0.0.1${unchanged.url}`), unchanged.options);
+    expect(cached.status).toBe(304);
+  });
+
+  test('an upload link answers an S3 refusal with a fixed message, not the S3 body', async () => {
+    const { forward } = scripted([{ status: 403, body: ERROR_XML('SignatureDoesNotMatch') }]);
+    const options = { expectedToken: GATE, sessions: new SessionStore(), lookup: LOOKUP, forward };
+    const { result: { sessionId } } = await (await open(options)).json() as { result: { sessionId: string } };
+    const granted = await handleAppRequest(callRequest(sessionId, { op: 'shareWrite', key: 'in.bin', expiresIn: 3600, maxBytes: 16 }), options);
+    const { url } = ((await granted.json()) as { result: { url: string } }).result;
+    const response = await quietly(() => handleAppRequest(new Request(`http://127.0.0.1${url}`, {
+      method: 'PUT', headers: { 'content-length': '5' }, body: 'hello',
+    }), options));
+    expect(response.status).toBe(403);
+    const text = await response.text();
+    for (const forbidden of ['archive', 'AWSAccessKeyId', '<Error>', 'SignatureDoesNotMatch']) expect(text).not.toContain(forbidden);
+  });
+
+  test('revoking a link stops a download that is already streaming', async () => {
+    const encoder = new TextEncoder();
+    const forward = async (): Promise<Response> => new Response(new ReadableStream<Uint8Array>({
+      start(controller) { controller.enqueue(encoder.encode('first')); },
+      // Never closes: only a revoke can end this transfer.
+    }), { status: 200 });
+    const options = { expectedToken: GATE, sessions: new SessionStore(), lookup: LOOKUP, forward };
+    const { result: { sessionId } } = await (await open(options)).json() as { result: { sessionId: string } };
+    const shared = await handleAppRequest(callRequest(sessionId, { op: 'share', key: 'big.bin', expiresIn: 3600 }), options);
+    const { url } = ((await shared.json()) as { result: { url: string } }).result;
+
+    const response = await handleAppRequest(new Request(`http://127.0.0.1${url}`), options);
+    expect(response.status).toBe(200);
+    const reader = response.body!.getReader();
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe('first');
+
+    const revoke = await handleAppRequest(new Request(`http://127.0.0.1${url}`, {
+      method: 'DELETE',
+      headers: { 'x-galiot-access-token': GATE },
+    }), options);
+    expect(revoke.status).toBe(200);
+
+    const outcome = await Promise.race([
+      reader.read().then(result => (result.done ? 'ended' : 'data'), () => 'rejected'),
+      new Promise<string>(resolve => setTimeout(() => resolve('hung'), 1000)),
+    ]);
+    expect(['ended', 'rejected']).toContain(outcome);
+  });
+
+  test('control answers are never sniffed or framed, and object answers cannot be framed', async () => {
+    const { options, url } = await readLink([{ body: 'bytes', headers: { 'content-type': 'application/pdf' } }]);
+    const control = await handleAppRequest(new Request('http://127.0.0.1/api/s3/media/missing-token-that-is-long-enough-0000', { method: 'POST' }), options);
+    expect(control.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(control.headers.get('content-security-policy')).toContain("frame-ancestors 'none'");
+
+    const object = await handleAppRequest(new Request(`http://127.0.0.1${url}`), options);
+    expect(object.status).toBe(200);
+    expect(object.headers.get('content-security-policy')).toContain("frame-ancestors 'none'");
+    expect(await object.text()).toBe('bytes');
   });
 
   test('an unreachable link store answers 503 without detail, and the app keeps working', async () => {

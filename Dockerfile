@@ -22,6 +22,7 @@ COPY --from=build /app/dist ./dist
 COPY --from=build /app/server.js ./scripts/server.js
 COPY LICENSE ./
 ENV GALIOT_HOST=0.0.0.0
+ENV NODE_ENV=production
 ENV GALIOT_PORT=8788
 EXPOSE 8788
 # The base image ships an unprivileged `bun` user (uid 1000, matching the chart).
