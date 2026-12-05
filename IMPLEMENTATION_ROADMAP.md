@@ -6,8 +6,10 @@
 > implementation detail, not a design constraint. See
 > [docs/STACK_DECISION.md](docs/STACK_DECISION.md) for the decision log. This
 > file is kept as the original spec; corrections live there.
+> A static file host cannot run Galiot: the "any static host or edge CDN" line
+> above is superseded by the 2026-11-17 correction below.
 >
-> **⚠️ Architecture correction (2026-11-17):** Galiot is self-hosted; the server
+> **⚠️ Architecture correction (2026-11-17, current):** Galiot is self-hosted; the server
 > signs and calls S3. Phases below describe the original client-only plan.
 > Current work and the forward backlog live in
 > [docs/STACK_DECISION.md](docs/STACK_DECISION.md) §22–30 and

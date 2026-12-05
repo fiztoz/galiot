@@ -21,7 +21,7 @@
 | Runner/PM | Bun ≥ 1.4.2 |
 | Styling | Tailwind CSS ^4.3 |
 | Editor | CodeMirror 6 (NOT Monaco) |
-| Database | PGlite ≥ 0.5.8 (Postgres 18.3 WASM), IDB VFS primary |
+| Database | PGlite ≥ 0.5.8 (Postgres 18.3 WASM), OPFS-AHP where PGlite supports it, IndexedDB VFS fallback |
 | S3 Signing | Vendored aws4fetch, used by the self-hosted server |
 | Vault | WebCrypto AES-GCM-256 + PBKDF2-600k |
 | Icons | Lucide React |
