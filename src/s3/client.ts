@@ -380,16 +380,16 @@ export class S3Client {
       ? AbortSignal.any([this.signal, callSignal])
       : this.signal ?? callSignal;
     signal?.throwIfAborted();
-    if (init?.method === 'PUT' && new Headers(init.headers).has('if-match') && !this.supportsCondition('put')) {
-      throw new S3RequestError('PutObject', 501, 'ConditionalWriteUnverified',
-        'Conditional writes have not been verified for this bucket.');
-    }
     let requestInit = Object.keys(this.customHeaders).length === 0
       ? init
       : {
           ...init,
           headers: withCustomHeaders(this.customHeaders, headersToRecord(init?.headers)),
         };
+    if (requestInit?.method === 'PUT' && new Headers(requestInit.headers).has('if-match') && !this.supportsCondition('put')) {
+      throw new S3RequestError('PutObject', 501, 'ConditionalWriteUnverified',
+        'Conditional writes have not been verified for this bucket.');
+    }
     if (signal && requestInit?.signal !== signal) requestInit = { ...requestInit, signal };
     if (this.dispatch) {
       if (requestInit?.body != null) {

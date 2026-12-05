@@ -8,7 +8,7 @@
  * signer), because the stored value is cleartext in the database and an older
  * row could contain anything.
  *
- * Three classes of header are refused:
+ * Four classes of header are refused:
  *
  *  1. Browser-forbidden names. `fetch` silently drops these, so accepting them
  *     would produce a setting that looks saved and does nothing — the worst
@@ -24,6 +24,13 @@
  *     the name keeps that mistake from being made silently; a gateway that
  *     genuinely authenticates by header needs the encrypted-store design instead.
  *
+ *  4. S3 headers that change what a request does to an object (permissions,
+ *     locks, redirects, copy semantics, preconditions, integrity values). They
+ *     would apply to every write on the connection, so each one is refused by
+ *     name. A smaller group (server-side encryption, storage class, tagging)
+ *     stays allowed because a bucket policy can require it; those are listed by
+ *     `storageAffectingHeaders` so an import can ask before keeping them.
+ *
  * Values are checked for CR/LF/NUL so a stored header cannot smuggle a second
  * header into the request.
  */
@@ -32,6 +39,8 @@ import { BRAND } from '../branding.ts';
 
 /** Hard caps, so a pasted blob cannot bloat the row or the request. */
 export const MAX_CUSTOM_HEADERS = 20;
+/** Sum of name and value UTF-8 bytes across one connection's headers. */
+export const MAX_CUSTOM_HEADER_BYTES = 16 * 1024;
 export const MAX_HEADER_NAME_LENGTH = 128;
 export const MAX_HEADER_VALUE_LENGTH = 8192;
 
@@ -99,6 +108,54 @@ const APP_OWNED = new Set(['range', 'content-type', 'content-md5', 'x-galiot-bri
 export const APP_OWNED_FOR_TEST = [...APP_OWNED].sort();
 
 /**
+ * S3 headers that change what a write or copy does, or that bypass checks
+ * Galiot makes itself. Exact names; prefixes follow.
+ */
+const S3_SEMANTIC = new Set([
+  'x-amz-acl', // changes object permissions on every write
+  'x-amz-website-redirect-location', // turns uploads into redirects
+  'x-amz-bypass-governance-retention', // bypasses object locks
+  'x-amz-metadata-directive', // changes copy semantics; Galiot sets copy headers itself
+  'x-amz-tagging-directive', // changes copy semantics; Galiot sets copy headers itself
+  'if-match', // Galiot owns preconditions (editor saves, overwrite protection)
+  'if-none-match', // Galiot owns preconditions
+  'if-modified-since', // Galiot owns preconditions
+  'if-unmodified-since', // Galiot owns preconditions
+  'x-amz-sdk-checksum-algorithm', // integrity values are per request
+  'x-amz-trailer', // integrity values are per request
+  'x-amz-decoded-content-length', // integrity values are per request
+  'x-amz-mfa', // a static MFA value is never valid and is credential-like
+  'content-encoding', // transfer and integrity paths assume identity encoding
+]);
+
+const S3_SEMANTIC_PREFIXES = [
+  'x-amz-grant-', // changes object permissions on every write
+  'x-amz-object-lock-', // locks objects against deletion
+  'x-amz-copy-source', // changes copy semantics; Galiot sets copy headers itself
+  'x-amz-checksum-', // integrity values are per request
+];
+
+/**
+ * Allowed, but they change how objects are stored, so an imported connection
+ * must not carry them in unnoticed. Request-payer and expected-bucket-owner
+ * are routing and safety settings rather than storage ones, so they are not
+ * part of this group.
+ */
+const STORAGE_AFFECTING = new Set([
+  'x-amz-server-side-encryption',
+  'x-amz-server-side-encryption-aws-kms-key-id',
+  'x-amz-server-side-encryption-context',
+  'x-amz-server-side-encryption-bucket-key-enabled',
+  'x-amz-storage-class',
+  'x-amz-tagging',
+]);
+
+/** Names in `headers` that change how objects are stored. */
+export function storageAffectingHeaders(headers: Record<string, string>): string[] {
+  return Object.keys(headers).filter((name) => STORAGE_AFFECTING.has(name.trim().toLowerCase()));
+}
+
+/**
  * Patterns that mean "this value is a secret". Written as an explicit list
  * rather than a word list so the boundary cases are visible and testable:
  * `x-api-key` and `x-auth-token` are refused, while `x-partition-key` and
@@ -121,6 +178,7 @@ export type HeaderRejection =
   | { kind: 'browser-forbidden' }
   | { kind: 'signing-input' }
   | { kind: 'app-owned' }
+  | { kind: 's3-semantic' }
   | { kind: 'credential-looking' }
   | { kind: 'invalid-name' }
   | { kind: 'invalid-value' }
@@ -144,6 +202,9 @@ export function rejectReason(name: string, value: string): HeaderRejection | nul
   }
   if (SIGNING_INPUTS.has(lower)) return { kind: 'signing-input' };
   if (APP_OWNED.has(lower)) return { kind: 'app-owned' };
+  if (S3_SEMANTIC.has(lower) || S3_SEMANTIC_PREFIXES.some((p) => lower.startsWith(p))) {
+    return { kind: 's3-semantic' };
+  }
 
   // `x-amz-meta-*` is user object metadata, stored on the object rather than
   // used to authenticate the request, so it is allowed through even when the
@@ -162,6 +223,8 @@ const REJECTION_TEXT: Record<HeaderRejection['kind'], string> = {
   'browser-forbidden': 'browsers refuse to send this header, so it would be saved and then silently ignored',
   'signing-input': `${BRAND.name} computes this header per request and signs it; overriding it breaks the SigV4 signature`,
   'app-owned': `${BRAND.name} sets this header itself (resumable ranges, upload content type, integrity checks)`,
+  's3-semantic':
+    `this S3 header changes how objects are stored or bypasses checks ${BRAND.name} makes, so it cannot be sent on every request`,
   'credential-looking':
     'custom headers are stored unencrypted, so a name like this would keep a secret in readable browser storage',
   'invalid-name': 'not a valid HTTP header name',
@@ -178,6 +241,13 @@ export function rejectText(rejection: HeaderRejection): string {
 export interface HeaderDraft {
   name: string;
   value: string;
+}
+
+const encoder = new TextEncoder();
+
+/** UTF-8 bytes of one header, name plus value. */
+function headerBytes(name: string, value: string): number {
+  return encoder.encode(name).length + encoder.encode(value).length;
 }
 
 export interface HeaderIssue {
@@ -250,6 +320,14 @@ export function normalizeCustomHeaders(
     });
   }
 
+  const totalBytes = pairs.reduce((sum, [name, value]) => sum + headerBytes(name, value), 0);
+  if (totalBytes > MAX_CUSTOM_HEADER_BYTES) {
+    issues.push({
+      name: '(too large)',
+      reason: `a connection's custom headers can total at most ${MAX_CUSTOM_HEADER_BYTES} bytes`,
+    });
+  }
+
   return issues.length === 0 ? { ok: true, headers } : { ok: false, issues };
 }
 
@@ -280,26 +358,56 @@ export function assertSafeCustomHeaders(
  * (a refused header is never sent) without the surprise.
  */
 export function parseStoredHeaders(raw: unknown): Record<string, string> {
+  return screenStoredHeaders(raw).headers;
+}
+
+/**
+ * `parseStoredHeaders`, plus what it left out and why, so a caller that can
+ * talk to the user (the connection dialog, backup restore) is able to say that
+ * a saved header is no longer sent.
+ *
+ * Entries are accepted until `MAX_CUSTOM_HEADERS` is reached or the next one
+ * would take the total past `MAX_CUSTOM_HEADER_BYTES`; the rest are not read.
+ * This is the lenient path for rows already on disk. The API boundary is strict.
+ */
+export function screenStoredHeaders(raw: unknown): { headers: Record<string, string>; dropped: HeaderIssue[] } {
+  const headers: Record<string, string> = {};
+  const dropped: HeaderIssue[] = [];
   let candidate: unknown = raw;
   if (typeof raw === 'string') {
     try {
       candidate = JSON.parse(raw);
     } catch {
-      return {};
+      return { headers, dropped };
     }
   }
-  if (candidate === null || candidate === undefined) return {};
-  if (typeof candidate !== 'object' || Array.isArray(candidate)) return {};
+  if (candidate === null || candidate === undefined) return { headers, dropped };
+  if (typeof candidate !== 'object' || Array.isArray(candidate)) return { headers, dropped };
 
-  const headers: Record<string, string> = {};
+  let accepted = 0;
+  let bytes = 0;
   for (const [name, value] of Object.entries(candidate as Record<string, unknown>)) {
     if (typeof value !== 'string') continue;
     const lower = name.trim().toLowerCase();
     const trimmed = value.trim();
-    if (rejectReason(lower, trimmed) !== null) continue;
+    const rejection = rejectReason(lower, trimmed);
+    if (rejection !== null) {
+      dropped.push({ name: lower || '(blank)', reason: rejectText(rejection) });
+      continue;
+    }
+    const size = headerBytes(lower, trimmed);
+    if (accepted >= MAX_CUSTOM_HEADERS || bytes + size > MAX_CUSTOM_HEADER_BYTES) {
+      dropped.push({
+        name: lower,
+        reason: `a connection can carry at most ${MAX_CUSTOM_HEADERS} custom headers totalling ${MAX_CUSTOM_HEADER_BYTES} bytes`,
+      });
+      break;
+    }
+    accepted += 1;
+    bytes += size;
     headers[lower] = trimmed;
   }
-  return headers;
+  return { headers, dropped };
 }
 
 /**

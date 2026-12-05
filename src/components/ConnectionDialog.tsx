@@ -9,6 +9,8 @@ import { CustomHeadersField } from './CustomHeadersField';
 import {
   normalizeCustomHeaders,
   parseStoredHeaders,
+  screenStoredHeaders,
+  storageAffectingHeaders,
   type HeaderDraft,
 } from '../s3/customHeaders';
 import { ServerCapacityError, type AdmissionFailureReason } from '../s3/admission';
@@ -83,6 +85,9 @@ export function ConnectionDialog({ db, open, onClose, editing, draft, onSaved }:
   const [diagnosis, setDiagnosis] = useState<DiagnosisState>({ status: 'idle' });
   const [saving, setSaving] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  // An imported share can carry headers that change how objects are stored.
+  // They are kept only when the user asks for them.
+  const [keepStorageHeaders, setKeepStorageHeaders] = useState(false);
   const [buckets, setBuckets] = useState<string[] | null>(null);
   const [bucketsBusy, setBucketsBusy] = useState(false);
   const [bucketsError, setBucketsError] = useState<string | null>(null);
@@ -93,6 +98,10 @@ export function ConnectionDialog({ db, open, onClose, editing, draft, onSaved }:
   // row objects on every live-query tick, and depending on those would wipe the
   // user's half-typed edits while they type.
   const editingId = editing?.id ?? null;
+  // Saved headers that a current rule no longer allows. They are not sent, and
+  // the dialog says so instead of showing the row without them.
+  const droppedHeaders = editing ? screenStoredHeaders(editing.custom_headers).dropped : [];
+  const importedStorageHeaders = !editing && draft ? storageAffectingHeaders(draft.headers) : [];
 
   useEffect(() => {
     if (!open) return;
@@ -129,6 +138,7 @@ export function ConnectionDialog({ db, open, onClose, editing, draft, onSaved }:
           : EMPTY_FORM,
     );
     setError(null);
+    setKeepStorageHeaders(false);
     setTest({ status: 'idle' });
     setDiagnosis({ status: 'idle' });
     setSaving(false);
@@ -183,7 +193,13 @@ export function ConnectionDialog({ db, open, onClose, editing, draft, onSaved }:
         error: `Custom header "${first?.name}" was refused — ${first?.reason}.`,
       };
     }
-    const headers = normalized.headers;
+    const headers = { ...normalized.headers };
+    if (!isEdit && draft && !keepStorageHeaders) {
+      const imported = storageAffectingHeaders(draft.headers);
+      for (const name of storageAffectingHeaders(headers)) {
+        if (imported.includes(name)) delete headers[name];
+      }
+    }
 
     const accessKey = form.accessKeyId.trim();
     const secretKey = form.secretAccessKey.trim();
@@ -210,7 +226,7 @@ export function ConnectionDialog({ db, open, onClose, editing, draft, onSaved }:
     if (!accessKey) return { ok: false, error: 'Access key ID is required.' };
     if (!secretKey) return { ok: false, error: 'Secret access key is required.' };
     return { ok: true, headers };
-  }, [form, isEdit]);
+  }, [form, isEdit, keepStorageHeaders, draft]);
 
   /** ListBuckets through the server, so a typed bucket name is not the only way in. */
   const handleBrowseBuckets = useCallback(async () => {
@@ -609,6 +625,33 @@ export function ConnectionDialog({ db, open, onClose, editing, draft, onSaved }:
                   Required for most MinIO and on-premises endpoints.
                 </span>
               </Checkbox>
+              {droppedHeaders.length > 0 && (
+                <div role="note" className="p-3 text-xs rounded-lg border bg-amber-50 dark:bg-amber-950/30 text-amber-700 dark:text-amber-400 border-amber-100 dark:border-amber-900/40">
+                  These saved headers are no longer sent:{' '}
+                  {droppedHeaders.map((item) => `${item.name} (${item.reason})`).join('; ')}.
+                  Saving this connection removes them.
+                </div>
+              )}
+              {importedStorageHeaders.length > 0 && draft && (
+                <div role="note" className="p-3 text-xs rounded-lg border bg-amber-50 dark:bg-amber-950/30 text-amber-700 dark:text-amber-400 border-amber-100 dark:border-amber-900/40 space-y-2">
+                  <p>
+                    This imported connection sets headers that change how objects are stored. They apply to
+                    every upload made through it:
+                  </p>
+                  <ul className="font-mono break-all">
+                    {importedStorageHeaders.map((name) => (
+                      <li key={name}>{name}: {draft.headers[name]}</li>
+                    ))}
+                  </ul>
+                  <Checkbox
+                    id="conn-keep-storage-headers"
+                    checked={keepStorageHeaders}
+                    onChange={setKeepStorageHeaders}
+                  >
+                    Keep these headers on this connection
+                  </Checkbox>
+                </div>
+              )}
               <CustomHeadersField
                 rows={form.headers}
                 onChange={(headers) => setField('headers', headers)}
