@@ -637,8 +637,16 @@ describe('upgrade channel', () => {
     return db as unknown as LegacyDb;
   }
 
-  /** `newDb` whose every statement in the copy takes `delayMs`, and that can be made to hang after `hangAfter` of them. */
-  function slowCopy(real: PGlite, delayMs: number, hang?: { after: number; gate: Promise<void> }): MigrationDb {
+  /**
+   * `newDb` whose statements in the copy each take `delayMs` longer: every one,
+   * or with `only`, just those that match it. With `hang`, the statement after
+   * the first `hang.after` waits for `hang.gate`, and `hang.reached` is set.
+   */
+  function slowCopy(
+    real: PGlite,
+    delayMs: number,
+    { only, hang }: { only?: RegExp; hang?: { after: number; gate: Promise<void>; reached?: boolean } } = {},
+  ): MigrationDb {
     let statements = 0;
     const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
     return {
@@ -647,8 +655,11 @@ describe('upgrade channel', () => {
       transaction: (callback) => real.transaction((tx) => callback({
         query: async (sql, params) => {
           statements++;
-          if (hang && statements > hang.after) await hang.gate;
-          await sleep(delayMs);
+          if (hang && statements > hang.after) {
+            hang.reached = true;
+            await hang.gate;
+          }
+          if (!only || only.test(sql)) await sleep(delayMs);
           return tx.query(sql, params);
         },
         exec: (sql) => tx.exec(sql),
@@ -660,12 +671,19 @@ describe('upgrade channel', () => {
     const real = await newDatabase();
     const channel = workerChannel();
     try {
-      const timeoutMs = 400;
-      // Every statement of the copy takes timeoutMs / 8: far under the limit each time.
-      const newDb = slowCopy(real, timeoutMs / 8);
+      // The margins must hold on a slow runner. The stand-in opens before the
+      // clock starts, so only the upgrade is timed. Only INSERTs are slowed, and
+      // each is followed at once by a progress call, so no quiet stretch holds
+      // two delays. The seed makes 9 INSERTs (7 copy batches, the schema version
+      // and the migration marker): about 2.7 s in all, well over timeoutMs. The
+      // longest quiet stretch is one delay plus a few queries (under 20 ms
+      // here): under half of timeoutMs on a runner 5 times slower.
+      const timeoutMs = 1_500;
+      const newDb = slowCopy(real, 300, { only: /^\s*INSERT/i });
+      const preparedStandIn = await seededStandIn();
       const started = Date.now();
       const run = runLegacyUpgrade({
-        legacyDataDir: 'opfs-ahp://galiot', openLegacy: seededStandIn, newDb, channel, timeoutMs,
+        legacyDataDir: 'opfs-ahp://galiot', openLegacy: async () => preparedStandIn, newDb, channel, timeoutMs,
       });
       // After a (wrong) timeout the worker waits for a request, so stop waiting on a failure.
       const outcome = await Promise.race([
@@ -693,14 +711,23 @@ describe('upgrade channel', () => {
     let release: () => void = () => {};
     const gate = new Promise<void>((resolve) => { release = resolve; });
     try {
+      // The stand-in opens before the clock starts, so the quiet period that
+      // times out is the hang, not a slow start. Before the hang, the longest
+      // stretch without progress is the read of the old database or the six
+      // 10 ms statements that open the copy (under 100 ms here): far under
+      // timeoutMs on a runner 5 times slower.
       const timeoutMs = 400;
       // Progress arrives for a while, then the copy hangs mid-way.
-      const newDb = slowCopy(real, 10, { after: 6, gate });
+      const hang = { after: 6, gate, reached: false };
+      const newDb = slowCopy(real, 10, { hang });
+      const preparedStandIn = await seededStandIn();
       const started = Date.now();
       runLegacyUpgrade({
-        legacyDataDir: 'opfs-ahp://galiot', openLegacy: seededStandIn, newDb, channel, timeoutMs,
+        legacyDataDir: 'opfs-ahp://galiot', openLegacy: async () => preparedStandIn, newDb, channel, timeoutMs,
       }).catch(() => {});
       await until(() => channel.posted.some((event) => event.phase === 'failed'), 1_000);
+      // The copy was under way and stalled when the deadline passed.
+      expect(hang.reached).toBe(true);
       // The deadline counted from the last progress, so it is not the first one.
       expect(Date.now() - started).toBeGreaterThanOrEqual(timeoutMs);
       expect(channel.posted).toEqual([
