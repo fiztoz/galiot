@@ -83,3 +83,116 @@ test('a peer replacement locks the worker and revokes a late session without pub
     peer.close();
   }
 });
+
+type FixtureMessage = { fixture?: string; id?: string };
+
+/** An unlocked vault worker on the auto-open transport, with every fixture message recorded in order. */
+async function unlockedFixture() {
+  const worker = new Worker(new URL('./vaultSession.fixture.ts', import.meta.url));
+  const rpc = workerRpc(worker);
+  const log: FixtureMessage[] = [];
+  worker.addEventListener('message', (event: MessageEvent<FixtureMessage>) => {
+    if (event.data?.fixture) log.push(event.data);
+  });
+  worker.postMessage({ fixture: 'auto-open' });
+  expect((await rpc('vault.create', { generation: crypto.randomUUID(), passphrase: 'fixture passphrase' })).ok).toBe(true);
+  const encrypted = await rpc('creds.encrypt', { credentials: { accessKeyId: 'fixture', secretAccessKey: 'fixture' } });
+  if (!encrypted.ok) throw new Error(encrypted.error);
+  const credentials = { sealed: encrypted.result.payload };
+  const profile = (bucket: string) => ({ endpoint: 'https://s3.example.com', region: 'region', bucket, pathStyle: true });
+  const ids = (kind: string) => log.filter(msg => msg.fixture === kind).map(msg => msg.id);
+  return { worker, rpc, credentials, profile, ids };
+}
+
+test('locking closes every open server session and tells the transfer worker over its port', async () => {
+  const { worker, rpc, credentials, ids } = await unlockedFixture();
+  const { port1, port2 } = new MessageChannel();
+  try {
+    await rpc('vault.attachTransferPort', { port: port2 }, [port2]);
+    port1.start();
+    for (const id of [1, 2]) {
+      const response = nextMessage<SessionResponse>(port1, msg => 'id' in msg && msg.id === id);
+      port1.postMessage({
+        type: 'session', id, profileId: 'test', region: 'region', bucket: `archive-${id}`,
+        pathStyle: true, endpoint: 'https://s3.example.com', credentials: credentials.sealed,
+      });
+      expect(await response).toMatchObject({ type: 'session' });
+    }
+    expect(ids('opened')).toEqual(['fixture-session-1', 'fixture-session-2']);
+    expect(ids('closed')).toEqual([]);
+
+    const notice = nextMessage<SessionResponse>(port1, msg => msg.type === 'sessions-closed');
+    expect((await rpc('vault.lock', undefined)).ok).toBe(true);
+    await notice;
+    expect(ids('closed').sort()).toEqual(['fixture-session-1', 'fixture-session-2']);
+  } finally {
+    worker.terminate();
+    port1.close();
+  }
+});
+
+test('the 17th distinct cached session evicts and closes only the oldest', async () => {
+  const { worker, rpc, credentials, profile, ids } = await unlockedFixture();
+  try {
+    for (let i = 1; i <= 16; i++) {
+      expect((await rpc('s3.list', { profile: profile(`bucket-${i}`), credentials, prefix: '' })).ok).toBe(true);
+    }
+    expect(ids('opened')).toHaveLength(16);
+    expect(ids('closed')).toEqual([]);
+    // A repeated target reuses its session instead of opening another.
+    expect((await rpc('s3.list', { profile: profile('bucket-16'), credentials, prefix: '' })).ok).toBe(true);
+    expect(ids('opened')).toHaveLength(16);
+
+    expect((await rpc('s3.list', { profile: profile('bucket-17'), credentials, prefix: '' })).ok).toBe(true);
+    await rpc('vault.status', undefined);
+    expect(ids('opened')).toHaveLength(17);
+    expect(ids('closed')).toEqual(['fixture-session-1']);
+  } finally {
+    worker.terminate();
+  }
+});
+
+test('a rejected cached session id opens exactly one replacement and forgets the stale one', async () => {
+  const { worker, rpc, credentials, profile, ids } = await unlockedFixture();
+  try {
+    const list = () => rpc('s3.list', { profile: profile('archive'), credentials, prefix: '' });
+    expect((await list()).ok).toBe(true);
+    expect(ids('opened')).toEqual(['fixture-session-1']);
+
+    worker.postMessage({ fixture: 'expire', id: 'fixture-session-1' });
+    expect((await list()).ok).toBe(true);
+    expect(ids('opened')).toEqual(['fixture-session-1', 'fixture-session-2']);
+    // The replacement is cached now.
+    expect((await list()).ok).toBe(true);
+    expect(ids('opened')).toHaveLength(2);
+
+    // The server already forgot the stale id, so a lock revokes only the replacement.
+    expect((await rpc('vault.lock', undefined)).ok).toBe(true);
+    expect(ids('closed')).toEqual(['fixture-session-2']);
+  } finally {
+    worker.terminate();
+  }
+});
+
+test('a session that finishes opening after a lock is revoked and never returned', async () => {
+  const worker = new Worker(new URL('./vaultSession.fixture.ts', import.meta.url));
+  const rpc = workerRpc(worker);
+  try {
+    expect((await rpc('vault.create', { generation: crypto.randomUUID(), passphrase: 'fixture passphrase' })).ok).toBe(true);
+    const encrypted = await rpc('creds.encrypt', { credentials: { accessKeyId: 'fixture', secretAccessKey: 'fixture' } });
+    if (!encrypted.ok) throw new Error(encrypted.error);
+    const opening = nextMessage<FixtureMessage>(worker, msg => msg.fixture === 'opening');
+    const listing = rpc('s3.list', {
+      profile: { endpoint: 'https://s3.example.com', region: 'region', bucket: 'archive', pathStyle: true },
+      credentials: { sealed: encrypted.result.payload }, prefix: '',
+    });
+    await opening;
+    expect((await rpc('vault.lock', undefined)).ok).toBe(true);
+    const revoked = nextMessage<FixtureMessage>(worker, msg => msg.fixture === 'closed');
+    worker.postMessage({ fixture: 'resume' });
+    expect(await revoked).toMatchObject({ id: 'fixture-session' });
+    expect(await listing).toMatchObject({ ok: false, error: 'Vault locked while the server session was opening' });
+  } finally {
+    worker.terminate();
+  }
+});

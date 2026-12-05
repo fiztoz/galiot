@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import { assertBindAllowed, checkProxyTarget, isBlockedProxyHost, proxyListenConfig } from './proxy';
 import { proxyTargetPolicyFromEnv, S3_PRIVATE_ORIGINS_ENV } from './target';
 
@@ -29,8 +29,19 @@ describe('proxy target policy', () => {
   test('a public bind without a gate is refused unless explicitly opened', () => {
     expect(() => assertBindAllowed('0.0.0.0', null, false)).toThrow(/PROXY/);
     expect(() => assertBindAllowed('127.0.0.1', null, false)).not.toThrow();
-    expect(() => assertBindAllowed('0.0.0.0', 'alpha-gate', false)).not.toThrow();
+    expect(() => assertBindAllowed('0.0.0.0', 'alpha-gate-0123456789-abcdefghij', false)).not.toThrow();
     expect(() => assertBindAllowed('0.0.0.0', null, true)).not.toThrow();
+  });
+
+  test('a short gate on a non-loopback bind warns once and still starts', () => {
+    const warn = spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      expect(() => assertBindAllowed('0.0.0.0', 'short-gate', false)).not.toThrow();
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0]?.[0])).toContain('access gate is shorter');
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   test('public origins without a gate are refused unless the gate or open mode is set', () => {

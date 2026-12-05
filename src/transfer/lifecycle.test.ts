@@ -150,6 +150,66 @@ test('expired sessions reopen once and replacement credentials revoke the cached
   }
 });
 
+test('a sessions-closed notice from the vault worker makes the next job open a new session', async () => {
+  let opens = 0;
+  const events: TransferEvent[] = [];
+  const engine = new TransferEngine(event => events.push(event), async () => new Response(null));
+  const port = new MessageChannel();
+  port.port2.onmessage = ({ data }) => port.port2.postMessage({ type: 'session', id: data.id, sessionId: `s${++opens}` });
+  engine.attachPort(port.port1);
+  const job: UploadJob = { profileId: 'p', taskId: 'a', key: 'item', file: new File(['file'], 'item'),
+    partSize: 1, concurrency: 1, credentials: { iv: 'first', ciphertext: 'sealed' },
+    target: { endpoint: 'https://s3.example.com', bucket: 'example-bucket', pathStyle: true, region: 'r' } };
+  try {
+    await engine.run(job);
+    await engine.run({ ...job, taskId: 'b' });
+    expect(opens).toBe(1);
+
+    // This listener is added after the engine's own, so it runs once the engine has handled the notice.
+    const handled = new Promise<void>(resolve => {
+      port.port1.addEventListener('message', function listen(event) {
+        if ((event as MessageEvent).data?.type !== 'sessions-closed') return;
+        port.port1.removeEventListener('message', listen);
+        resolve();
+      });
+    });
+    port.port2.postMessage({ type: 'sessions-closed' });
+    await handled;
+    await engine.run({ ...job, taskId: 'c' });
+    expect(opens).toBe(2);
+    expect(events.filter(e => e.type === 'done')).toHaveLength(3);
+  } finally {
+    port.port1.close();
+    port.port2.close();
+  }
+});
+
+test('a job answered with the server expired-session status reopens once and then succeeds', async () => {
+  const used: string[] = [];
+  let opens = 0;
+  const events: TransferEvent[] = [];
+  const engine = new TransferEngine(event => events.push(event), async url => {
+    used.push(String(url).split('/')[4]!);
+    return used.length === 1
+      ? Response.json({ ok: false, error: 'S3 session expired or unknown.' }, { status: 404 })
+      : new Response(null);
+  });
+  const port = new MessageChannel();
+  port.port2.onmessage = ({ data }) => port.port2.postMessage({ type: 'session', id: data.id, sessionId: `s${++opens}` });
+  engine.attachPort(port.port1);
+  try {
+    await engine.run({ profileId: 'p', taskId: 'a', key: 'item', file: new File(['file'], 'item'),
+      partSize: 1, concurrency: 1, credentials: { iv: 'first', ciphertext: 'sealed' },
+      target: { endpoint: 'https://s3.example.com', bucket: 'example-bucket', pathStyle: true, region: 'r' } });
+    expect(opens).toBe(2);
+    expect(used).toEqual(['s1', 's2']);
+    expect(events.at(-1)).toMatchObject({ type: 'done' });
+  } finally {
+    port.port1.close();
+    port.port2.close();
+  }
+});
+
 test('vault deletion removes only the application staging tree and surfaces cleanup failures', async () => {
   const calls: unknown[] = [];
   const storage = { getDirectory: async () => ({
@@ -190,25 +250,54 @@ test('a download target open failure reaches the ledger as an error', async () =
 });
 
 test('a batch completion coalesces only uploads affecting the viewed prefix', async () => {
-  let listener: ((event: TransferEvent) => void) | undefined;
-  let reloads = 0;
-  const stop = scheduleListingRefresh({
-    subscribe(fn) { listener = fn; return () => { listener = undefined; }; },
-  }, 'p', 'b', 'dir/', () => reloads++, 5);
-  const done = { type: 'done', taskId: 't', totalBytes: 1 } as const;
-  const upload = { profileId: 'p', bucket: 'b', key: 'dir/item' };
-  listener?.(done);
-  listener?.({ ...done, upload: { ...upload, bucket: 'my-bucket' } });
-  listener?.({ ...done, upload: { ...upload, key: 'other/item' } });
-  await Bun.sleep(12);
-  expect(reloads).toBe(0);
-  for (let i = 0; i < 20; i++) listener?.({ ...done, upload });
-  await Bun.sleep(12);
-  expect(reloads).toBe(1);
-  listener?.({ ...done, upload });
-  stop();
-  await Bun.sleep(12);
-  expect(reloads).toBe(1);
+  // The debounce timers are captured here and fired by the test, so nothing depends on wall-clock time.
+  const DELAY = 7357;
+  const realSet = globalThis.setTimeout;
+  const realClear = globalThis.clearTimeout;
+  const pending = new Map<number, () => void>();
+  let nextTimer = 0;
+  const fire = () => {
+    const due = [...pending.values()];
+    pending.clear();
+    for (const callback of due) callback();
+  };
+  globalThis.setTimeout = ((callback: () => void, ms?: number, ...args: unknown[]) => {
+    if (ms !== DELAY) return (realSet as (...a: unknown[]) => unknown)(callback, ms, ...args);
+    pending.set(++nextTimer, callback);
+    return nextTimer;
+  }) as unknown as typeof setTimeout;
+  globalThis.clearTimeout = ((id?: unknown) => {
+    if (typeof id === 'number' && pending.delete(id)) return;
+    (realClear as (id?: unknown) => void)(id);
+  }) as typeof clearTimeout;
+  try {
+    let listener: ((event: TransferEvent) => void) | undefined;
+    let reloads = 0;
+    const stop = scheduleListingRefresh({
+      subscribe(fn) { listener = fn; return () => { listener = undefined; }; },
+    }, 'p', 'b', 'dir/', () => reloads++, DELAY);
+    const done = { type: 'done', taskId: 't', totalBytes: 1 } as const;
+    const upload = { profileId: 'p', bucket: 'b', key: 'dir/item' };
+    listener?.(done);
+    listener?.({ ...done, upload: { ...upload, bucket: 'my-bucket' } });
+    listener?.({ ...done, upload: { ...upload, key: 'other/item' } });
+    expect(pending.size).toBe(0);
+    fire();
+    expect(reloads).toBe(0);
+    for (let i = 0; i < 20; i++) listener?.({ ...done, upload });
+    expect(pending.size).toBe(1);
+    fire();
+    expect(reloads).toBe(1);
+    listener?.({ ...done, upload });
+    expect(pending.size).toBe(1);
+    stop();
+    expect(pending.size).toBe(0);
+    fire();
+    expect(reloads).toBe(1);
+  } finally {
+    globalThis.setTimeout = realSet;
+    globalThis.clearTimeout = realClear;
+  }
 });
 
 test('only MAX_ACTIVE_TASKS transfers run at once, and a queued one can be canceled', async () => {
@@ -232,20 +321,25 @@ test('only MAX_ACTIVE_TASKS transfers run at once, and a queued one can be cance
   try {
     const total = MAX_ACTIVE_TASKS + 3;
     const runs = Array.from({ length: total }, (_, i) => engine.run(job(`t${i}`)));
-    const settle = () => new Promise(resolve => setTimeout(resolve, 10));
-    await settle();
+    const until = async (ready: () => boolean) => {
+      const deadline = Date.now() + 5000;
+      while (!ready() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 1));
+    };
+    await until(() => running === MAX_ACTIVE_TASKS);
     expect(running).toBe(MAX_ACTIVE_TASKS);
 
     // A waiting task leaves the queue at once, without a request.
     engine.cancel(`t${total - 1}`);
-    await settle();
+    await until(() => events.some(e => e.type === 'canceled'));
     expect(events).toContainEqual({ type: 'canceled', taskId: `t${total - 1}` });
 
-    while (gates.length || running) {
+    let finished = false;
+    const all = Promise.all(runs).then(() => { finished = true; });
+    while (!finished) {
       gates.splice(0).forEach(open => open());
-      await settle();
+      await new Promise(resolve => setTimeout(resolve, 1));
     }
-    await Promise.all(runs);
+    await all;
     expect(peak).toBe(MAX_ACTIVE_TASKS);
     expect(events.filter(e => e.type === 'error')).toHaveLength(total - 1);
   } finally {

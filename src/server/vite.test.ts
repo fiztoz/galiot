@@ -19,7 +19,7 @@ describe('Vite public proxy gate', () => {
     test(`${preview ? 'preview' : 'dev'} requires a gate on every public host form`, () => {
       for (const host of [true, '', '0.0.0.0', '::', '10.0.0.5', 's3.example.com']) {
         expect(() => attach(s3ProxyPlugin({}), preview, host)).toThrow('GALIOT_PROXY_TOKEN');
-        expect(attach(s3ProxyPlugin({ GALIOT_PROXY_TOKEN: 'alpha-gate' }), preview, host)).toBe(true);
+        expect(attach(s3ProxyPlugin({ GALIOT_PROXY_TOKEN: 'alpha-gate-0123456789-abcdefghij' }), preview, host)).toBe(true);
         expect(attach(s3ProxyPlugin({ GALIOT_PROXY_OPEN: '1' }), preview, host)).toBe(true);
       }
       expect(() => attach(s3ProxyPlugin({ GALIOT_PROXY_TOKEN: '  ' }), preview, true)).toThrow();

@@ -45,7 +45,7 @@ async function withExplorer(run: (fixture: {
   document.body.appendChild(container);
   const root = createRoot(container);
   const until = async (ready: () => boolean) => {
-    for (let i = 0; i < 100 && !ready(); i++) await act(async () => { await Bun.sleep(10); });
+    for (let i = 0; i < 100 && !ready(); i++) await act(async () => { await Bun.sleep(10); }); // poll interval: returns once ready() holds
     expect(ready()).toBe(true);
   };
   try {
@@ -113,9 +113,10 @@ test('a peer credential edit invalidates a delete awaiting its object-lock check
     let heads = 0;
     let lists = 0;
     let deletes = 0;
+    let headReleased = false;
     vaultService.call = (async (op: string) => {
       if (op === 's3.list') { lists++; return page(); }
-      if (op === 's3.head') { heads++; return lockCheck.promise; }
+      if (op === 's3.head') { heads++; return lockCheck.promise.then(meta => { headReleased = true; return meta; }); }
       if (op === 's3.delete') { deletes++; return { deleted: ['shared.txt'], errors: [] }; }
       throw new Error(`Unexpected operation: ${op}`);
     }) as typeof vaultService.call;
@@ -133,7 +134,11 @@ test('a peer credential edit invalidates a delete awaiting its object-lock check
         [profile.id, JSON.stringify({ iv: 'peer-iv', ciphertext: 'peer-sealed' })]);
     });
     await until(() => lists === 2 && container.querySelector('[role="alertdialog"]') === null);
-    await act(async () => { lockCheck.resolve({}); await Bun.sleep(20); });
+    await act(async () => { lockCheck.resolve({}); });
+    await until(() => headReleased);
+    // Negative assertion: there is no event to wait for when nothing happens, so give a late delete
+    // a generous 100 ms (5x the old window) after the held check has been consumed.
+    await act(async () => { await Bun.sleep(100); });
     expect(deletes).toBe(0);
     expect(button('Delete…')).toBeUndefined();
   });
@@ -447,10 +452,11 @@ test('a failed append that races with a peer completing the listing leaves no re
   await withExplorer(async ({ app, profile, render, until, container, button }) => {
     const pending = Promise.withResolvers<ListObjectsResult>();
     let appends = 0;
+    let rejected = false;
     vaultService.call = (async (op: string, args: { continuationToken?: string }) => {
       expect(op).toBe('s3.list');
       if (!args.continuationToken) return page('next');
-      return ++appends === 1 ? pending.promise : page();
+      return ++appends === 1 ? pending.promise.catch(error => { rejected = true; throw error; }) : page();
     }) as typeof vaultService.call;
     await render(profile);
     await until(() => button('Load more objects')?.disabled === false);
@@ -458,7 +464,11 @@ test('a failed append that races with a peer completing the listing leaves no re
     await until(() => appends === 1);
     await act(async () => { await loadNextListingPage(app, profile, ''); });
     await until(() => !button('Load more objects'));
-    await act(async () => { pending.reject(new Error('Provider rejected cursor')); await Bun.sleep(20); });
+    await act(async () => { pending.reject(new Error('Provider rejected cursor')); });
+    await until(() => rejected);
+    // Negative assertion: no banner may appear. Wait a generous 100 ms (5x the old window) after the
+    // rejection has been delivered, since there is no event to poll for when nothing is rendered.
+    await act(async () => { await Bun.sleep(100); });
     expect(container.textContent).not.toContain('listing is incomplete');
     expect(container.textContent).not.toContain('Could not load more');
   });
