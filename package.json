@@ -39,7 +39,7 @@
     "@electric-sql/pglite": "^0.5.8",
     "@electric-sql/pglite-react": "^0.4.8",
     "@tanstack/react-virtual": "^3.14.31",
-    "lucide-react": "^0.468.0",
+    "lucide-react": "^1.86.0",
     "mdast-util-find-and-replace": "^3.0.5",
     "pdfjs-dist": "^6.5.438",
     "react": "^19.3.1",
