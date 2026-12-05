@@ -21,6 +21,7 @@
 !src/localfs/*.ts
 !src/s3/*.ts
 !src/server/*.ts
+!src/server/calls/*.ts
 !src/transfer/*.ts
 !src/vault/*.ts
 !src/workers/*.ts
