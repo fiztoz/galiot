@@ -42,6 +42,8 @@ const SHARE_MIN_SECONDS = 60;
 const SHARE_MAX_SECONDS = 7 * 24 * 3600;
 /** One reachability attempt against the endpoint, so a stalled gateway cannot hold a probe open. */
 const REACH_TIMEOUT_MS = 15_000;
+/** Budget for removing one interrupted multipart upload after its copy stopped. */
+const MULTIPART_ABORT_TIMEOUT_MS = 10_000;
 const SESSION_TOKEN_MAX = 4096;
 const SESSION_TOKEN_TOO_LONG = 'Session token is longer than 4096 characters.';
 const UPLOAD_CAP_DEFAULT = 100 * 1024 * 1024;
@@ -515,6 +517,10 @@ async function handleCall(
   // The request signal stops long copies, searches and walks when the browser
   // disconnects. The editor probe below keeps its own lifecycle.
   const s3 = client(session, options, false, requestSignal);
+  // Built now, from the decoded session strings, because closing the session
+  // wipes the stored credential buffers. Not bound to the session or request
+  // signal, and used only to abort a multipart upload that a copy left behind.
+  const cleanup = client(session, options, false, undefined, false);
   const verify = () => sessions.startEditorWriteCheck(sessionId, (signal) => {
     if (Object.keys(session.headers).length) {
       return Promise.resolve({ verified: false, issue: 'Automatic verification is unavailable for connections with custom request headers.' });
@@ -654,7 +660,7 @@ async function handleCall(
           if (!immutableVersion && !s3.supportsCondition('copy')) {
             throw new BadRequestError('A multipart copy requires a pinned version or verified copy-source preconditions.');
           }
-          await multipartCopy(s3, { key, versionId, eTag }, key, meta);
+          await multipartCopy(s3, cleanup, { key, versionId, eTag }, key, meta);
         } else {
           await s3.copyObject(key, key, versionId);
         }
@@ -684,6 +690,7 @@ async function handleCall(
       case 'copy': {
         const result = await copyTree(
           s3,
+          cleanup,
           grantKey(body.sourceKey, 'sourceKey'),
           grantKey(body.destKey, 'destKey'),
         );
@@ -692,7 +699,7 @@ async function handleCall(
       case 'rename': {
         const sourceKey = grantKey(body.sourceKey, 'sourceKey');
         const destKey = grantKey(body.destKey, 'destKey');
-        const copied = await copyTree(s3, sourceKey, destKey, true);
+        const copied = await copyTree(s3, cleanup, sourceKey, destKey, true);
         session.signal?.throwIfAborted();
         return json({ ok: false, error: `Copied ${copied.length} objects. All sources were retained. ` +
           'Automatic deletion is unsafe because no immutable precondition identifies the exact source revision. ' +
@@ -826,7 +833,13 @@ async function listTreeObjects(
 }
 
 /** One object, copied inside S3. Large objects use multipart copy, never the browser. */
-async function copyOne(s3: ReturnType<typeof client>, sourceKey: string, destKey: string, moving: boolean) {
+async function copyOne(
+  s3: ReturnType<typeof client>,
+  cleanup: ReturnType<typeof client>,
+  sourceKey: string,
+  destKey: string,
+  moving: boolean,
+) {
   const meta = await s3.headObject(sourceKey);
   const eTag = isStrongETag(meta.eTag) ? meta.eTag : undefined;
   const versionId = meta.versionId || undefined;
@@ -850,7 +863,7 @@ async function copyOne(s3: ReturnType<typeof client>, sourceKey: string, destKey
   if (!immutableVersion && !s3.supportsCondition('copy')) {
     throw new BadRequestError('A multipart copy requires a pinned version or verified copy-source preconditions.');
   }
-  await multipartCopy(s3, { key: sourceKey, versionId, eTag }, destKey, meta, '*');
+  await multipartCopy(s3, cleanup, { key: sourceKey, versionId, eTag }, destKey, meta, '*');
   return source;
 }
 
@@ -868,6 +881,7 @@ function copiedContentHeaders(meta: ObjectMeta): Record<string, string> {
 /** UploadPartCopy over the whole source, finished or aborted as one unit. */
 async function multipartCopy(
   s3: ReturnType<typeof client>,
+  cleanup: ReturnType<typeof client>,
   source: { key: string; versionId?: string; eTag?: string },
   destKey: string,
   meta: ObjectMeta,
@@ -885,13 +899,19 @@ async function multipartCopy(
     }
     await s3.completeMultipartUpload(destKey, uploadId, parts, ifNoneMatch);
   } catch (error) {
-    await s3.abortMultipartUpload(destKey, uploadId).catch(() => {});
+    // Best effort, on a client that an aborted request or closed session cannot
+    // cancel, so a stopped copy does not leave billable parts in the bucket.
+    await cleanup.send(cleanup.objectUrl(destKey, { uploadId }), {
+      method: 'DELETE',
+      signal: AbortSignal.timeout(MULTIPART_ABORT_TIMEOUT_MS),
+    }).then(res => res.body?.cancel()).catch(() => {});
     throw error;
   }
 }
 
 async function copyTree(
   s3: ReturnType<typeof client>,
+  cleanup: ReturnType<typeof client>,
   sourceKey: string,
   destKey: string,
   moving = false,
@@ -932,7 +952,7 @@ async function copyTree(
   }
   for (const { key, destination } of mapping) {
     try {
-      copied.push(await copyOne(s3, key, destination, moving));
+      copied.push(await copyOne(s3, cleanup, key, destination, moving));
     } catch (error) {
       if (error instanceof S3RequestError && (error.status === 409 || error.status === 412 ||
           error.code === 'PreconditionFailed' || error.code === 'ConditionalRequestConflict')) {

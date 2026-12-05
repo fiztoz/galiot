@@ -897,6 +897,35 @@ describe('server-side file operations', () => {
     expect(upstream.calls.filter(call => call.method === 'PUT')).toHaveLength(1);
   });
 
+  test('a client that disconnects mid multipart copy still aborts the upload upstream', async () => {
+    const upstream = scripted([
+      { headers: { 'content-length': String(6 * 1024 ** 3), etag: '"big"', 'x-amz-version-id': 'v1' } },
+      { body: '<InitiateMultipartUploadResult><UploadId>upload</UploadId></InitiateMultipartUploadResult>' },
+      ...Array.from({ length: 12 }, () => ({ body: '<CopyPartResult><ETag>"part"</ETag></CopyPartResult>' })),
+      { status: 204 },
+    ]);
+    const disconnect = new AbortController();
+    const forward: typeof upstream.forward = async (...args) => {
+      const response = await upstream.forward(...args);
+      if (args[2].method === 'PUT' && new URL(args[0]).searchParams.has('partNumber')) disconnect.abort();
+      return response;
+    };
+    const options = { expectedToken: GATE, sessions: new SessionStore(), lookup: LOOKUP, forward };
+    const { result } = await (await open(options)).json() as { result: { sessionId: string } };
+    const response = await handleAppRequest(new Request(`http://127.0.0.1/api/s3/sessions/${result.sessionId}/call`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-galiot-access-token': GATE },
+      body: JSON.stringify({ op: 'copy', sourceKey: 'big.bin', destKey: 'copy.bin' }),
+      signal: disconnect.signal,
+    }), options);
+    expect(response.status).toBe(502);
+    expect(upstream.calls.filter(call => call.method === 'PUT')).toHaveLength(1);
+    const aborts = upstream.calls.filter(call => call.method === 'DELETE');
+    expect(aborts).toHaveLength(1);
+    expect(new URL(aborts[0]!.url).pathname).toBe('/archive/copy.bin');
+    expect(new URL(aborts[0]!.url).searchParams.get('uploadId')).toBe('upload');
+  });
+
   test('an unreachable endpoint ends a probe within the attempt timeout', async () => {
     const forward = (_url: URL, _addresses: readonly ProxyAddress[], request: Request): Promise<Response> =>
       new Promise((_resolve, reject) => {
