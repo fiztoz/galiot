@@ -6,10 +6,10 @@ type ListingObject = Listing['objects'][number];
 
 // Seven per-row parameters plus three shared parameters. The byte budget also
 // keeps long keys and repeated path segments from inflating a worker RPC.
-const MAX_BATCH_ROWS = 256;
-const MAX_BATCH_BYTES = 512 * 1024;
+export const MAX_BATCH_ROWS = 256;
+export const MAX_BATCH_BYTES = 512 * 1024;
 
-function textBytes(value: string | null): number {
+export function textBytes(value: string | null): number {
   // Conservative UTF-8 upper bound, without allocating an encoded copy.
   return (value?.length ?? 0) * 3;
 }

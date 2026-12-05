@@ -152,3 +152,48 @@ describe('server network routing', () => {
     expect(calls).toEqual(['https://s3.example.com/archive/?list-type=2']);
   });
 });
+
+describe('searchKeys paging guards', () => {
+  function clientWith(dispatch: (signed: { url: string }) => Promise<Response>) {
+    return new S3Client({
+      endpoint: 'https://s3.example.com',
+      bucket: 'archive',
+      region: 'us-east-1',
+      pathStyle: true,
+      accessKeyId: 'AKIA',
+      secretAccessKey: 'secret',
+      dispatch: dispatch as never,
+    });
+  }
+
+  test('a repeated token with empty truncated pages stops with truncated: true', async () => {
+    let dispatches = 0;
+    const client = clientWith(async () => {
+      dispatches += 1;
+      return new Response(
+        '<ListBucketResult><IsTruncated>true</IsTruncated>' +
+          '<NextContinuationToken>same</NextContinuationToken></ListBucketResult>',
+        { status: 200 },
+      );
+    });
+    const result = await client.searchKeys('needle');
+    expect(result.truncated).toBe(true);
+    expect(result.objects).toEqual([]);
+    expect(dispatches).toBeLessThanOrEqual(5);
+  });
+
+  test('distinct tokens on empty truncated pages stop after a few pages', async () => {
+    let dispatches = 0;
+    const client = clientWith(async () => {
+      dispatches += 1;
+      return new Response(
+        '<ListBucketResult><IsTruncated>true</IsTruncated>' +
+          `<NextContinuationToken>t${dispatches}</NextContinuationToken></ListBucketResult>`,
+        { status: 200 },
+      );
+    });
+    const result = await client.searchKeys('needle');
+    expect(result.truncated).toBe(true);
+    expect(dispatches).toBeLessThanOrEqual(5);
+  });
+});

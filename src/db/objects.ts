@@ -1,5 +1,5 @@
 import type { AppDB, ConnectionRow } from './client';
-import { upsertListingRows } from './listingRows';
+import { MAX_BATCH_BYTES, MAX_BATCH_ROWS, textBytes, upsertListingRows } from './listingRows';
 import { isValidListingToken } from '../s3/listingToken';
 import type { EncryptedPayload } from '../vault/crypto';
 import type { S3ProfileConfig } from '../vault/protocol';
@@ -356,39 +356,34 @@ export async function harvestFolderStats(
 
   await db.transaction(async (tx) => {
     await verifyListingSnapshot(tx, { profile, sealed });
-    for (const key of stats.directories) {
-      await tx.query(
-        `INSERT INTO objects_cache
+    // Directories first, then files: a key that is both keeps its directory row.
+    // Each INSERT may name a key only once, so duplicates collapse (last wins).
+    const dirKeys = [...new Set(stats.directories)];
+    const dirSet = new Set(dirKeys);
+    await insertHarvestRows(
+      tx,
+      dirKeys.map(key => ({ key, bytes: 128 + textBytes(key) * 2, params: [key, parentPrefixOf(key), lastSegment(key)] })),
+      (rows) => `INSERT INTO objects_cache
            (profile_id, bucket, key, prefix, filename, is_dir, size, cached_at)
-         VALUES ($1, $2, $3, $4, $5, true, 0, NOW())
+         VALUES ${rows}
          ON CONFLICT (profile_id, bucket, key) DO UPDATE
            SET prefix = EXCLUDED.prefix,
                filename = EXCLUDED.filename,
                cached_at = NOW()`,
-        [profile.id, profile.bucket, key, parentPrefixOf(key), lastSegment(key)],
-      );
-    }
+      (start) => `($1, $2, $${start}, $${start + 1}, $${start + 2}, true, 0, NOW())`,
+      [profile.id, profile.bucket],
+    );
 
-    const dirSet = new Set(stats.directories);
+    const fileRows = new Map<string, HarvestRow>();
     for (const file of stats.files) {
       if (file.key === rootKey || dirSet.has(file.key)) {
         continue;
       }
-      await tx.query(
-        `INSERT INTO objects_cache
-           (profile_id, bucket, key, prefix, filename, is_dir, size, etag, last_modified, storage_class, cached_at)
-         VALUES ($1, $2, $3, $4, $5, false, $6, $7, $8, $9, NOW())
-         ON CONFLICT (profile_id, bucket, key) DO UPDATE
-           SET prefix = EXCLUDED.prefix,
-               filename = EXCLUDED.filename,
-               size = EXCLUDED.size,
-               etag = EXCLUDED.etag,
-               last_modified = EXCLUDED.last_modified,
-               storage_class = EXCLUDED.storage_class,
-               cached_at = NOW()`,
-        [
-          profile.id,
-          profile.bucket,
+      fileRows.set(file.key, {
+        key: file.key,
+        bytes: 128 + textBytes(file.key) * 2 + textBytes(file.eTag) + textBytes(file.lastModified) +
+          textBytes(file.storageClass),
+        params: [
           file.key,
           parentPrefixOf(file.key),
           lastSegment(file.key),
@@ -397,8 +392,26 @@ export async function harvestFolderStats(
           file.lastModified,
           file.storageClass,
         ],
-      );
+      });
     }
+    await insertHarvestRows(
+      tx,
+      [...fileRows.values()],
+      (rows) => `INSERT INTO objects_cache
+           (profile_id, bucket, key, prefix, filename, is_dir, size, etag, last_modified, storage_class, cached_at)
+         VALUES ${rows}
+         ON CONFLICT (profile_id, bucket, key) DO UPDATE
+           SET prefix = EXCLUDED.prefix,
+               filename = EXCLUDED.filename,
+               size = EXCLUDED.size,
+               etag = EXCLUDED.etag,
+               last_modified = EXCLUDED.last_modified,
+               storage_class = EXCLUDED.storage_class,
+               cached_at = NOW()`,
+      (start) =>
+        `($1, $2, $${start}, $${start + 1}, $${start + 2}, false, $${start + 3}, $${start + 4}, $${start + 5}, $${start + 6}, NOW())`,
+      [profile.id, profile.bucket],
+    );
 
     // A complete walk is the truth for this subtree: rows it did not see were
     // deleted elsewhere and must not count toward the "exact" size.
@@ -413,6 +426,48 @@ export async function harvestFolderStats(
   });
 
   return { truncated: stats.truncated, entryCount: stats.entryCount };
+}
+
+interface HarvestRow {
+  key: string;
+  /** Conservative byte estimate for the batch budget. */
+  bytes: number;
+  params: (string | number | null)[];
+}
+
+/**
+ * Multi-row INSERT for `harvestFolderStats`, flushed at the same row and byte
+ * limits as `upsertListingRows`. Each row carries its own parent prefix, so the
+ * only shared parameters are the profile id and bucket (`$1`, `$2`).
+ */
+async function insertHarvestRows(
+  tx: Pick<AppDB, 'query'>,
+  rows: HarvestRow[],
+  statement: (values: string) => string,
+  rowValues: (firstParam: number) => string,
+  sharedParams: string[],
+): Promise<void> {
+  const sharedBytes = sharedParams.reduce((total, value) => total + textBytes(value), 0);
+  let params: (string | number | null)[] = [...sharedParams];
+  let values: string[] = [];
+  let batchBytes = sharedBytes;
+
+  const flush = async () => {
+    await tx.query(statement(values.join(', ')), params);
+    params = [...sharedParams];
+    values = [];
+    batchBytes = sharedBytes;
+  };
+
+  for (const row of rows) {
+    if (values.length > 0 && (values.length === MAX_BATCH_ROWS || batchBytes + row.bytes > MAX_BATCH_BYTES)) {
+      await flush();
+    }
+    values.push(rowValues(params.length + 1));
+    params.push(...row.params);
+    batchBytes += row.bytes;
+  }
+  if (values.length > 0) await flush();
 }
 
 /** Parent folder prefix of a key, e.g. 'a/b/c.txt' → 'a/b/'. */

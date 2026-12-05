@@ -6,6 +6,7 @@ import { BRAND } from '../branding.ts';
 import { readBoundedText } from '../lib/boundedBody.ts';
 import { xmlBlocks, xmlFirst } from './xml.ts';
 import type { CredentialPlaintext, S3ProfileConfig } from '../vault/protocol.ts';
+import { MAX_EMPTY_TRUNCATED_PAGES } from './folderStats.ts';
 
 export interface S3ClientOptions {
   endpoint: string;
@@ -597,6 +598,8 @@ export class S3Client {
     let scanned = 0;
     let truncated = false;
     let continuationToken: string | undefined;
+    const seenTokens = new Set<string>();
+    let emptyTruncatedPages = 0;
     do {
       const page = await this.listObjects(options?.prefix, { maxKeys: 1000, continuationToken });
       for (const object of page.objects) {
@@ -614,7 +617,21 @@ export class S3Client {
       continuationToken = page.isTruncated ? page.nextContinuationToken : undefined;
       // A truncated page without a token means the rest was never scanned.
       if (page.isTruncated && !continuationToken) truncated = true;
-    } while (continuationToken);
+      if (page.isTruncated) {
+        // A gateway that repeats a token, or keeps returning empty truncated
+        // pages, never makes progress; stop and report a partial scan.
+        if (continuationToken) {
+          if (seenTokens.has(continuationToken)) truncated = true;
+          else seenTokens.add(continuationToken);
+        }
+        if (page.objects.length === 0 && page.prefixes.length === 0) {
+          emptyTruncatedPages += 1;
+          if (emptyTruncatedPages >= MAX_EMPTY_TRUNCATED_PAGES) truncated = true;
+        } else {
+          emptyTruncatedPages = 0;
+        }
+      }
+    } while (continuationToken && !truncated);
     return { objects, scanned, truncated };
   }
 
