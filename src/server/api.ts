@@ -1,15 +1,10 @@
 import { timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
 import { relayObjectResponse as relay } from './objectResponse.ts';
-import { readBoundedText } from '../lib/boundedBody.ts';
 import { assertConnectionEndpoint } from '../s3/endpoint.ts';
 import { parseStoredHeaders } from '../s3/customHeaders.ts';
-import { presignGetUrl, presignPutUrl } from '../s3/presign.ts';
 import { assertSafeObjectKey, buildS3Url } from '../s3/url.ts';
-import { type PartInfo } from '../s3/client.ts';
 import { isStrongETag } from '../s3/clientHeaders.ts';
-import { isValidListingToken } from '../s3/listingToken.ts';
-import { xmlBlocks, xmlFirst } from '../s3/xml.ts';
 import { probeEditorWrites } from './editorWriteProbe.ts';
 import { isLinkToken, LinkStoreUnavailableError, type LinkRecord } from './links.ts';
 import {
@@ -26,34 +21,40 @@ import {
   type ProxyTargetPolicy,
 } from './target.ts';
 import { checkProxyTarget, isLoopbackHost } from './proxy.ts';
-import { client, linksOf, policyOf, probe, s3Failure, signer, storeOf, targetOf, type AppApiOptions } from './apiContext.ts';
-import { COPY_SINGLE_LIMIT, copyTree, listTreeObjects, multipartCopy } from './copy.ts';
+import {
+  client,
+  linksOf,
+  policyOf,
+  probe,
+  s3Failure,
+  storeOf,
+  type AppApiOptions,
+  type CallContext,
+} from './apiContext.ts';
+import { handleCopyCall } from './calls/copy.ts';
+import { handleLinksCall } from './calls/links.ts';
+import { handleMultipartCall } from './calls/multipart.ts';
+import { handleObjectsCall } from './calls/objects.ts';
+import { handleProbeCall } from './calls/probe.ts';
+import { handleVersionsCall } from './calls/versions.ts';
 import {
   linkFailure,
   linkStoreFailure,
-  linkTarget,
-  linkUrl,
   linkUpstreamFailure,
   revokeLink,
   sendLink,
   streamLink,
 } from './linkRoutes.ts';
 import {
-  asRecord,
   asString,
   BadRequestError,
   contentMd5Header,
   countedBody,
   customHeadersWithinCaps,
-  grantKey,
   json,
-  JSON_LIMIT,
-  numberOr,
   PayloadTooLargeError,
   readJson,
-  requireString,
   UPLOAD_CAP_DEFAULT,
-  UPLOAD_CAP_MAX,
   uploadLength,
 } from './requestBody.ts';
 
@@ -62,9 +63,6 @@ export { UPLOAD_CAP_MAX } from './requestBody.ts';
 
 const SESSION_TOKEN_MAX = 4096;
 const SESSION_TOKEN_TOO_LONG = 'Session token is longer than 4096 characters.';
-
-const SHARE_MIN_SECONDS = 60;
-const SHARE_MAX_SECONDS = 7 * 24 * 3600;
 
 function presentedToken(request: Request): string | null {
   return request.headers.get(S3_ACCESS_TOKEN_HEADER) ?? request.headers.get(S3_PROXY_TOKEN_HEADER);
@@ -116,6 +114,16 @@ function trustedControlRequest(request: Request, options: AppApiOptions): boolea
   return Boolean(knownHost && (onListener || (options.open && literal)) && (origin === null || origin === url.origin));
 }
 
+/** Operation groups for `/call`. Each answers only its own operations and returns undefined for any other. */
+const CALL_GROUPS = [
+  handleObjectsCall,
+  handleMultipartCall,
+  handleVersionsCall,
+  handleCopyCall,
+  handleLinksCall,
+  handleProbeCall,
+] as const;
+
 async function handleCall(
   session: SessionView,
   body: Record<string, unknown>,
@@ -145,271 +153,19 @@ async function handleCall(
     const cleanupClient = client(session, options, false, undefined, false);
     return probeEditorWrites(probeClient, signal, cleanupClient);
   });
+  const ctx: CallContext = { options, sessions, sessionId, requestSignal, s3, cleanup, verify };
   try {
-    switch (op) {
-      case 'list': {
-        if (body.continuationToken !== undefined && !isValidListingToken(body.continuationToken)) {
-          throw new BadRequestError('Invalid listing continuation token.');
-        }
-        if (body.maxKeys !== undefined &&
-            (typeof body.maxKeys !== 'number' || !Number.isInteger(body.maxKeys) || body.maxKeys < 1 || body.maxKeys > 1000)) {
-          throw new BadRequestError('maxKeys must be an integer from 1 to 1000.');
-        }
-        const result = await s3.listObjects(asString(body.prefix, 1024), {
-          delimiter: asString(body.delimiter, 8),
-          maxKeys: body.maxKeys,
-          continuationToken: body.continuationToken as string | undefined,
-        });
-        if (!s3.supportsCondition('put')) void verify();
-        return json({ ok: true, result }, 200);
-      }
-      case 'delete': {
-        const keys = body.keys;
-        if (!Array.isArray(keys) || !keys.every((key): key is string =>
-          typeof key === 'string' && key.length > 0 && new TextEncoder().encode(key).length <= 1024)) {
-          throw new BadRequestError('Every delete entry must be a valid object key.');
-        }
-        const result = await s3.deleteObjects(keys);
-        session.signal?.throwIfAborted();
-        return json({ ok: true, result }, 200);
-      }
-      case 'putText': {
-        // The app's editor saves through PUT /sessions/:id/object. This op
-        // serves tooling (scripts/server-minio-test.ts) and is bounded by the
-        // control-request JSON limit.
-        const key = grantKey(body.key);
-        const text = asString(body.body, JSON_LIMIT);
-        if (text === undefined || new TextEncoder().encode(text).byteLength > JSON_LIMIT) {
-          throw new BadRequestError('Text must fit in a 1 MB control request; larger saves use the streamed object PUT.');
-        }
-        return json({ ok: true, result: await s3.putObject(key, text, asString(body.contentType, 256)) }, 200);
-      }
-      case 'createMultipart':
-        return json({
-          ok: true,
-          result: { uploadId: await s3.createMultipartUpload(grantKey(body.key), asString(body.contentType, 256)) },
-        }, 200);
-      case 'completeMultipart': {
-        // A dropped entry would complete a silently truncated object, so any
-        // malformed part rejects the whole request.
-        if (!Array.isArray(body.parts) || body.parts.length === 0 || body.parts.length > 10_000) {
-          throw new BadRequestError('Multipart completion needs 1–10000 parts.');
-        }
-        const parts = body.parts.map((part): PartInfo => {
-          const row = asRecord(part);
-          const partNumber = row.PartNumber ?? row.partNumber;
-          const eTag = row.ETag ?? row.eTag;
-          if (!Number.isInteger(partNumber) || (partNumber as number) < 1 || (partNumber as number) > 10_000 ||
-              typeof eTag !== 'string' || !eTag || eTag.length > 1024) {
-            throw new BadRequestError('Every multipart part needs a part number and an ETag.');
-          }
-          return { PartNumber: partNumber as number, ETag: eTag };
-        });
-        await s3.completeMultipartUpload(grantKey(body.key), requireString(body.uploadId, 'uploadId'), parts);
-        return json({ ok: true, result: { completed: true } }, 200);
-      }
-      case 'abortMultipart':
-        await s3.abortMultipartUpload(grantKey(body.key), requireString(body.uploadId, 'uploadId'));
-        return json({ ok: true, result: { aborted: true } }, 200);
-      case 'listParts': {
-        const key = grantKey(body.key);
-        const uploadId = requireString(body.uploadId, 'uploadId');
-        // ListParts returns at most 1000 parts per page; an upload may have 10000.
-        const parts: { partNumber: number; eTag: string; size: number }[] = [];
-        let marker: string | undefined;
-        for (let page = 0; page < 10; page++) {
-          const res = await s3.send(s3.objectUrl(key, marker ? { uploadId, 'part-number-marker': marker } : { uploadId }));
-          if (!res.ok) {
-            const text = await readBoundedText(res, 64 * 1024);
-            return json({ ok: false, error: text || res.statusText, status: res.status, code: xmlFirst(text, 'Code') ?? `HTTP ${res.status}` }, 200);
-          }
-          const text = await readBoundedText(res, 8 * 1024 * 1024);
-          for (const block of xmlBlocks(text, 'Part')) {
-            parts.push({
-              partNumber: parseInt(xmlFirst(block, 'PartNumber') ?? '0', 10),
-              eTag: xmlFirst(block, 'ETag') ?? '',
-              size: parseInt(xmlFirst(block, 'Size') ?? '0', 10),
-            });
-          }
-          const next = xmlFirst(text, 'NextPartNumberMarker') ?? undefined;
-          if (xmlFirst(text, 'IsTruncated') !== 'true' || !next || next === marker) break;
-          marker = next;
-        }
-        return json({ ok: true, result: { parts } }, 200);
-      }
-      case 'head':
-        return json({ ok: true, result: await s3.headObject(grantKey(body.key)) }, 200);
-      case 'editorWriteSupport': {
-        const check = s3.supportsCondition('put') ? { verified: true } : await verify();
-        session.signal?.throwIfAborted();
-        return json({ ok: true, result: { conditionalPut: check?.verified === true, issue: check?.issue } }, 200);
-      }
-      case 'listVersions':
-        return json({ ok: true, result: await s3.listVersions(grantKey(body.key)) }, 200);
-      case 'deleteVersion':
-        await s3.deleteVersion(grantKey(body.key), requireString(body.versionId, 'versionId', 1024));
-        return json({ ok: true, result: { deleted: true } }, 200);
-      case 'restoreVersion': {
-        // Restoring is a server-side copy of the old version onto the same key:
-        // it becomes the new latest version, and nothing is overwritten lossily.
-        const key = grantKey(body.key);
-        const versionId = requireString(body.versionId, 'versionId', 1024);
-        const meta = await s3.headObject(key, versionId);
-        if (!Number.isSafeInteger(meta.contentLength) || meta.contentLength < 0 || meta.contentLength > 10000 * COPY_SINGLE_LIMIT) {
-          throw new BadRequestError('Invalid object size for S3 copy.');
-        }
-        if (meta.contentLength > COPY_SINGLE_LIMIT) {
-          // CopyObject stops at 5 GiB. Restore overwrites the current version
-          // by design, so the multipart copy carries no If-None-Match.
-          // Same pinning rule as copyOne: an immutable version, or a strong
-          // ETag with verified copy-source preconditions.
-          const eTag = isStrongETag(meta.eTag) ? meta.eTag : undefined;
-          const immutableVersion = versionId !== 'null';
-          if (!eTag && !immutableVersion) {
-            throw new BadRequestError(`Cannot safely restore ${key}: the provider did not return a strong ETag.`);
-          }
-          if (!immutableVersion && !s3.supportsCondition('copy')) {
-            throw new BadRequestError('A multipart copy requires a pinned version or verified copy-source preconditions.');
-          }
-          await multipartCopy(s3, cleanup, { key, versionId, eTag }, key, meta);
-        } else {
-          await s3.copyObject(key, key, versionId);
-        }
-        return json({ ok: true, result: { restored: true } }, 200);
-      }
-      case 'listTree':
-        return json({
-          ok: true,
-          result: { objects: await listTreeObjects(s3, asString(body.prefix, 1024) ?? '') },
-        }, 200);
-      case 'restore':
-        await s3.restoreObject(grantKey(body.key), Math.max(1, Math.trunc(numberOr(body.days, 1))));
-        return json({ ok: true, result: { requested: true } }, 200);
-      case 'search': {
-        const needle = requireString(body.query, 'query', 256);
-        return json({
-          ok: true,
-          result: await s3.searchKeys(needle, { prefix: asString(body.prefix, 1024) }),
-        }, 200);
-      }
-      case 'createFolder': {
-        const key = grantKey(body.key);
-        if (!key.endsWith('/')) throw new BadRequestError('A folder key must end with /.');
-        await s3.putObject(key, '');
-        return json({ ok: true, result: { created: true } }, 200);
-      }
-      case 'copy': {
-        const result = await copyTree(
-          s3,
-          cleanup,
-          grantKey(body.sourceKey, 'sourceKey'),
-          grantKey(body.destKey, 'destKey'),
-        );
-        return json({ ok: true, result: { copied: result.length } }, 200);
-      }
-      case 'rename': {
-        const sourceKey = grantKey(body.sourceKey, 'sourceKey');
-        const destKey = grantKey(body.destKey, 'destKey');
-        const copied = await copyTree(s3, cleanup, sourceKey, destKey, true);
-        session.signal?.throwIfAborted();
-        return json({ ok: false, error: `Copied ${copied.length} objects. All sources were retained. ` +
-          'Automatic deletion is unsafe because no immutable precondition identifies the exact source revision. ' +
-          'Review each source before removing it explicitly.' }, 200);
-      }
-      case 'share': {
-        // The link outlives the session and the vault lock by design, so it
-        // holds presigned URLs for this one object, not the session's keys.
-        const key = grantKey(body.key);
-        const expiresIn = shareSeconds(body.expiresIn);
-        if (!sessions.noteLinkCreated(sessionId)) return linkQuota();
-        const token = await linksOf(options).create({
-          kind: 'read',
-          ...linkTarget(session, key),
-          get: await linkUrl(session, key, 'GET', expiresIn),
-          head: await linkUrl(session, key, 'HEAD', expiresIn),
-        }, expiresIn * 1000);
-        return json({ ok: true, result: { url: `/api/s3/media/${token}`, expiresIn } }, 200);
-      }
-      case 'shareWrite': {
-        const key = grantKey(body.key);
-        const expiresIn = shareSeconds(body.expiresIn);
-        const maxBytes = Math.min(UPLOAD_CAP_MAX, Math.max(1, numberOr(body.maxBytes, UPLOAD_CAP_DEFAULT)));
-        if (!sessions.noteLinkCreated(sessionId)) return linkQuota();
-        const token = await linksOf(options).create({
-          kind: 'write',
-          ...linkTarget(session, key),
-          put: await linkUrl(session, key, 'PUT', expiresIn),
-          maxBytes,
-        }, expiresIn * 1000);
-        return json({ ok: true, result: { url: `/api/s3/upload/${token}`, expiresIn, maxBytes } }, 200);
-      }
-      case 'presignGet': {
-        session.signal?.throwIfAborted();
-        const url = await presignGetUrl(
-          signer(session),
-          targetOf(session),
-          grantKey(body.key),
-          presignExpiry(body.expiresIn),
-        );
-        session.signal?.throwIfAborted();
-        return json({
-          ok: true,
-          result: { url },
-        }, 200);
-      }
-      case 'presignPut': {
-        session.signal?.throwIfAborted();
-        const url = await presignPutUrl(
-          signer(session),
-          targetOf(session),
-          grantKey(body.key),
-          body.contentType === undefined ? undefined : requireString(body.contentType, 'contentType', 256),
-          presignExpiry(body.expiresIn),
-        );
-        session.signal?.throwIfAborted();
-        return json({
-          ok: true,
-          result: { url },
-        }, 200);
-      }
-      case 'media': {
-        const key = grantKey(body.key);
-        // Preview grants are session-bound: they die with the session and can
-        // be handed back early by the preview itself (op mediaRevoke).
-        const token = sessions.mintMedia(sessionId, key, { versionId: asString(body.versionId, 1024) });
-        if (!token) return json({ ok: false, error: 'S3 session expired or unknown.' }, 404);
-        return json({ ok: true, result: { url: `/api/s3/media/${token}` } }, 200);
-      }
-      case 'mediaRevoke': {
-        const token = requireString(body.token, 'token', 128);
-        return json({ ok: true, result: { revoked: sessions.revokeMediaForSession(sessionId, token) } }, 200);
-      }
-      case 'probe':
-        return json({ ok: true, result: await probe(session.endpoint, session.bucket, session.pathStyle, options, requestSignal) }, 200);
-      default:
-        return json({ ok: false, error: 'Unknown S3 operation.' }, 400);
+    for (const handle of CALL_GROUPS) {
+      const response = await handle(op, session, body, ctx);
+      if (response) return response;
     }
+    return json({ ok: false, error: 'Unknown S3 operation.' }, 400);
   } catch (err) {
     if (session.signal?.aborted) return json({ ok: false, error: 'S3 session expired or unknown.' }, 404);
     const failed = s3Failure(err, op ?? 's3');
     if (failed) return failed;
     throw err;
   }
-}
-
-/** Answer when one session has used its allowance of share and upload links. */
-function linkQuota(): Response {
-  return json({ ok: false, error: 'This session has created its limit of share and upload links. Open a new session to create more.', reason: 'capacity' }, 503);
-}
-
-/** Link lifetime: 1 minute to 7 days, in whole seconds (it is also the presigned expiry). */
-function shareSeconds(value: unknown): number {
-  return Math.trunc(Math.min(SHARE_MAX_SECONDS, Math.max(SHARE_MIN_SECONDS, numberOr(value, 3600))));
-}
-
-/** SigV4 presigned URLs accept 1 second to 7 days, in whole seconds. */
-function presignExpiry(value: unknown): number {
-  return Math.min(SHARE_MAX_SECONDS, Math.max(1, Math.trunc(numberOr(value, 3600))));
 }
 
 function sessionMaterial(
