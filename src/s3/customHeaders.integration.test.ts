@@ -283,6 +283,17 @@ describe('custom headers on the wire', () => {
     expect(put.headers['x-tenant-id']).toBe('acme');
   });
 
+  test('a stored if-match header cannot bypass the conditional-write guard', async () => {
+    // Built directly so the screen is skipped, as an older row would be.
+    const c = client({ 'if-match': '"stale"' });
+    const before = seen.length;
+    await expect(c.putObject('a.txt', 'abc', 'text/plain')).rejects.toMatchObject({
+      status: 501,
+      code: 'ConditionalWriteUnverified',
+    });
+    expect(seen.length).toBe(before);
+  });
+
   test('headers read back from the database are screened again', () => {
     // The column is cleartext and outlives upgrades, so the request path cannot
     // trust what it finds there.

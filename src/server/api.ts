@@ -4,7 +4,7 @@ import { relayObjectResponse as relay } from './objectResponse.ts';
 import { readBoundedText } from '../lib/boundedBody.ts';
 import { assertConnectionEndpoint } from '../s3/endpoint.ts';
 import { AwsClient } from '../lib/aws4fetch.ts';
-import { parseStoredHeaders } from '../s3/customHeaders.ts';
+import { MAX_CUSTOM_HEADER_BYTES, MAX_CUSTOM_HEADERS, parseStoredHeaders } from '../s3/customHeaders.ts';
 import { presignGetUrl, presignProxiedUrl, presignPutUrl } from '../s3/presign.ts';
 import { assertSafeObjectKey, buildS3Url } from '../s3/url.ts';
 import { S3RequestError, type PartInfo, type ProbeResult } from '../s3/client.ts';
@@ -852,6 +852,30 @@ async function copyTree(
   return copied;
 }
 
+/** Strict bound on headers arriving over the API; stored rows are screened more leniently. */
+function customHeadersWithinCaps(raw: unknown): boolean {
+  let candidate: unknown = raw;
+  if (typeof raw === 'string') {
+    if (raw.length > MAX_CUSTOM_HEADER_BYTES) return false;
+    try {
+      candidate = JSON.parse(raw);
+    } catch {
+      return true;
+    }
+  }
+  if (candidate === null || typeof candidate !== 'object' || Array.isArray(candidate)) return true;
+  const entries = Object.entries(candidate as Record<string, unknown>);
+  if (entries.length > MAX_CUSTOM_HEADERS) return false;
+  const encoder = new TextEncoder();
+  let bytes = 0;
+  for (const [name, value] of entries) {
+    bytes += encoder.encode(name).length;
+    if (typeof value === 'string') bytes += encoder.encode(value).length;
+    if (bytes > MAX_CUSTOM_HEADER_BYTES) return false;
+  }
+  return true;
+}
+
 function sessionMaterial(
   body: Record<string, unknown>,
   policy: ProxyTargetPolicy = DEFAULT_PROXY_TARGET_POLICY,
@@ -874,6 +898,9 @@ function sessionMaterial(
   }
   if (typeof body.sessionToken === 'string' && body.sessionToken.length > SESSION_TOKEN_MAX) {
     return { ok: false, detail: SESSION_TOKEN_TOO_LONG };
+  }
+  if (!customHeadersWithinCaps(body.headers)) {
+    return { ok: false, detail: 'Too many or too large custom headers.' };
   }
   try {
     buildS3Url({ endpoint, bucket, pathStyle: body.pathStyle === true });

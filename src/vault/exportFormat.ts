@@ -1,5 +1,5 @@
 import { assertConnectionEndpoint } from '../s3/endpoint.ts';
-import { assertSafeCustomHeaders, parseStoredHeaders } from '../s3/customHeaders.ts';
+import { parseStoredHeaders, screenStoredHeaders, type HeaderIssue } from '../s3/customHeaders.ts';
 import type { EncryptedPayload } from './crypto.ts';
 import { VaultManager, type SealedVault } from './vault.ts';
 
@@ -14,6 +14,8 @@ export interface BackupEnvelope extends SealedVault {
 
 export interface VerifiedBackup extends BackupManifest {
   legacy: boolean;
+  /** Saved headers a current rule refuses. They are left out of the restored rows. */
+  droppedHeaders: { profileId: string; dropped: HeaderIssue[] }[];
 }
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -77,10 +79,14 @@ function legacyKeys(meta: unknown): SealedVault {
   return keyMaterial(values.get('salt'), values.get('wrapped_dek'));
 }
 
-async function verifiedProfiles(raw: unknown, verifier: VaultManager): Promise<Record<string, unknown>[]> {
+async function verifiedProfiles(
+  raw: unknown,
+  verifier: VaultManager,
+): Promise<{ rows: Record<string, unknown>[]; droppedHeaders: VerifiedBackup['droppedHeaders'] }> {
   if (!Array.isArray(raw)) throw new Error('Invalid backup profile list');
   const ids = new Set<string>();
   const rows: Record<string, unknown>[] = [];
+  const droppedHeaders: VerifiedBackup['droppedHeaders'] = [];
   for (const row of raw) {
     if (!record(row) || typeof row.id !== 'string' ||
         !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(row.id) ||
@@ -99,7 +105,10 @@ async function verifiedProfiles(raw: unknown, verifier: VaultManager): Promise<R
     if (headers != null && (!record(headers) || Object.values(headers).some(value => typeof value !== 'string'))) {
       throw new Error('Invalid backup headers');
     }
-    const safeHeaders = assertSafeCustomHeaders(headers as Record<string, string> | undefined);
+    // A header that a rule added after this backup was made is left out rather
+    // than failing the whole restore.
+    const { headers: safeHeaders, dropped } = screenStoredHeaders(headers);
+    if (dropped.length) droppedHeaders.push({ profileId: row.id, dropped });
     const sealed = encrypted(row.encrypted_credentials);
     const creds = await verifier.decryptCredentials(sealed);
     if (!record(creds) || typeof creds.accessKeyId !== 'string' || !creds.accessKeyId ||
@@ -114,7 +123,7 @@ async function verifiedProfiles(raw: unknown, verifier: VaultManager): Promise<R
       encrypted_credentials: sealed,
     });
   }
-  return rows;
+  return { rows, droppedHeaders };
 }
 
 /** Far above any real vault (about 1 KB per connection); refuses before reading into memory. */
@@ -136,7 +145,10 @@ export async function openManifest(file: Blob, passphrase: string): Promise<Veri
     const manifest: unknown = raw.version === 1 ? raw :
       JSON.parse(await verifier.openBackup(encrypted(raw.manifest), header(sealed)));
     if (!record(manifest)) throw new Error('Invalid manifest');
-    return { ...sealed, legacy: raw.version === 1, profiles: await verifiedProfiles(manifest.profiles, verifier) };
+    const { rows, droppedHeaders } = await verifiedProfiles(manifest.profiles, verifier);
+    const droppedCount = droppedHeaders.reduce((sum, item) => sum + item.dropped.length, 0);
+    if (droppedCount) console.warn(`Backup restore: ${droppedCount} saved header(s) are no longer allowed and were left out.`);
+    return { ...sealed, legacy: raw.version === 1, profiles: rows, droppedHeaders };
   } catch {
     throw new Error('Backup integrity check failed. The current vault has been preserved.');
   } finally {

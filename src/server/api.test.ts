@@ -1496,3 +1496,29 @@ describe('input validation', () => {
     }
   });
 });
+
+describe('custom headers on session creation', () => {
+  const options = () => ({ expectedToken: GATE, sessions: new SessionStore(), lookup: LOOKUP });
+
+  test('more than the allowed number of headers is a 400', async () => {
+    const headers = Object.fromEntries(Array.from({ length: 21 }, (_, i) => [`x-h-${i}`, 'v']));
+    const response = await open(options(), sessionBody({ headers }));
+    expect(response.status).toBe(400);
+    expect(JSON.stringify(await response.json())).toContain('Too many or too large custom headers.');
+  });
+
+  test('headers totalling 20 KiB are a 400', async () => {
+    const headers = Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`x-h-${i}`, 'v'.repeat(1024)]));
+    expect((await open(options(), sessionBody({ headers }))).status).toBe(400);
+  });
+
+  test('a string-encoded oversized value is a 400', async () => {
+    const headers = JSON.stringify({ 'x-h': 'v'.repeat(20 * 1024) });
+    expect((await open(options(), sessionBody({ headers }))).status).toBe(400);
+  });
+
+  test('a couple of small headers are accepted', async () => {
+    const response = await open(options(), sessionBody({ headers: { 'x-tenant-id': 'acme', 'x-request-id': '1' } }));
+    expect(response.status).toBe(200);
+  });
+});

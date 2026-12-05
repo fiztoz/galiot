@@ -57,6 +57,16 @@ describe('vault backup verification', () => {
 
   test('unsafe legacy endpoints and header values cannot reach restored rows', async () => {
     await expect(openManifest(file(legacy([{ ...row(), endpoint: 'https://s3.example.com?temporary' }])), password)).rejects.toThrow('integrity');
-    await expect(openManifest(file(legacy([{ ...row(), custom_headers: { authorization: 'fixture' } }])), password)).rejects.toThrow('integrity');
+    await expect(openManifest(file(legacy([{ ...row(), custom_headers: { 'x-tenant': 1 } }])), password)).rejects.toThrow('integrity');
+  });
+
+  test('a backup carrying a now-refused header restores without it and reports the drop', async () => {
+    const stale = { ...row(), custom_headers: { 'x-tenant': 'archive', 'x-amz-acl': 'public-read', authorization: 'fixture' } };
+    const verified = await openManifest(file(legacy([stale])), password);
+    expect(verified.profiles[0]?.custom_headers).toEqual({ 'x-tenant': 'archive' });
+    expect(verified.droppedHeaders).toHaveLength(1);
+    expect(verified.droppedHeaders[0]?.profileId).toBe(stale.id);
+    expect(verified.droppedHeaders[0]?.dropped.map(item => item.name).sort()).toEqual(['authorization', 'x-amz-acl']);
+    expect((await openManifest(file(legacy([row()])), password)).droppedHeaders).toEqual([]);
   });
 });

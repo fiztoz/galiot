@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import {
   APP_OWNED_FOR_TEST,
+  MAX_CUSTOM_HEADER_BYTES,
   MAX_CUSTOM_HEADERS,
   MAX_HEADER_NAME_LENGTH,
   MAX_HEADER_VALUE_LENGTH,
@@ -8,6 +9,9 @@ import {
   normalizeCustomHeaders,
   parseStoredHeaders,
   rejectReason,
+  rejectText,
+  screenStoredHeaders,
+  storageAffectingHeaders,
   withCustomHeaders,
 } from './customHeaders';
 
@@ -25,10 +29,27 @@ describe('header names that are allowed', () => {
       'x-partition-key',
       'x-api-version',
       'x-trace-sample',
-      'if-none-match',
     ]) {
       expect(kind(name), `${name} should be allowed`).toBe(null);
     }
+  });
+
+  test('storage-affecting headers stay allowed and are listed for review', () => {
+    const storage = [
+      'x-amz-server-side-encryption',
+      'x-amz-server-side-encryption-aws-kms-key-id',
+      'x-amz-server-side-encryption-context',
+      'x-amz-server-side-encryption-bucket-key-enabled',
+      'x-amz-storage-class',
+      'x-amz-tagging',
+    ];
+    const routing = ['x-amz-request-payer', 'x-amz-expected-bucket-owner'];
+    for (const name of [...storage, ...routing]) {
+      expect(kind(name), `${name} should be allowed`).toBe(null);
+    }
+    const headers = Object.fromEntries([...storage, ...routing, 'x-tenant-id'].map((name) => [name, 'v']));
+    expect(storageAffectingHeaders(headers).sort()).toEqual([...storage].sort());
+    expect(storageAffectingHeaders({})).toEqual([]);
   });
 
   test('object metadata is allowed even when it is about a token', () => {
@@ -93,6 +114,40 @@ describe('header names that are refused', () => {
     expect(kind('content-md5')).toBe('app-owned');
     expect(kind('x-galiot-bridge-target')).toBe('app-owned');
     expect(APP_OWNED_FOR_TEST).toEqual(['content-md5', 'content-type', 'range', 'x-galiot-bridge-target']);
+  });
+
+  test('S3 headers that change object state or bypass checks Galiot makes', () => {
+    for (const name of [
+      'x-amz-acl',
+      'x-amz-grant-read',
+      'x-amz-grant-full-control',
+      'x-amz-website-redirect-location',
+      'x-amz-object-lock-mode',
+      'x-amz-object-lock-retain-until-date',
+      'x-amz-object-lock-legal-hold',
+      'x-amz-bypass-governance-retention',
+      'x-amz-copy-source',
+      'x-amz-copy-source-range',
+      'x-amz-copy-source-if-match',
+      'x-amz-metadata-directive',
+      'x-amz-tagging-directive',
+      'if-match',
+      'if-none-match',
+      'if-modified-since',
+      'if-unmodified-since',
+      'x-amz-checksum-sha256',
+      'x-amz-checksum-crc32',
+      'x-amz-sdk-checksum-algorithm',
+      'x-amz-trailer',
+      'x-amz-decoded-content-length',
+      'x-amz-mfa',
+      'content-encoding',
+      'If-None-Match',
+    ]) {
+      expect(kind(name), `${name} should be refused`).toBe('s3-semantic');
+    }
+    const result = rejectReason('x-amz-acl', 'public-read');
+    expect(result && rejectText(result)).toContain('changes how objects are stored');
   });
 
   test('credential-looking names, because the column is cleartext', () => {
@@ -277,5 +332,50 @@ describe('withCustomHeaders', () => {
   test('no custom headers leaves the call headers untouched', () => {
     expect(withCustomHeaders(undefined, { range: 'bytes=0-' })).toEqual({ range: 'bytes=0-' });
     expect(withCustomHeaders(undefined)).toEqual({});
+  });
+});
+
+describe('caps on every path', () => {
+  const many = (count: number) =>
+    Object.fromEntries(Array.from({ length: count }, (_, i) => [`x-h-${i}`, 'v']));
+
+  test('parseStoredHeaders keeps at most MAX_CUSTOM_HEADERS entries', () => {
+    const parsed = parseStoredHeaders(many(25));
+    expect(Object.keys(parsed)).toHaveLength(MAX_CUSTOM_HEADERS);
+    expect(Object.keys(parsed)).toEqual(Object.keys(many(MAX_CUSTOM_HEADERS)));
+  });
+
+  test('parseStoredHeaders stops before the byte cap', () => {
+    // 20 entries of about 1 KiB each is 20 KiB in total.
+    const big = Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`x-big-${i}`, 'v'.repeat(1024)]));
+    const parsed = parseStoredHeaders(big);
+    const bytes = Object.entries(parsed).reduce((sum, [name, value]) => sum + name.length + value.length, 0);
+    expect(bytes).toBeLessThanOrEqual(MAX_CUSTOM_HEADER_BYTES);
+    expect(Object.keys(parsed).length).toBeGreaterThan(0);
+    expect(Object.keys(parsed).length).toBeLessThan(20);
+  });
+
+  test('normalizeCustomHeaders reports an oversized total as an issue', () => {
+    const big = Array.from({ length: 10 }, (_, i) => ({ name: `x-big-${i}`, value: 'v'.repeat(2000) }));
+    const result = normalizeCustomHeaders(big);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.issues.some((issue) => issue.name === '(too large)')).toBe(true);
+  });
+});
+
+describe('screenStoredHeaders', () => {
+  test('keeps what parseStoredHeaders keeps and reports what it refused', () => {
+    const raw = { 'x-tenant-id': 'acme', 'x-amz-acl': 'public-read', 'If-Match': '"abc"', 'x-api-key': 'nope' };
+    const { headers, dropped } = screenStoredHeaders(raw);
+    expect(headers).toEqual({ 'x-tenant-id': 'acme' });
+    expect(parseStoredHeaders(raw)).toEqual(headers);
+    expect(dropped.map((item) => item.name)).toEqual(['x-amz-acl', 'if-match', 'x-api-key']);
+    expect(dropped[0]?.reason).toContain('changes how objects are stored');
+  });
+
+  test('reports nothing for empty or malformed input', () => {
+    expect(screenStoredHeaders(null)).toEqual({ headers: {}, dropped: [] });
+    expect(screenStoredHeaders('not json')).toEqual({ headers: {}, dropped: [] });
+    expect(screenStoredHeaders('{"x-a":"1"}')).toEqual({ headers: { 'x-a': '1' }, dropped: [] });
   });
 });

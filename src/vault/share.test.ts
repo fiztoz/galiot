@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { storageAffectingHeaders } from '../s3/customHeaders';
 import { buildConnectionShare, connectionShareText, parseConnectionShare } from './share';
 import type { ConnectionRow } from '../db/client';
 
@@ -79,5 +80,20 @@ describe('connection share', () => {
       headers: { 'x-ok': '1', [forbiddenHeaderName]: 'v', 'x-bad': 'a\r\nX-Injected: yes' },
     }));
     expect(parsed.headers).toEqual({ 'x-ok': '1' });
+  });
+
+  test('drops headers that change object state and flags storage-affecting ones', () => {
+    const base = JSON.parse(connectionShareText(row)) as Record<string, unknown>;
+    const parsed = parseConnectionShare(JSON.stringify({
+      ...base,
+      headers: {
+        'x-tenant-id': 'acme',
+        'x-amz-acl': 'public-read',
+        'x-amz-server-side-encryption-aws-kms-key-id': 'key-1',
+      },
+    }));
+    expect(parsed.headers['x-amz-acl']).toBeUndefined();
+    expect(parsed.headers['x-amz-server-side-encryption-aws-kms-key-id']).toBe('key-1');
+    expect(storageAffectingHeaders(parsed.headers)).toEqual(['x-amz-server-side-encryption-aws-kms-key-id']);
   });
 });
