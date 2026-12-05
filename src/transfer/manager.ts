@@ -56,6 +56,20 @@ export class PartialEnqueueError extends Error {
   }
 }
 
+/** One file of a batch download. `destination` defaults to OPFS staging. */
+export interface DownloadItem {
+  key: string;
+  size: number | null;
+  destination?: DownloadDestination;
+  localPath?: string | null;
+}
+interface DownloadContext {
+  profile: ConnectionRow;
+  credentials: EncryptedPayload;
+  target: ReturnType<typeof profileConfig>;
+  identity: string;
+}
+
 type Listener = (event: TransferEvent) => void;
 type TerminalEvent = Extract<TransferEvent, { type: 'done' | 'error' | 'paused' | 'canceled' }>;
 interface Attempt {
@@ -440,10 +454,64 @@ class TransferManager {
     const generation = this.generation;
     const db = this.requireDb();
     await this.init(db);
+    const context = await this.downloadContext(db, profile);
+    return this.startDownload(db, generation, context, { key, size, destination, localPath });
+  }
+
+  /**
+   * Queues many downloads of one connection. The sealed credentials and the
+   * target identity are read once; every task still goes through `start()`, so
+   * each keeps its own ownership lock and its own `matchesStoredTarget` check.
+   * A task that fails lands in `failed` and does not stop the others. If
+   * `beforeEach` throws, the batch stops there and that item and every
+   * remaining one are reported in `failed` with that error.
+   */
+  async enqueueDownloads(
+    profile: ConnectionRow,
+    items: DownloadItem[],
+    options: { beforeEach?: (item: DownloadItem) => Promise<void> } = {},
+  ): Promise<{ queued: string[]; failed: { key: string; error: string }[] }> {
+    const queued: string[] = [];
+    const failed: { key: string; error: string }[] = [];
+    if (items.length === 0) return { queued, failed };
+    const generation = this.generation;
+    const db = this.requireDb();
+    await this.init(db);
+    const context = await this.downloadContext(db, profile);
+    const describe = (error: unknown) => error instanceof Error ? error.message : String(error);
+
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i] as DownloadItem;
+      try {
+        await options.beforeEach?.(item);
+      } catch (error) {
+        for (const rest of items.slice(i)) failed.push({ key: rest.key, error: describe(error) });
+        break;
+      }
+      try {
+        queued.push(await this.startDownload(db, generation, context, item));
+      } catch (error) {
+        failed.push({ key: item.key, error: describe(error) });
+      }
+    }
+    return { queued, failed };
+  }
+
+  /** What every download of one connection shares: read once per batch. */
+  private async downloadContext(db: AppDB, profile: ConnectionRow): Promise<DownloadContext> {
     const credentials = await getSealedCredentials(db, profile.id, profile.profile_revision);
-    const taskId = crypto.randomUUID();
     const target = profileConfig(profile);
     const identity = await transferTargetIdentity({ ...target, profileId: profile.id, credentials });
+    return { profile, credentials, target, identity };
+  }
+
+  private async startDownload(
+    db: AppDB, generation: number, { profile, credentials, target, identity }: DownloadContext, item: DownloadItem,
+  ): Promise<string> {
+    const { key, size } = item;
+    const destination = item.destination ?? { kind: 'staged' as const };
+    const localPath = item.localPath ?? null;
+    const taskId = crypto.randomUUID();
 
     await this.start(taskId, generation, async attempt => {
       await db.query(

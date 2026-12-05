@@ -542,10 +542,22 @@ async function startBulkDownload(
     if (op === 's3.list') return fiveFiles();
     throw new Error(`Unexpected operation: ${op}`);
   }) as typeof vaultService.call;
-  const spy = spyOn(transferManager, 'enqueueDownload').mockImplementation(async () => {
-    if (++calls === 2) await gate.promise;
-    enqueued++;
-    return crypto.randomUUID();
+  // Mirrors the real batch: a throwing `beforeEach` stops it and reports the rest as failed.
+  const spy = spyOn(transferManager, 'enqueueDownloads').mockImplementation(async (_profile, items, options) => {
+    const queued: string[] = [];
+    const failed: { key: string; error: string }[] = [];
+    for (const [index, item] of items.entries()) {
+      try {
+        await options?.beforeEach?.(item);
+      } catch (error) {
+        for (const rest of items.slice(index)) failed.push({ key: rest.key, error: error instanceof Error ? error.message : String(error) });
+        break;
+      }
+      if (++calls === 2) await gate.promise;
+      enqueued++;
+      queued.push(crypto.randomUUID());
+    }
+    return { queued, failed };
   });
   await render(profile);
   await until(() => container.textContent!.includes('5 loaded items'));
@@ -565,7 +577,8 @@ test('navigating away keeps queueing a bulk download and reports it afterwards',
       release();
       await until(() => enqueued() === 5);
       await until(() => container.textContent!.includes('Queued 5 downloads'));
-      expect(spy).toHaveBeenCalledTimes(5);
+      expect(enqueued()).toBe(5);
+      expect(spy).toHaveBeenCalledTimes(1);
     } finally { release(); spy.mockRestore(); }
   });
 });
@@ -581,7 +594,7 @@ test('a connection edit mid-loop stops the bulk download and reports how many we
       release();
       await until(() => container.textContent!.includes('Queued 2 of 5 downloads. The rest were not queued'));
       expect(enqueued()).toBe(2);
-      expect(spy).toHaveBeenCalledTimes(2);
+      expect(spy).toHaveBeenCalledTimes(1);
     } finally { release(); spy.mockRestore(); }
   });
 });
