@@ -587,7 +587,12 @@ describe('server-side file operations', () => {
   });
 
   test.each(['copy', 'rename'])('%s stops before writing when a later folder member already exists', async op => {
-    const { calls, forward } = scripted([{ body: LIST_TWO }, { status: 404 }, {}]);
+    // Answered by path, not by arrival order: the destination checks run concurrently.
+    const { calls, forward } = routed({
+      'GET /archive/': { body: LIST_TWO },
+      'HEAD /archive/b/x.txt': { status: 404 },
+      'HEAD /archive/b/y.txt': {},
+    });
     const options = { expectedToken: GATE, sessions: new SessionStore(), lookup: LOOKUP, forward };
     const { result } = await (await open(options)).json() as { result: { sessionId: string } };
     const res = await handleAppRequest(callRequest(result.sessionId, { op, sourceKey: 'a/', destKey: 'b/' }), options);
