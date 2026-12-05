@@ -14,7 +14,7 @@ test('transfer gate fails closed and recognizes owner and execution locks', asyn
   expect(await transfersAreActive(locks('unrelated'))).toBe(false);
 });
 
-async function noticeHarness(probe: (signal: AbortSignal) => Promise<Response>, build?: string) {
+async function noticeHarness(probe: (signal: AbortSignal) => Promise<Response>, build?: string, heldLock = 'galiot-task-owner-123') {
   const window = new Window({ url: 'https://example.com/path#part' });
   const previous = Object.getOwnPropertyDescriptors(globalThis);
   let now = 1_000;
@@ -32,7 +32,7 @@ async function noticeHarness(probe: (signal: AbortSignal) => Promise<Response>, 
   };
   window.clearTimeout = id => { if (id !== undefined) timeouts.delete(id); };
   const signals: AbortSignal[] = [];
-  const globals = { window, document: window.document, navigator: window.navigator, IS_REACT_ACT_ENVIRONMENT: true,
+  const globals = { window, document: window.document, navigator: window.navigator, localStorage: window.localStorage, IS_REACT_ACT_ENVIRONMENT: true,
     fetch: async (url: string, options: RequestInit) => {
       expect(url).toBe('/app-version.json');
       expect(options.cache).toBe('no-store');
@@ -44,7 +44,7 @@ async function noticeHarness(probe: (signal: AbortSignal) => Promise<Response>, 
     },
   };
   Object.assign(globalThis, globals);
-  Object.defineProperty(window.navigator, 'locks', { value: { query: async () => ({ held: [{ name: 'galiot-task-owner-123' }] }) } });
+  Object.defineProperty(window.navigator, 'locks', { value: { query: async () => ({ held: heldLock ? [{ name: heldLock }] : [] }) } });
   if (build !== undefined) {
     const meta = document.createElement('meta');
     meta.name = 'galiot-build'; meta.content = build; document.head.append(meta);
@@ -197,6 +197,27 @@ test('effect teardown cancels pending probes and ignores a late response from th
     await act(async () => pending.resolve(Response.json({ build: b })));
     await ui.focus();
     expect(ui.signals).toHaveLength(2);
+  } finally {
+    await ui.close();
+  }
+});
+
+test('Refresh waits while a download is still being handed to the browser', async () => {
+  const ui = await noticeHarness(async () => Response.json({ build: b }), a, '');
+  let reloads = 0;
+  Object.defineProperty(ui.window.location, 'reload', { configurable: true, value: () => { reloads++; } });
+  try {
+    await ui.render();
+    await ui.focus(0);
+    expect(ui.container.textContent).toContain('Update available');
+    const key = 'galiot-staging-deadline-00000000-0000-4000-8000-000000000001';
+    ui.window.localStorage.setItem(key, String(Date.now() + 30_000));
+    await ui.click('Refresh to update');
+    expect(ui.container.textContent).toContain('A download is still being handed to the browser. Try again in a few seconds.');
+    expect(reloads).toBe(0);
+    ui.window.localStorage.setItem(key, String(Date.now() - 1));
+    await ui.click('Refresh to update');
+    expect(reloads).toBe(1);
   } finally {
     await ui.close();
   }

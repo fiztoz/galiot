@@ -1,5 +1,6 @@
 import { expect, spyOn, test } from 'bun:test';
-import { armStagingHandoff, assertNoPendingHandoffs, cleanupStaging, holdStaging } from './stagingLifetime';
+import type { AppDB } from '../db/client';
+import { armStagingHandoff, assertNoPendingHandoffs, cleanupStaging, holdStaging, sweepOrphanedStaging } from './stagingLifetime';
 
 // A shared lock service stands in for two independent browser contexts.
 function lockService(): LockManager {
@@ -79,4 +80,100 @@ test('peer cleanup waits for browser handoff, including owner exit', async () =>
     if (previousLocal) Object.defineProperty(globalThis, 'localStorage', previousLocal);
     else Reflect.deleteProperty(globalThis, 'localStorage');
   }
+});
+
+const ids = {
+  orphan: '00000000-0000-4000-8000-000000000001',
+  completed: '00000000-0000-4000-8000-000000000002',
+  paused: '00000000-0000-4000-8000-000000000003',
+  handoff: '00000000-0000-4000-8000-000000000004',
+  held: '00000000-0000-4000-8000-000000000005',
+};
+
+/** In-memory OPFS staging tree and localStorage, plus a task ledger for the sweep. */
+async function sweepHarness(
+  entries: string[], tasks: Record<string, string>, run: (env: {
+    locks: LockManager; entries: Set<string>; values: Map<string, string>; sweep: () => Promise<string[]>;
+  }) => Promise<void>,
+) {
+  const previous = Object.getOwnPropertyDescriptor(globalThis.navigator, 'storage');
+  const previousLocal = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const values = new Map<string, string>();
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    get length() { return values.size; },
+    key: (index: number) => [...values.keys()][index] ?? null,
+    setItem: (key: string, value: string) => values.set(key, value),
+    getItem: (key: string) => values.get(key) ?? null,
+    removeItem: (key: string) => values.delete(key),
+  } });
+  const present = new Set(entries);
+  const storage = { getDirectory: async () => ({ getDirectoryHandle: async () => ({
+    async *keys() { yield* [...present]; },
+    removeEntry: async (name: string) => {
+      if (!present.delete(name)) throw new DOMException('Missing', 'NotFoundError');
+    },
+  }) }) } as unknown as StorageManager;
+  Object.defineProperty(globalThis.navigator, 'storage', { configurable: true, value: storage });
+  const db = { query: async (_sql: string, params: unknown[]) => ({
+    rows: (params[0] as string[]).filter(id => id in tasks).map(id => ({ id, status: tasks[id] })),
+  }) } as unknown as AppDB;
+  try {
+    const locks = lockService();
+    await run({ locks, entries: present, values, sweep: () => sweepOrphanedStaging(db, locks, storage) });
+  } finally {
+    if (previous) Object.defineProperty(globalThis.navigator, 'storage', previous);
+    else Reflect.deleteProperty(globalThis.navigator, 'storage');
+    if (previousLocal) Object.defineProperty(globalThis, 'localStorage', previousLocal);
+    else Reflect.deleteProperty(globalThis, 'localStorage');
+  }
+}
+
+test('sweep removes an orphan download with no task row', async () => {
+  await sweepHarness([`download-${ids.orphan}`], {}, async ({ entries, sweep }) => {
+    expect(await sweep()).toEqual([ids.orphan]);
+    expect(entries.size).toBe(0);
+  });
+});
+
+test('sweep removes a completed task whose handoff deadline has passed', async () => {
+  await sweepHarness([`download-${ids.completed}`], { [ids.completed]: 'completed' }, async ({ entries, values, sweep }) => {
+    values.set(`galiot-staging-deadline-${ids.completed}`, String(Date.now() - 1_000));
+    expect(await sweep()).toEqual([ids.completed]);
+    expect(entries.size).toBe(0);
+    expect(values.size).toBe(0);
+  });
+});
+
+test('sweep keeps a paused task so it can resume', async () => {
+  const names = [`download-${ids.paused}`, `task-${ids.paused}`];
+  await sweepHarness(names, { [ids.paused]: 'paused' }, async ({ entries, sweep }) => {
+    expect(await sweep()).toEqual([]);
+    expect([...entries]).toEqual(names);
+  });
+});
+
+test('sweep keeps a task still within its handoff deadline', async () => {
+  await sweepHarness([`download-${ids.handoff}`], { [ids.handoff]: 'completed' }, async ({ entries, values, sweep }) => {
+    values.set(`galiot-staging-deadline-${ids.handoff}`, String(Date.now() + 30_000));
+    expect(await sweep()).toEqual([]);
+    expect([...entries]).toEqual([`download-${ids.handoff}`]);
+  });
+});
+
+test('sweep keeps a task whose staging lock is held elsewhere and never waits for it', async () => {
+  await sweepHarness([`download-${ids.held}`], {}, async ({ locks, entries, sweep }) => {
+    const release = await holdStaging(locks, ids.held);
+    try {
+      expect(await sweep()).toEqual([]);
+      expect([...entries]).toEqual([`download-${ids.held}`]);
+    } finally { release(); }
+  });
+});
+
+test('sweep leaves entries that are not task-<uuid> or download-<uuid> alone', async () => {
+  const names = ['download-not-a-uuid', 'notes.txt', `other-${ids.orphan}`];
+  await sweepHarness(names, {}, async ({ entries, sweep }) => {
+    expect(await sweep()).toEqual([]);
+    expect([...entries]).toEqual(names);
+  });
 });

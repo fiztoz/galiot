@@ -7,7 +7,7 @@ import { sessionCacheKey, transferTargetIdentity } from './session';
 import type { EncryptedPayload } from '../vault/crypto';
 import { removeStaging, TRANSFER_LOCK } from './checkpoint';
 import { DEFAULT_PART_SIZE, clampConcurrency } from './planner';
-import { armStagingHandoff, assertNoPendingHandoffs, cleanupStaging, HANDOFF_MS, holdStaging } from './stagingLifetime';
+import { armStagingHandoff, assertNoPendingHandoffs, cleanupStaging, HANDOFF_MS, holdStaging, sweepOrphanedStaging } from './stagingLifetime';
 import { claimResume, parkTransfer, parseTaskControl, watchTransferOwners, withTaskOwnership } from './ownership';
 import type { TaskControl } from './ownership';
 import type {
@@ -153,6 +153,7 @@ class TransferManager {
   private channel: BroadcastChannel | null = null;
   private generation = 0;
   private deleting = false;
+  private sweptStaging = false;
   private profileChanges = new Map<string, number>();
   private events: Promise<void> = Promise.resolve();
   private directoryTargets = new Map<string, DownloadDestination>();
@@ -254,6 +255,11 @@ class TransferManager {
     // working signing port. Without Web Locks, do not guess that a tab died.
     const locks = globalThis.navigator?.locks;
     if (locks) this.stopRecovery ??= watchTransferOwners(db, locks);
+    if (locks && !this.sweptStaging) {
+      // Once per page load, without delaying init. Leftovers are only wasted quota.
+      this.sweptStaging = true;
+      void sweepOrphanedStaging(db, locks).catch(error => console.error('Could not sweep staged downloads:', error));
+    }
     const generation = this.generation;
     this.initPromise = (async () => {
       const worker = new Worker(new URL('../workers/transfer.worker.ts', import.meta.url), {
@@ -598,6 +604,19 @@ class TransferManager {
       }
     }
     return problems;
+  }
+
+  /**
+   * Before a connection is deleted (its tasks cascade away), queue removal of
+   * the staged file of each of its downloads: the rows go, the files would not.
+   */
+  async discardProfileDownloads(db: AppDB, profileId: string): Promise<void> {
+    this.db ??= db;
+    this.invalidateProfile(profileId);
+    const tasks = await db.query<{ id: string }>(
+      `SELECT id FROM transfer_tasks WHERE profile_id = $1 AND direction = 'download'`, [profileId],
+    );
+    for (const { id } of tasks.rows) this.queueStagingCleanup(id);
   }
 
   /** Removes a finished or paused task, cancelling its incomplete S3 upload first. */

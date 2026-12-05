@@ -346,3 +346,33 @@ test('a non-retryable failure on file 3 of 5 reports the two uploads already que
     expect(rows.map(row => row.id)).toEqual(partial.queued);
   });
 });
+
+test('deleting a connection queues staging cleanup for its downloads', async () => {
+  const paused = '22222222-2222-4222-8222-222222222221';
+  const completed = '22222222-2222-4222-8222-222222222222';
+  const upload = '22222222-2222-4222-8222-222222222223';
+  await handoff('before commit', 'terminal', async () => {
+    const removed: string[] = [];
+    Object.defineProperty(globalThis.navigator, 'storage', { configurable: true, value: {
+      getDirectory: async () => ({ getDirectoryHandle: async () => ({
+        removeEntry: async (name: string) => { removed.push(name); },
+      }) }),
+    } });
+    for (const [id, direction, status] of [[paused, 'download', 'paused'], [completed, 'download', 'completed'], [upload, 'upload', 'paused']]) {
+      await db.query(
+        `INSERT INTO transfer_tasks (id, profile_id, direction, remote_key, file_size, status)
+         VALUES ($1, $2, $3, $4, 3, $5)`, [id, profileId, direction, `cleanup/${id}`, status]);
+    }
+    try {
+      await transferManager.discardProfileDownloads(db as unknown as AppDB, profileId);
+      await new Promise(resolve => setTimeout(resolve, 20));
+      // Earlier tests' delayed cleanups may also land here; only these ids matter.
+      expect(removed.filter(name => name.includes('22222222-2222-4222-8222-22222222222')).sort()).toEqual([
+        `download-${paused}`, `download-${completed}`, `task-${paused}`, `task-${completed}`,
+      ]);
+    } finally {
+      Reflect.deleteProperty(globalThis.navigator, 'storage'); // the harness's vault wipe must not touch the fake tree
+      await db.query(`DELETE FROM transfer_tasks WHERE remote_key LIKE 'cleanup/%'`);
+    }
+  });
+});
