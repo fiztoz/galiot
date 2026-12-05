@@ -47,7 +47,7 @@ import {
 import { formatBytes, formatDate } from '../lib/format';
 import { localFileExists, localFolder } from '../transfer/download';
 import { scheduleListingRefresh } from '../transfer/listingRefresh';
-import { transferManager } from '../transfer/manager';
+import { PartialEnqueueError, transferManager } from '../transfer/manager';
 import { LocalPane, REMOTE_OBJECT_MIME, type RemoteDropItem } from './LocalPane';
 import { hasWritePermission } from '../localfs/localDirectory';
 import { FolderOpen, PanelLeftClose, Pencil, Link2, FolderPlus, FolderUp, Files, Info, Snowflake, Command, Keyboard, Rows3 } from 'lucide-react';
@@ -138,6 +138,18 @@ interface ListingPage extends ListingPosition {
 }
 const samePage = (a: ListingPosition | null, b: ListingPosition | null) =>
   a !== null && b !== null && a.generation === b.generation && a.page_count === b.page_count;
+function partialDownloadMessage(queued: number, total: number, err: unknown): string {
+  const reason = err instanceof Error ? err.message : String(err);
+  return queued === 0 ? reason : `Queued ${queued} of ${total} downloads. The rest were not queued: ${reason}`;
+}
+
+/** A result that must stay visible after the folder view that produced it unmounts. */
+interface BackgroundResult {
+  kind: 'notice' | 'error';
+  text: string;
+  profileId: string;
+}
+
 const CONNECTION_CHANGED = 'This connection changed. Select the objects again using the current settings.';
 
 function lastSegment(key: string): string {
@@ -166,6 +178,12 @@ export function Explorer(props: ExplorerProps) {
   const [viewMode, setViewMode] = useState<ViewMode>('list');
   const [showLocal, setShowLocal] = useState(false);
   const [guardedDraft, setGuardedDraft] = useState<DraftSnapshot | null>(null);
+  // Results of work that outlives a folder view (bulk queueing, deletes). The
+  // folder workspace unmounts on navigation, so it cannot show them itself.
+  const [backgroundResult, setBackgroundResult] = useState<BackgroundResult | null>(null);
+  useEffect(() => { setBackgroundResult(null); }, [props.profile.id]);
+  const reportResult = useCallback((result: BackgroundResult) => setBackgroundResult(result), []);
+  const dismissResult = useCallback(() => setBackgroundResult(null), []);
   // The parent's profile projection omits credentials. Observe the database row
   // version here as well, so even a same-millisecond credential edit invalidates
   // this workspace. Read the visible settings in that same snapshot.
@@ -184,12 +202,15 @@ export function Explorer(props: ExplorerProps) {
     {...props} profile={workspaceProfile} prefix={prefix} navigateTo={props.onNavigate ?? setPrefix}
     staleProfile={workspaceProfile.profile_revision !== profile?.profile_revision} setGuardedDraft={setGuardedDraft}
     filters={filters} setFilters={setFilters} viewMode={viewMode} setViewMode={setViewMode}
-    showLocal={showLocal} setShowLocal={setShowLocal} />;
+    showLocal={showLocal} setShowLocal={setShowLocal}
+    backgroundResult={backgroundResult?.profileId === props.profile.id ? backgroundResult : null}
+    reportResult={reportResult} dismissResult={dismissResult} />;
 }
 
 function FolderWorkspace({
   db, profile: profileSnapshot, onBack, prefix, pathname, navigateTo, onEditorDirtyChange, navigationPending,
   staleProfile, setGuardedDraft, filters, setFilters, viewMode, setViewMode, showLocal, setShowLocal,
+  backgroundResult, reportResult, dismissResult,
 }: Omit<ExplorerProps, 'profile'> & {
   profile: ProfileSnapshot;
   prefix: string;
@@ -202,6 +223,9 @@ function FolderWorkspace({
   setViewMode: (value: ViewMode) => void;
   showLocal: boolean;
   setShowLocal: React.Dispatch<React.SetStateAction<boolean>>;
+  backgroundResult: BackgroundResult | null;
+  reportResult: (result: BackgroundResult) => void;
+  dismissResult: () => void;
 }) {
   // This workspace is keyed by profile revision. Keep the reference stable
   // as well: reloading the EditorPanel's profile would reset its document.
@@ -262,6 +286,11 @@ function FolderWorkspace({
   const { id: profileId, bucket, endpoint, region, path_style: pathStyle } = profile;
   const profileRevision = profile.profile_revision;
   const activeWorkspace = useRef(false);
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   useLayoutEffect(() => {
     activeWorkspace.current = !staleProfile;
     return () => {
@@ -281,6 +310,23 @@ function FolderWorkspace({
     const result = await db.query('SELECT 1 FROM profiles WHERE id = $1 AND xmin::text = $2', [profileId, profileRevision]);
     if (!activeWorkspace.current || !result.rows.length) throw new Error(CONNECTION_CHANGED);
   }, [db, profileId, profileRevision]);
+
+  /**
+   * Revision check for work that may outlive this view (bulk queueing). Unlike
+   * `assertCurrentProfile`, it does not require the workspace to stay mounted,
+   * but it still stops as soon as the connection row changes.
+   */
+  const assertProfileRevision = useCallback(async () => {
+    const result = await db.query('SELECT 1 FROM profiles WHERE id = $1 AND xmin::text = $2', [profileId, profileRevision]);
+    if (!result.rows.length) throw new Error(CONNECTION_CHANGED);
+  }, [db, profileId, profileRevision]);
+
+  /** Shows a result in this view while it is live, else in the outer banner that survives navigation. */
+  const report = useCallback((kind: BackgroundResult['kind'], text: string) => {
+    if (!activeWorkspace.current) reportResult({ kind, text, profileId });
+    else if (kind === 'error') setError(text);
+    else setNotice(text);
+  }, [reportResult, profileId]);
 
   const listingPage = useLiveQuery<ListingPage>(
     `SELECT generation::text, page_count, has_more, capped, malformed, profile_revision = $4 AS current_revision
@@ -539,21 +585,28 @@ function FolderWorkspace({
           })),
         );
         if (files.length === 0) {
-          setNotice('Nothing to download in that selection.');
+          report('notice', 'Nothing to download in that selection.');
           return;
         }
-        for (const file of files) {
-          await assertCurrentProfile();
-          await transferManager.enqueueDownload(profile, file.key, file.size, { kind: 'staged' }, file.name);
+        let queued = 0;
+        try {
+          for (const file of files) {
+            await assertProfileRevision();
+            await transferManager.enqueueDownload(profile, file.key, file.size, { kind: 'staged' }, file.name);
+            queued += 1;
+          }
+        } catch (err) {
+          report('error', partialDownloadMessage(queued, files.length, err));
+          return;
         }
-        setNotice(
+        report('notice',
           `Queued ${files.length} download${files.length === 1 ? '' : 's'} — progress is in the transfer panel.` +
             (archived > 0
               ? ` ${archived} archived object${archived === 1 ? '' : 's'} included; if one fails, restore it from Details first.`
               : ''),
         );
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        report('error', err instanceof Error ? err.message : String(err));
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -733,11 +786,13 @@ function FolderWorkspace({
         const ids = await transferManager.enqueueUploads(profile, prefix, files, {
           relativePaths: relativePaths?.map((path) => uploadKey('', path)),
         });
-        setNotice(
+        report('notice',
           `Queued ${ids.length} upload${ids.length === 1 ? '' : 's'} — progress is in the transfer panel.`,
         );
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        report('error', err instanceof PartialEnqueueError
+          ? `Queued ${err.queued.length} of ${err.total} uploads. The rest were not queued: ${err.message}`
+          : err instanceof Error ? err.message : String(err));
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -806,26 +861,28 @@ function FolderWorkspace({
       await assertCurrentProfile();
       if (deletionRef.current !== pending) throw new Error(CONNECTION_CHANGED);
       const result = await deleteKeys(db, deleteSelection.profile, plan.keys);
-      if (!activeWorkspace.current) return;
       // Cached subfolder rows only go once nothing under that folder failed.
       for (const folder of plan.folders) {
         if (!result.errors.some(e => e.key.startsWith(folder))) await forgetCachedFolder(db, profile, folder);
       }
       if (result.errors.length > 0) {
-        setError(
+        report('error',
           `Some keys failed to delete: ${result.errors.slice(0, 20).map((e) => `${e.key} (${e.message})`).join(', ')}` +
             (result.errors.length > 20 ? ` and ${result.errors.length - 20} more` : ''),
         );
       } else {
-        setNotice(`Deleted ${result.deleted.filter(key => !key.endsWith('/')).length.toLocaleString()} object(s).`);
+        report('notice', `Deleted ${result.deleted.filter(key => !key.endsWith('/')).length.toLocaleString()} object(s).`);
       }
-      setSelected(new Set());
-      anchorKeyRef.current = null;
-      if (deletionRef.current === pending) closeDelete();
+      // The rest is this view's own state, which is gone once it unmounts.
+      if (activeWorkspace.current) {
+        setSelected(new Set());
+        anchorKeyRef.current = null;
+        if (deletionRef.current === pending) closeDelete();
+      }
     } finally {
-      setBusyAction(null);
+      if (mounted.current) setBusyAction(null);
     }
-  }, [db, deleteSelection, assertCurrentProfile, assertNotLocked, closeDelete]);
+  }, [db, deleteSelection, assertCurrentProfile, assertNotLocked, closeDelete, report]);
 
   const handleCopyUri = useCallback(async () => {
     const uriList = [...selected].map((key) => `s3://${bucket}/${key}`).join('\n');
@@ -1034,17 +1091,24 @@ function FolderWorkspace({
       collisions: Set<string>,
       archived: number,
     ) => {
-      for (const file of files) {
-        await assertCurrentProfile();
-        await transferManager.enqueueDownload(
-          profile,
-          file.key,
-          file.size,
-          { kind: 'directory', handle, filename: file.name, replace: collisions.has(file.name) },
-          file.name,
-        );
+      let queued = 0;
+      try {
+        for (const file of files) {
+          await assertProfileRevision();
+          await transferManager.enqueueDownload(
+            profile,
+            file.key,
+            file.size,
+            { kind: 'directory', handle, filename: file.name, replace: collisions.has(file.name) },
+            file.name,
+          );
+          queued += 1;
+        }
+      } catch (err) {
+        report('error', partialDownloadMessage(queued, files.length, err));
+        return;
       }
-      setNotice(
+      report('notice',
         `Saving ${files.length} file${files.length === 1 ? '' : 's'} into the local folder…` +
           (archived > 0
             ? ` ${archived} archived object${archived === 1 ? '' : 's'} included; if one fails, restore it from Details first.`
@@ -1374,6 +1438,35 @@ function FolderWorkspace({
             <X size={14} />
           </button>
         </div>
+      )}
+
+      {/* Result of work that outlived an earlier folder view */}
+      {backgroundResult && (
+        backgroundResult.kind === 'error' ? (
+          <div className="flex-none px-4 py-2.5 bg-red-50 dark:bg-red-950/40 border-b border-red-100 dark:border-red-900/40 text-sm text-red-700 dark:text-red-400 flex items-start justify-between gap-3">
+            <span className="break-words">{backgroundResult.text}</span>
+            <button
+              type="button"
+              onClick={dismissResult}
+              className="flex-none p-1 rounded hover:bg-red-100 dark:hover:bg-red-900/40"
+              aria-label="Dismiss error"
+            >
+              <X size={14} />
+            </button>
+          </div>
+        ) : (
+          <div className="flex-none px-4 py-2 bg-teal-50/70 dark:bg-teal-950/30 border-b border-teal-100 dark:border-teal-900/40 text-xs text-teal-800 dark:text-teal-300 flex items-center justify-between gap-3">
+            <span>{backgroundResult.text}</span>
+            <button
+              type="button"
+              onClick={dismissResult}
+              className="p-1 rounded hover:bg-teal-100 dark:hover:bg-teal-900/40"
+              aria-label="Dismiss notice"
+            >
+              <X size={12} />
+            </button>
+          </div>
+        )
       )}
 
       {/* Notice */}
