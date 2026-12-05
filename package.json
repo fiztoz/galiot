@@ -11,7 +11,7 @@
     "build": "bun scripts/copy-pdfjs-assets.ts && vite build",
     "preview": "vite preview",
     "type-check": "tsc --noEmit && tsc --noEmit -p tsconfig.tools.json",
-    "lint": "oxlint -c .oxlintrc.json --max-warnings 11 src tests",
+    "lint": "oxlint -c .oxlintrc.json --max-warnings 10 src tests",
     "test": "bun test",
     "test:ui": "bash scripts/ui-checks.sh",
     "test:integrity": "bun run scripts/integrity-test.ts",
