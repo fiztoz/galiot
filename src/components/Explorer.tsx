@@ -634,15 +634,18 @@ function FolderWorkspace({
           report('notice', 'Nothing to download in that selection.');
           return;
         }
-        let queued = 0;
         try {
-          for (const file of files) {
-            await assertProfileRevision();
-            await transferManager.enqueueDownload(profile, file.key, file.size, { kind: 'staged' }, file.name);
-            queued += 1;
+          const { queued, failed } = await transferManager.enqueueDownloads(
+            profile,
+            files.map(file => ({ key: file.key, size: file.size, destination: { kind: 'staged' as const }, localPath: file.name })),
+            { beforeEach: assertProfileRevision },
+          );
+          if (failed.length > 0) {
+            report('error', partialDownloadMessage(queued.length, files.length, failed[0]!.error));
+            return;
           }
         } catch (err) {
-          report('error', partialDownloadMessage(queued, files.length, err));
+          report('error', partialDownloadMessage(0, files.length, err));
           return;
         }
         report('notice',
@@ -1187,21 +1190,23 @@ function FolderWorkspace({
       collisions: Set<string>,
       archived: number,
     ) => {
-      let queued = 0;
       try {
-        for (const file of files) {
-          await assertProfileRevision();
-          await transferManager.enqueueDownload(
-            profile,
-            file.key,
-            file.size,
-            { kind: 'directory', handle, filename: file.name, replace: collisions.has(file.name) },
-            file.name,
-          );
-          queued += 1;
+        const { queued, failed } = await transferManager.enqueueDownloads(
+          profile,
+          files.map(file => ({
+            key: file.key,
+            size: file.size,
+            destination: { kind: 'directory' as const, handle, filename: file.name, replace: collisions.has(file.name) },
+            localPath: file.name,
+          })),
+          { beforeEach: assertProfileRevision },
+        );
+        if (failed.length > 0) {
+          report('error', partialDownloadMessage(queued.length, files.length, failed[0]!.error));
+          return;
         }
       } catch (err) {
-        report('error', partialDownloadMessage(queued, files.length, err));
+        report('error', partialDownloadMessage(0, files.length, err));
         return;
       }
       report('notice',

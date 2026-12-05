@@ -4,6 +4,7 @@ import { pg_trgm } from '@electric-sql/pglite/contrib/pg_trgm';
 import { LeaderChangedError } from '@electric-sql/pglite/worker';
 import type { AppDB, ConnectionRow } from '../db/client';
 import { runMigrations } from '../db/migrations';
+import * as repository from '../vault/repository';
 import { vaultService } from '../vault/vaultService';
 import { PartialEnqueueError, transferManager } from './manager';
 import type { TransferEvent, TransferWorkerEvent } from './protocol';
@@ -344,6 +345,70 @@ test('a non-retryable failure on file 3 of 5 reports the two uploads already que
     const rows = (await db.query<{ id: string }>(
       `SELECT id FROM transfer_tasks WHERE remote_key LIKE 'partial/%' ORDER BY remote_key`)).rows;
     expect(rows.map(row => row.id)).toEqual(partial.queued);
+  });
+});
+
+test('a batch of downloads reads the sealed credentials once and shares one target identity', async () => {
+  await handoff('before commit', 'terminal', async ({ worker }) => {
+    const sealed = spyOn(repository, 'getSealedCredentials');
+    try {
+      const result = await transferManager.enqueueDownloads(profile, [
+        { key: 'batch-ok/a', size: 1, localPath: 'a' },
+        { key: 'batch-ok/b', size: 2, localPath: 'b' },
+        { key: 'batch-ok/c', size: null, localPath: 'c' },
+      ]);
+      expect(sealed).toHaveBeenCalledTimes(1);
+      expect(result.failed).toEqual([]);
+      expect(result.queued).toHaveLength(3);
+      expect(worker.jobs).toHaveLength(3);
+      const rows = (await db.query<{ id: string; target_identity: string; status: string; direction: string }>(
+        `SELECT id, target_identity, status, direction FROM transfer_tasks WHERE remote_key LIKE 'batch-ok/%' ORDER BY remote_key`)).rows;
+      expect(rows.map(row => row.id)).toEqual(result.queued);
+      expect(new Set(rows.map(row => row.target_identity)).size).toBe(1);
+      expect(rows[0]!.target_identity).toBeTruthy();
+      expect(rows.every(row => row.status === 'queued' && row.direction === 'download')).toBe(true);
+    } finally { sealed.mockRestore(); }
+  });
+});
+
+test('a download that fails authorization lands in failed and does not stop the rest of the batch', async () => {
+  await handoff('before commit', 'terminal', async ({ worker }) => {
+    const replacement = 'https://replacement.example.com';
+    const original = profile.endpoint;
+    try {
+      const result = await transferManager.enqueueDownloads(profile, [
+        { key: 'batch-auth/a', size: 1 }, { key: 'batch-auth/b', size: 1 }, { key: 'batch-auth/c', size: 1 },
+      ], { beforeEach: async item => {
+        // Edit the connection under the second task only: its stored identity no longer matches the live profile.
+        await db.query('UPDATE profiles SET endpoint = $2 WHERE id = $1',
+          [profile.id, item.key === 'batch-auth/b' ? replacement : original]);
+      } });
+      expect(result.queued).toHaveLength(2);
+      expect(result.failed).toEqual([{ key: 'batch-auth/b', error: expect.stringContaining('cannot be verified') }]);
+      expect(worker.jobs).toHaveLength(2);
+      const statuses = (await db.query<{ remote_key: string; status: string }>(
+        `SELECT remote_key, status FROM transfer_tasks WHERE remote_key LIKE 'batch-auth/%' ORDER BY remote_key`)).rows;
+      expect(statuses).toEqual([
+        { remote_key: 'batch-auth/a', status: 'queued' },
+        { remote_key: 'batch-auth/b', status: 'failed' },
+        { remote_key: 'batch-auth/c', status: 'queued' },
+      ]);
+    } finally { await db.query('UPDATE profiles SET endpoint = $2 WHERE id = $1', [profile.id, original]); }
+  });
+});
+
+test('a batch stops at the first item whose pre-check throws and reports the rest as failed', async () => {
+  await handoff('before commit', 'terminal', async ({ worker }) => {
+    const result = await transferManager.enqueueDownloads(profile, [
+      { key: 'batch-stop/a', size: 1 }, { key: 'batch-stop/b', size: 1 }, { key: 'batch-stop/c', size: 1 },
+    ], { beforeEach: async item => { if (item.key !== 'batch-stop/a') throw new Error('This connection changed.'); } });
+    expect(result.queued).toHaveLength(1);
+    expect(result.failed).toEqual([
+      { key: 'batch-stop/b', error: 'This connection changed.' },
+      { key: 'batch-stop/c', error: 'This connection changed.' },
+    ]);
+    expect(worker.jobs).toHaveLength(1);
+    expect((await db.query(`SELECT 1 FROM transfer_tasks WHERE remote_key LIKE 'batch-stop/%'`)).rows).toHaveLength(1);
   });
 });
 
