@@ -344,4 +344,65 @@ describe('folder stats harvest', () => {
       await db.close();
     }
   });
+  test('a large walk is batched into objects_cache with the right prefix and filename', async () => {
+    const { harvestFolderStats } = await import('./objects');
+    const { vaultService } = await import('../vault/vaultService');
+    const db = await seededDb();
+    const directories = Array.from({ length: 300 }, (_, i) => `photos/d${i}/`);
+    const files = Array.from({ length: 600 }, (_, i) => ({
+      key: `photos/d${i % 300}/f${i}.jpg`,
+      size: i + 1,
+      lastModified: '2026-06-11T00:00:00.000Z',
+      eTag: `"e${i}"`,
+      storageClass: 'STANDARD',
+    }));
+    const rpc = spyOn(vaultService, 'call').mockResolvedValue({
+      directories, files, truncated: false, entryCount: 900,
+    } as never);
+    try {
+      const profile = (await db.query<ConnectionRow>('SELECT * FROM profiles WHERE id = $1', [PROFILE_ID])).rows[0]!;
+      await harvestFolderStats(db as unknown as AppDB, profile, 'photos/');
+      const dirs = (await db.query<{ key: string; prefix: string; filename: string }>(
+        `SELECT key, prefix, filename FROM objects_cache WHERE is_dir AND key LIKE 'photos/d%/'`,
+      )).rows;
+      expect(dirs).toHaveLength(300);
+      expect(dirs.every(r => r.key === `photos/${r.filename}/`)).toBe(true);
+      const rows = (await db.query<{ key: string; prefix: string; filename: string; size: string }>(
+        `SELECT key, prefix, filename, size FROM objects_cache WHERE NOT is_dir AND key LIKE 'photos/d%/f%.jpg'`,
+      )).rows;
+      expect(rows).toHaveLength(600);
+      const f599 = rows.find(r => r.key === 'photos/d299/f599.jpg')!;
+      expect(f599.prefix).toBe('photos/d299/');
+      expect(f599.filename).toBe('f599.jpg');
+      expect(Number(f599.size)).toBe(600);
+    } finally {
+      rpc.mockRestore();
+      await db.close();
+    }
+  });
+
+  test('a truncated walk keeps rows it did not return', async () => {
+    const { harvestFolderStats } = await import('./objects');
+    const { vaultService } = await import('../vault/vaultService');
+    const db = await seededDb();
+    const rpc = spyOn(vaultService, 'call').mockResolvedValue({
+      directories: [],
+      files: [{ key: 'photos/a.jpg', size: 1_000, lastModified: '2026-06-11T00:00:00.000Z', eTag: '"a"', storageClass: 'STANDARD' }],
+      truncated: true,
+      entryCount: 1,
+    } as never);
+    try {
+      const profile = (await db.query<ConnectionRow>('SELECT * FROM profiles WHERE id = $1', [PROFILE_ID])).rows[0]!;
+      const others = `SELECT key FROM objects_cache
+         WHERE starts_with(key, 'photos/') AND key <> 'photos/' AND key <> 'photos/a.jpg' ORDER BY key`;
+      const before = (await db.query<{ key: string }>(others)).rows.map(r => r.key);
+      expect(before.length).toBeGreaterThan(0);
+      await harvestFolderStats(db as unknown as AppDB, profile, 'photos/');
+      const after = (await db.query<{ key: string }>(others)).rows.map(r => r.key);
+      expect(after).toEqual(before);
+    } finally {
+      rpc.mockRestore();
+      await db.close();
+    }
+  });
 });

@@ -3,6 +3,7 @@ import { openManifest, sealManifest } from '../vault/exportFormat';
 import { VaultManager } from '../vault/vault';
 import { zeroBuffer } from '../vault/crypto';
 import { ServerCapacityError, type AdmissionFailureReason } from '../s3/admission';
+import { collectFolderStats } from '../s3/folderStats';
 import { MAX_EDITOR_BYTES, RemoteS3, closeServerSession, listBucketsFromServer, openServerSession, probeFromServer, readEditorText } from '../s3/remote';
 import {
   MAX_IMPORT_FILE_BYTES,
@@ -22,7 +23,6 @@ import {
   type VaultRequest,
   type VaultResponse,
   type VaultMethod,
-  type FolderStatsResult,
 } from '../vault/protocol';
 
 /** Minimal byte formatter for worker-side error messages. */
@@ -198,66 +198,6 @@ async function handleSessionRequest(request: SessionRequest): Promise<void> {
     };
     port.postMessage(response);
   }
-}
-
-/**
- * Walks a folder subtree depth-first with delimiter listing, collecting every
- * directory and file entry for an exact roll-up (roadmap 2.4). Capped so a
- * single click can never run away on a huge bucket.
- */
-async function collectFolderStats(
-  client: RemoteS3,
-  rootKey: string,
-  maxEntries: number,
-): Promise<FolderStatsResult> {
-  const directories: string[] = [];
-  const files: FolderStatsResult['files'] = [];
-  const stack: string[] = [rootKey];
-
-  let entryCount = 0;
-  let truncated = false;
-
-  while (stack.length > 0 && !truncated) {
-    const prefix = stack.pop() as string;
-    let continuationToken: string | undefined;
-
-    do {
-      const page = await client.listObjects(prefix, {
-        delimiter: '/',
-        maxKeys: 1000,
-        continuationToken,
-      });
-
-      for (const childPrefix of page.prefixes) {
-        entryCount += 1;
-        if (entryCount > maxEntries) {
-          truncated = true;
-          break;
-        }
-        directories.push(childPrefix);
-        stack.push(childPrefix);
-      }
-
-      for (const object of page.objects) {
-        entryCount += 1;
-        if (entryCount > maxEntries) {
-          truncated = true;
-          break;
-        }
-        files.push({
-          key: object.key,
-          size: object.size,
-          lastModified: object.lastModified,
-          eTag: object.eTag,
-          storageClass: object.storageClass,
-        });
-      }
-
-      continuationToken = page.isTruncated ? page.nextContinuationToken : undefined;
-    } while (continuationToken && !truncated);
-  }
-
-  return { directories, files, truncated, entryCount };
 }
 
 async function dispatch<M extends VaultMethod>(
