@@ -61,9 +61,11 @@ jobs:
 
       # Load first, smoke-test, then publish: a tag must pass the same
       # container checks main CI enforces before any image becomes public.
+      # The smoke test runs the runner's own architecture (amd64).
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
+          platforms: linux/amd64
           push: false
           load: true
           tags: ${{ steps.meta.outputs.tags }}
@@ -85,9 +87,32 @@ jobs:
           headers=$(curl -sI http://127.0.0.1:8788/)
           echo "$headers" | grep -qi 'content-security-policy' || { echo "::error::missing CSP header"; exit 1; }
           echo "$headers" | grep -qi 'x-content-type-options' || { echo "::error::missing nosniff header"; exit 1; }
-      - name: Publish the smoked image
+      # Publish both architectures. The Dockerfile's final stage only copies
+      # files, so the arm64 image needs no emulation; every layer comes from the
+      # cache of the smoked build above.
+      - name: Publish the smoked image (amd64 and arm64)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+      - name: Verify the published image lists both platforms
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
         run: |
           set -euo pipefail
-          printf '%s\n' "${{ steps.meta.outputs.tags }}" | while read -r tag; do
-            [ -n "$tag" ] && docker push "$tag"
+          image="$(printf '%s\n' "$TAGS" | head -1)"
+          inspected="$(docker buildx imagetools inspect "$image")"
+          printf '%s\n' "$inspected"
+          for platform in linux/amd64 linux/arm64; do
+            printf '%s\n' "$inspected" | grep -q "Platform:[[:space:]]*${platform}\$" \
+              || { echo "::error::$image does not list $platform"; exit 1; }
           done
+          # The chart's galiot/image-digest annotation must hold this digest
+          # (chart-release.yml checks it before pushing the chart).
+          digest="$(printf '%s\n' "$inspected" | awk '$1 == "Digest:" { print $2; exit }')"
+          echo "Published $image as $digest"
+          echo "Published \`$image\` as \`$digest\`. Set it as the chart's \`galiot/image-digest\` annotation before tagging chart-v*." >> "$GITHUB_STEP_SUMMARY"

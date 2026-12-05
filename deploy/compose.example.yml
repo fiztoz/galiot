@@ -11,7 +11,18 @@ services:
     # To build this checkout instead, replace the image line with `build: ..`.
     ports:
       - "8788:8788"
+    # Same container restrictions as the Helm chart: a read-only root
+    # filesystem with a writable /tmp (HOME points there), no Linux
+    # capabilities and no privilege escalation.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     environment:
+      HOME: /tmp
       GALIOT_HOST: 0.0.0.0
       GALIOT_PORT: "8788"
       # Required for a non-loopback bind; the server refuses to start without it.

@@ -33,9 +33,13 @@ externalPinning: false
 image:
   # -- Published by .github/workflows/release.yml on version tags.
   repository: ghcr.io/fiztoz/galiot
-  # -- Overrides the image tag. Defaults to the chart's appVersion.
+  # -- Overrides the image tag; renders repository:tag. Empty (default): the
+  # chart deploys the digest in its galiot/image-digest annotation (see
+  # Chart.yaml), or the appVersion tag if that annotation is missing.
+  # Precedence: image.digest, then image.tag, then the annotation, then appVersion.
   tag: ""
-  # -- Optional digest pin (e.g. sha256:abc...). Takes precedence over tag.
+  # -- Optional digest pin (e.g. sha256:abc...). Wins over image.tag and over
+  # the chart's galiot/image-digest annotation.
   digest: ""
   pullPolicy: IfNotPresent
 
