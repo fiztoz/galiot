@@ -3,11 +3,16 @@
  *
  * S3 ETags are content fingerprints with one caveat: for a multipart upload
  * the ETag is `"<md5-of-concatenated-part-md5s>-<partCount>"`, not the MD5 of
- * the object. Verifying a completed upload therefore means recomputing both
- * forms, which is what this module does.
+ * the object.
+ *
+ * What the app uses: `Md5` and `md5Base64` compute the per-part `Content-MD5`
+ * header sent with each upload. The ETag helpers (`md5Hex`, `multipartEtag`,
+ * `parseMultipartEtag`, `verifyAgainstEtag`) back the live check
+ * `bun run test:integrity` (`scripts/integrity-test.ts`). Completed uploads
+ * are not re-verified in the app.
  *
  * MD5 is implemented here (rather than via WebCrypto, which does not provide
- * it) purely to *verify* S3's own metadata — it is not used for signing or for
+ * it) to match S3's own metadata — it is not used for signing or for
  * any security decision.
  */
 

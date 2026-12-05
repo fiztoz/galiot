@@ -13,7 +13,7 @@ import {
   RotateCcw,
   ListX,
 } from 'lucide-react';
-import type { AppDB, ConnectionRow } from '../db/client';
+import { PROFILE_SELECT_COLUMNS, type AppDB, type ConnectionRow } from '../db/client';
 import { transferManager, type TransferTaskRow } from '../transfer/manager';
 import { formatBytes } from '../lib/format';
 import { etaSeconds, formatEta } from '../transfer/planner';
@@ -22,8 +22,6 @@ interface TransferDrawerProps {
   db: AppDB;
 }
 
-
-const PROFILE_COLUMNS = `id, name, protocol, endpoint, region, bucket, path_style, network, storage_class, custom_headers, created_at, updated_at`;
 
 const ACTIVE_STATUSES = new Set(['queued', 'transferring']);
 
@@ -54,7 +52,7 @@ export function TransferDrawer(_props: TransferDrawerProps) {
   );
 
   const profiles = useLiveQuery<ConnectionRow>(
-    `SELECT ${PROFILE_COLUMNS} FROM profiles`,
+    `SELECT ${PROFILE_SELECT_COLUMNS} FROM profiles`,
   );
 
   const profileById = useMemo(

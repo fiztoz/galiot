@@ -92,7 +92,7 @@ async function verifiedProfiles(
         !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(row.id) ||
         ids.has(row.id.toLowerCase()) || typeof row.endpoint !== 'string' ||
         !['name', 'bucket', 'region'].every(key => typeof row[key] === 'string' && row[key]) ||
-        (row.protocol != null && row.protocol !== 's3' && row.protocol !== 'sftp') ||
+        (row.protocol != null && row.protocol !== 's3') ||
         (row.path_style != null && typeof row.path_style !== 'boolean') ||
         (row.storage_class != null && typeof row.storage_class !== 'string') ||
         ![row.created_at, row.updated_at].every(date => date == null ||

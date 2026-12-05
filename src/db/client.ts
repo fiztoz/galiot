@@ -63,6 +63,9 @@ export function initDb(): Promise<AppDB> {
   return dbPromise;
 }
 
+/** Columns every `ConnectionRow` query selects, so no caller drifts from the type. */
+export const PROFILE_SELECT_COLUMNS = 'id, name, protocol, endpoint, region, bucket, path_style, network, storage_class, custom_headers, verify_editor_writes, created_at, updated_at';
+
 /** Row shape of `profiles` (credentials column intentionally omitted). */
 export interface ConnectionRow {
   /** MVCC revision captured with this profile snapshot, when available. */

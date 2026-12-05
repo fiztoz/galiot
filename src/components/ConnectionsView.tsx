@@ -16,7 +16,7 @@ import {
 import { ShareConnectionDialog } from './ShareConnectionDialog';
 import { parseConnectionShare, type ConnectionShare } from '../vault/share';
 import { useFocusTrap } from '../lib/useFocusTrap';
-import type { AppDB, ConnectionRow } from '../db/client';
+import { PROFILE_SELECT_COLUMNS, type AppDB, type ConnectionRow } from '../db/client';
 import { deleteConnection } from '../vault/repository';
 import { ConnectionDialog } from './ConnectionDialog';
 import { ProxyAccessPanel } from './ProxyAccessPanel';
@@ -31,8 +31,6 @@ interface ConnectionsViewProps {
   db: AppDB;
 }
 
-const CONNECTION_COLUMNS = `id, name, protocol, endpoint, region, bucket, path_style, network, storage_class, custom_headers, verify_editor_writes, created_at, updated_at`;
-
 function hostOf(endpoint: string): string {
   try {
     return new URL(endpoint).host;
@@ -44,7 +42,7 @@ function hostOf(endpoint: string): string {
 export function ConnectionsView({ db }: ConnectionsViewProps) {
   const { route, navigate, pending, discard, stay, setEditorDirty, addressChanged } = useFolderNavigation();
   const connections = useLiveQuery<ConnectionRow>(
-    `SELECT ${CONNECTION_COLUMNS} FROM profiles ORDER BY name ASC`,
+    `SELECT ${PROFILE_SELECT_COLUMNS} FROM profiles ORDER BY name ASC`,
   );
   const accountId = route?.accountId;
   const active = accountId ? connections?.rows.find((row) => row.id === accountId) : undefined;
