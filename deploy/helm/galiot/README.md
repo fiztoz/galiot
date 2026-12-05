@@ -127,6 +127,19 @@ deployment smaller than the one you asked for would only surface under load.
       nginx.ingress.kubernetes.io/session-cookie-name: galiot-pod
   ```
 
+- **No ingress or gateway in this release** (a `LoadBalancer` Service, or a
+  route you manage yourself): the chart refuses to render more than one
+  replica until you say what pins browsers. Set
+  `service.sessionAffinity: ClientIP` and the Service sends each client address
+  to one pod for `service.sessionAffinityTimeoutSeconds` (default 3 hours).
+  Behind NAT or a proxy many users share one address, so they share one pod:
+  sessions still work, load is only less even. If your own load balancer or
+  route pins browsers (cookie affinity), set `externalPinning: true` instead;
+  the chart cannot check it.
+- **Spreading:** with several replicas the chart adds a soft topology spread
+  constraint (one node at a time, `ScheduleAnyway`), so a single-node cluster
+  still runs every replica. Set `topologySpreadConstraints: []` to turn it
+  off, or give your own list.
 - Upgrades use `RollingUpdate`. Browsers on a replaced pod reconnect to
   another pod automatically. Transfers running on that pod are interrupted.
 
@@ -154,15 +167,17 @@ linkStore:
 - **Password:** generated into Secret `<release>-valkey` and kept across
   upgrades. GitOps tools that render with `helm template` (Argo CD) cannot
   read that Secret, so the chart would generate a new password on every
-  render. There, create the Secret yourself with letters and digits only, and
-  set `linkStore.valkey.auth.existingSecret`.
+  render. There, follow [GitOps (Argo CD)](#gitops-argo-cd).
 - **Persistence off (default):** links live in Valkey's memory and end if the
   Valkey pod restarts. On: an append-only file on a PersistentVolume keeps
   them. The volume size cannot change after install (StatefulSet claim).
 - **Memory:** `maxMemory` (default `200mb`) bounds the records; each is a few
   KB. When it is full, new links fail with 503; live links are never evicted.
-- With `networkPolicy.enabled`, a second policy admits only this release's
-  Galiot pods to Valkey, and managed Galiot egress gains a rule for it.
+- **Isolation:** a NetworkPolicy admits only this release's Galiot pods to
+  Valkey. It is on whenever the chart runs Valkey
+  (`linkStore.valkey.networkPolicy.enabled`, default `true`), not only with the
+  global `networkPolicy.enabled`. Your CNI must enforce NetworkPolicy; managed
+  Galiot egress (global `networkPolicy.egress`) gains a rule for Valkey.
 - Traffic to it is plain `redis://` inside the cluster. It carries sealed
   records and the password. For TLS, use your own Redis (option B) with
   `rediss://`.
@@ -197,7 +212,7 @@ linkStore:
 - **The link key:** generated into Secret `<release>-link-key` and kept across
   upgrades. Only the Galiot pods read it, never Valkey or your Redis. Because
   of it, someone who can write to the store cannot add a link that Galiot
-  serves. For Argo CD, create it yourself as you would the Valkey password:
+  serves. For Argo CD, see [GitOps (Argo CD)](#gitops-argo-cd); to create it yourself:
 
   ```bash
   kubectl create secret generic galiot-link-key \
@@ -222,6 +237,59 @@ linkStore:
   ready.
 - A link created with temporary (STS) credentials stops working when those
   credentials expire, even if the link's own expiry is later.
+
+#### GitOps (Argo CD)
+
+Argo CD renders the chart with `helm template`, where Helm's `lookup` finds
+nothing. The chart then generates a new Valkey password and a new link key on
+**every** render. Running pods keep the old values, so the break shows only at
+the next pod restart, when Valkey or Galiot starts with a value the other side
+does not have. Use one of these:
+
+- **(a) Recommended: your own Secrets.** Create them outside the chart (a
+  sealed or external secret, or `kubectl create secret`) and point the chart at
+  them. The chart then renders no Secret of its own for these values.
+
+  ```yaml
+  linkStore:
+    valkey:
+      auth:
+        existingSecret: galiot-valkey     # letters and digits only
+    key:
+      existingSecret: galiot-link-key     # at least 32 characters
+  ```
+
+- **(b) Keep the generated Secrets** and tell Argo CD to leave their data
+  alone once they exist. Add `ignoreDifferences` for each Secret's `/data` to
+  the Application, and the `RespectIgnoreDifferences=true` sync option so that
+  sync also keeps the live data instead of applying the new render
+  (the Secret's name is `<release>-valkey` and `<release>-link-key`; the core
+  API group is the empty string):
+
+  ```yaml
+  spec:
+    ignoreDifferences:
+      - group: ""
+        kind: Secret
+        name: galiot-valkey
+        jsonPointers:
+          - /data
+      - group: ""
+        kind: Secret
+        name: galiot-link-key
+        jsonPointers:
+          - /data
+    syncPolicy:
+      syncOptions:
+        - RespectIgnoreDifferences=true
+  ```
+
+  `RespectIgnoreDifferences` only takes effect for a resource that already
+  exists in the cluster, so the first sync still creates the Secrets with the
+  generated values, and later syncs keep them. Deleting a Secret makes the next
+  sync generate new values. See Argo CD's
+  [diffing customization](https://argo-cd.readthedocs.io/en/stable/user-guide/diffing/)
+  and [sync options](https://argo-cd.readthedocs.io/en/stable/user-guide/sync-options/#respect-ignore-differences).
 
 ## Custom name and logo (white-label)
 
@@ -418,7 +486,9 @@ browser/Ingress TLS or S3 signing.
   app never talks to the Kubernetes API.
 - `service.port` must be ≥1024 (non-root cannot bind privileged ports); the
   render fails otherwise.
-- Optional PodDisruptionBudget (`pdb.create`).
+- A PodDisruptionBudget (`maxUnavailable: 1`) when `replicaCount` is above 1,
+  so one node drain cannot take every replica; `pdb.create` forces it on
+  (`true`) or off (`false`).
 
 ### NetworkPolicy
 
@@ -487,6 +557,8 @@ if the mirror requires credentials. [Bun Docker images](https://bun.com/docs/ins
 | `branding.logo.svg` / `branding.logo.existingConfigMap` / `branding.logo.key` | `""` / `""` / `logo.svg` | Custom logo: inline SVG or mounted ConfigMap |
 | `preset.endpoint` / `preset.region` / `preset.pathStyle` | `""` / `""` / `false` | Pre-fill new connection forms |
 | `service.port` | `8788` | Service + container listen port (≥1024) |
+| `service.sessionAffinity` / `service.sessionAffinityTimeoutSeconds` | `""` / `10800` | `ClientIP` pins each client address to one pod at the Service; for 2+ replicas with no ingress or gateway |
+| `externalPinning` | `false` | Set `true` when your own load balancer or route pins browsers; lifts the 2+ replica check when no ingress or gateway is enabled |
 | `ingress.enabled` | `false` | Ingress with hosts/TLS |
 | `ingress.stickySessions` | `false` | Set `true` after adding cookie-affinity annotations; required when `replicaCount` > 1 |
 | `gateway.enabled` | `false` | Gateway API HTTPRoute (+ optional ReferenceGrant) |
@@ -496,11 +568,13 @@ if the mirror requires credentials. [Bun Docker images](https://bun.com/docs/ins
 | `linkStore.valkey.enabled` | `false` | Run one Valkey for share links; enables `replicaCount` > 1 |
 | `linkStore.valkey.persistence.enabled` / `.size` / `.storageClass` | `false` / `1Gi` / `""` | Keep links across Valkey restarts |
 | `linkStore.valkey.auth.existingSecret` / `.existingSecretKey` | `""` / `password` | Your Valkey password Secret (needed for Argo CD) |
+| `linkStore.valkey.networkPolicy.enabled` | `true` | NetworkPolicy so only this release's Galiot pods reach Valkey (also created when `networkPolicy.enabled` is true) |
 | `linkStore.valkey.maxMemory` / `.resources` | `200mb` / 50m/64Mi req, 256Mi limit | Valkey memory bound |
 | `linkStore.redis.existingSecret` / `.existingSecretKey` | `""` / `url` | Your own Redis URL Secret instead of the chart's Valkey |
 | `linkStore.key.existingSecret` / `.existingSecretKey` | `""` / `key` | Your link key Secret (needed for Argo CD); generated when empty |
 | `networkPolicy.enabled` | `false` | Enable the ingress policy |
 | `networkPolicy.egress` | `null` | Optional list of outbound rules |
-| `pdb.create` | `false` | PDB; with 1 replica prefer `maxUnavailable: 1`; with 2+ `minAvailable: 1` works |
+| `topologySpreadConstraints` | `null` | `null`: soft spread across nodes when `replicaCount` > 1; `[]`: none; a list is used as given |
+| `pdb.create` | `null` | `null`: PDB with `maxUnavailable: 1` when `replicaCount` > 1; `true`: always; `false`: never |
 | `resources` | 100m/128Mi req, 512Mi limit | No CPU limit by design |
 | `extraEnv` / `extraVolumes` / `extraVolumeMounts` | `[]` | Escape hatches |

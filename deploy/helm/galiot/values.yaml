@@ -19,9 +19,16 @@
 # RollingUpdate and need (1) a link store, linkStore.valkey or linkStore.redis,
 # so every pod serves every share link, and (2) each browser pinned to one pod,
 # because sessions live in the pod that opened them: the HTTPRoute does this by
-# default (gateway.sessionPersistence); an Ingress needs ingress.stickySessions.
+# default (gateway.sessionPersistence); an Ingress needs ingress.stickySessions;
+# with neither, set service.sessionAffinity=ClientIP or externalPinning=true.
 # The chart refuses to render 2+ replicas without them. See the chart README.
 replicaCount: 1
+
+# -- Set true to tell the chart that something outside it already pins each
+# browser to one pod (your load balancer's cookie affinity, an external route).
+# It only lifts the 2+ replica check for a release with no ingress or gateway;
+# the chart cannot verify the pinning. Otherwise use service.sessionAffinity.
+externalPinning: false
 
 image:
   # -- Published by .github/workflows/release.yml on version tags.
@@ -121,7 +128,9 @@ linkStore:
       # placed in a URL). Empty: the chart generates one and keeps it across
       # upgrades. Set this if a GitOps tool renders the chart with
       # `helm template` (Argo CD): the chart cannot read the existing Secret
-      # there and would generate a new password on every render.
+      # there and would generate a new password on every render. See the
+      # chart README, "GitOps (Argo CD)", for this and the ignoreDifferences
+      # alternative.
       existingSecret: ""
       existingSecretKey: password
     persistence:
@@ -142,6 +151,14 @@ linkStore:
         memory: 64Mi
       limits:
         memory: 256Mi
+    networkPolicy:
+      # -- Admit only this release's Galiot pods to Valkey (port 6379). On by
+      # default whenever the chart runs Valkey, even with networkPolicy.enabled
+      # off: without it any pod in the cluster could reach Valkey. The Valkey
+      # password still applies. Needs a CNI that enforces NetworkPolicy.
+      # Set false to manage Valkey's policy yourself (the global
+      # networkPolicy.enabled still creates it).
+      enabled: true
     nodeSelector: {}
     tolerations: []
     affinity: {}
@@ -154,7 +171,7 @@ linkStore:
     #     --from-literal=key="$(openssl rand -base64 32)"
     # Empty: the chart generates one and keeps it across upgrades. Set this
     # with a GitOps tool that renders with `helm template` (Argo CD), for the
-    # same reason as valkey.auth. Changing the key ends every live link;
+    # same reason as valkey.auth (chart README, "GitOps (Argo CD)"). Changing the key ends every live link;
     # restart the Galiot pods after you change it.
     existingSecret: ""
     existingSecretKey: key
@@ -173,6 +190,16 @@ service:
   # container runs as non-root uid 1000 and cannot bind privileged ports.
   port: 8788
   annotations: {}
+  # -- "" or None: no pinning at the Service. ClientIP: the Service sends one
+  # client address to one pod (kube-proxy). Use it with 2+ replicas when no
+  # ingress or gateway of this chart pins browsers. Behind NAT or a proxy many
+  # users share one address and so one pod; that is correct, only less even.
+  # Where the real client address is hidden (some load balancers), pin in the
+  # load balancer and set externalPinning instead.
+  sessionAffinity: ""
+  # -- How long ClientIP pinning lasts after a client's last request (seconds;
+  # the Kubernetes default is 10800, three hours).
+  sessionAffinityTimeoutSeconds: 10800
 
 ingress:
   enabled: false
@@ -294,6 +321,12 @@ extraVolumeMounts: []
 nodeSelector: {}
 tolerations: []
 affinity: {}
+# -- null (default): with replicaCount above 1, one soft constraint spreads
+# the pods across nodes (maxSkew 1 on kubernetes.io/hostname,
+# whenUnsatisfiable ScheduleAnyway, so a single-node cluster still schedules
+# every replica). [] renders nothing. A list is rendered as given; add a
+# labelSelector for app.kubernetes.io/name: galiot and your release instance.
+topologySpreadConstraints: null
 
 podAnnotations: {}
 podLabels: {}
@@ -303,10 +336,13 @@ terminationGracePeriodSeconds: 30
 revisionHistoryLimit: 3
 
 pdb:
-  # -- With replicaCount 1, minAvailable 1 BLOCKS node drains. For a
-  # single replica use maxUnavailable: 1 instead, or leave this disabled.
+  # -- null (default): a PodDisruptionBudget with maxUnavailable 1 when
+  # replicaCount is above 1, none otherwise. true: always render it.
+  # false: never render it.
+  # With replicaCount 1, minAvailable 1 BLOCKS node drains. For a single
+  # replica use maxUnavailable: 1 instead, or leave this disabled.
   # With 2+ replicas, minAvailable 1 keeps one pod serving during drains.
-  create: false
+  create: null
   minAvailable: 1
   # -- Overrides minAvailable when set (e.g. 1).
   maxUnavailable: ""

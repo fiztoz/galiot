@@ -10,6 +10,12 @@ metadata:
   {{- end }}
 spec:
   type: {{ .Values.service.type }}
+  {{- if eq (.Values.service.sessionAffinity | default "") "ClientIP" }}
+  sessionAffinity: ClientIP
+  sessionAffinityConfig:
+    clientIP:
+      timeoutSeconds: {{ int (.Values.service.sessionAffinityTimeoutSeconds | default 10800) }}
+  {{- end }}
   ports:
     - name: http
       port: {{ .Values.service.port }}

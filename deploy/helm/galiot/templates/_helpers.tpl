@@ -186,6 +186,21 @@ server's own refusal to start. Called from deployment.yaml and the test pod. */}
 {{- if and (gt (int .Values.replicaCount) 1) .Values.ingress.enabled (not $sticky) -}}
 {{- fail "With replicaCount above 1, each browser must stay on one pod: sessions and share links live in the pod that created them. Add your Ingress controller's cookie-affinity annotations (ingress-nginx: nginx.ingress.kubernetes.io/affinity: cookie), then set ingress.stickySessions=true." -}}
 {{- end -}}
+{{- $affinity := .Values.service.sessionAffinity | default "" -}}
+{{- if not (and (kindIs "string" $affinity) (has $affinity (list "" "None" "ClientIP"))) -}}
+{{- fail "service.sessionAffinity must be \"\", \"None\" or \"ClientIP\"." -}}
+{{- end -}}
+{{- $external := .Values.externalPinning -}}
+{{- if not (or (kindIs "invalid" $external) (kindIs "bool" $external)) -}}
+{{- fail "externalPinning must be a boolean (true or false)." -}}
+{{- end -}}
+{{- if and (gt (int .Values.replicaCount) 1) (not .Values.ingress.enabled) (not .Values.gateway.enabled) (ne $affinity "ClientIP") (not $external) -}}
+{{- fail "With replicaCount above 1, each browser must stay on one pod: sessions and share links live in the pod that created them, and nothing in this release pins browsers (no ingress, no gateway). Set service.sessionAffinity=ClientIP (the Service pins by client address), or set externalPinning=true if your own load balancer or route pins browsers with cookie affinity." -}}
+{{- end -}}
+{{- $pdbCreate := (.Values.pdb | default dict).create -}}
+{{- if not (or (kindIs "invalid" $pdbCreate) (kindIs "bool" $pdbCreate)) -}}
+{{- fail "pdb.create must be true, false or null (null: a PodDisruptionBudget only when replicaCount is above 1)." -}}
+{{- end -}}
 {{- $port := int .Values.service.port -}}
 {{- if or (lt $port 1024) (gt $port 65535) -}}
 {{- fail (printf "service.port must be 1024-65535: the container runs as non-root uid 1000 and cannot bind privileged ports (got %v)." .Values.service.port) -}}

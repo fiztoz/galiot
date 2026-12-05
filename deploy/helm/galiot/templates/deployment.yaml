@@ -145,6 +145,19 @@ spec:
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- $spread := .Values.topologySpreadConstraints }}
+      {{- if and (kindIs "invalid" $spread) (gt (int .Values.replicaCount) 1) }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "galiot.selectorLabels" . | nindent 14 }}
+      {{- else if $spread }}
+      topologySpreadConstraints:
+        {{- toYaml $spread | nindent 8 }}
+      {{- end }}
       {{- with .Values.tolerations }}
       tolerations:
         {{- toYaml . | nindent 8 }}
