@@ -97,6 +97,8 @@ browser vault; server sessions are memory-only.
 | `GALIOT_PUBLIC_ORIGINS` | Comma-separated browser origins for gate-free controls behind a reverse proxy, e.g. `https://galiot.example.com`. Preserve the public Host header. Direct connections to loopback, or to an IP address on an explicitly open listener, work without this setting. |
 | `GALIOT_S3_PRIVATE_ORIGINS` | Comma-separated exact HTTP(S) S3 origins allowed to resolve to loopback, RFC1918, carrier-grade NAT, or IPv6 ULA addresses, e.g. `https://s3.example.com:9021`. Unset denies those address classes. Paths, wildcards, and credentials are invalid. |
 | `GALIOT_INSECURE_S3_ORIGINS` | Optional comma-separated list of exact HTTPS S3 origins for which the server skips certificate verification, e.g. `https://s3.example.com:9021`. Unset by default; prefer `NODE_EXTRA_CA_CERTS`. |
+| `GALIOT_HSTS_INCLUDE_SUBDOMAINS` | Set to `1` to add `includeSubDomains` to the HSTS header on HTTPS responses. Off by default; it pins every subdomain of the host to HTTPS. |
+| `GALIOT_HSTS_PRELOAD` | Set to `1` to add `preload` to the HSTS header. Needs `GALIOT_HSTS_INCLUDE_SUBDOMAINS=1`; ignored otherwise. Off by default. |
 | `GALIOT_BRAND_NAME` | White-label display name, max 64 characters. Default `Galiot`. |
 | `GALIOT_BRAND_TAGLINE` | Tagline beneath the brand name in the header and after the name in the browser title, max 96 characters. Unset keeps `The Agile Cloud Explorer`; an empty string removes it. |
 | `GALIOT_BRAND_LOGO` | Path to a logo image file (svg, png, jpg, jpeg, webp, gif, ico; ≤1 MiB), served same-origin at `/branding/logo`. |

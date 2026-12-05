@@ -11,6 +11,20 @@
 export const CONTENT_SECURITY_POLICY =
   "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data: https:; media-src 'self' blob: https:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; frame-src 'self' blob: https:; worker-src 'self' blob:; manifest-src 'self'";
 
+/**
+ * HSTS value. Subdomain pinning and preload-list consent are operator choices:
+ * GALIOT_HSTS_INCLUDE_SUBDOMAINS=1 adds includeSubDomains, and
+ * GALIOT_HSTS_PRELOAD=1 (which needs the former) adds preload.
+ */
+export function hstsValue(env: Record<string, string | undefined> = process.env): string {
+  let value = 'max-age=63072000';
+  if (env.GALIOT_HSTS_INCLUDE_SUBDOMAINS === '1') {
+    value += '; includeSubDomains';
+    if (env.GALIOT_HSTS_PRELOAD === '1') value += '; preload';
+  }
+  return value;
+}
+
 const GLOBAL_HEADERS: Record<string, string> = {
   'Content-Security-Policy': CONTENT_SECURITY_POLICY,
   'Cross-Origin-Opener-Policy': 'same-origin',
@@ -18,7 +32,7 @@ const GLOBAL_HEADERS: Record<string, string> = {
   'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), usb=(), serial=()',
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer',
-  'Strict-Transport-Security': 'max-age=63072000; includeSubDomains; preload',
+  'Strict-Transport-Security': hstsValue(),
 };
 
 /** Hashed build assets are immutable; everything else must revalidate. */

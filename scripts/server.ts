@@ -53,10 +53,28 @@ const manifestJson = (await manifestFile.exists())
 
 const compressed = new CompressedAssets();
 
+/** Static headers for a plain-text answer, with HSTS only on HTTPS requests. */
+function plainHeaders(url: URL, request: Request): Headers {
+  const headers = new Headers(headersForPath(url.pathname));
+  headers.set('content-type', 'text/plain; charset=utf-8');
+  if (url.protocol !== 'https:' && request.headers.get('x-forwarded-proto') !== 'https') {
+    headers.delete('strict-transport-security');
+  }
+  return headers;
+}
+
 const server = Bun.serve({
   hostname,
   port,
+  development: false,
   maxRequestBodySize: SERVER_MAX_REQUEST_BODY_BYTES,
+  error(error) {
+    console.error('Unhandled server error:', error);
+    return new Response('Internal Server Error', {
+      status: 500,
+      headers: { 'content-type': 'text/plain; charset=utf-8', 'x-content-type-options': 'nosniff', 'cache-control': 'no-store' },
+    });
+  },
   async fetch(request) {
     const url = new URL(request.url);
     if (isAppApiPath(url.pathname)) {
@@ -69,7 +87,7 @@ const server = Bun.serve({
     // operator SVG opened as a document cannot run scripts.
     if (url.pathname === BRANDING_LOGO_PATH && branding.logo) {
       if (request.method !== 'GET' && request.method !== 'HEAD') {
-        return new Response('Method not allowed', { status: 405 });
+        return new Response('Method not allowed', { status: 405, headers: plainHeaders(url, request) });
       }
       return new Response(request.method === 'HEAD' ? null : branding.logo.bytes, {
         headers: logoResponseHeaders(branding.logo.contentType),
@@ -83,7 +101,7 @@ const server = Bun.serve({
     }
 
     const filePath = resolveStaticPath(root, url.pathname);
-    if (!filePath) return new Response('Not found', { status: 404 });
+    if (!filePath) return new Response('Not found', { status: 404, headers: plainHeaders(url, request) });
 
     // The shell carries the injected brand (title, favicon, JSON meta tag).
     if (shellHtml !== null && filePath === resolve(root, 'index.html')) {
@@ -96,7 +114,7 @@ const server = Bun.serve({
     }
 
     const file = Bun.file(filePath);
-    if (!(await file.exists())) return new Response('Not found', { status: 404 });
+    if (!(await file.exists())) return new Response('Not found', { status: 404, headers: plainHeaders(url, request) });
 
     const headers = new Headers(headersForPath(url.pathname));
     if (!headers.has('content-type')) headers.set('content-type', contentTypeFor(filePath));

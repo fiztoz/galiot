@@ -4,7 +4,7 @@ import { imagePreviewType } from '../lib/imageTypes.ts';
 export function relayObjectResponse(upstream: Response, method: string, key?: string, destination?: string | null, raw = false): Response {
   const headers = new Headers({
     'cache-control': 'no-store',
-    'content-security-policy': "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'",
+    'content-security-policy': "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
     'x-content-type-options': 'nosniff',
     'referrer-policy': 'no-referrer',
   });

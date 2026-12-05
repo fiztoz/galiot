@@ -58,7 +58,12 @@ an S3 credential and grants nothing in the bucket.
 **Share-grant bounds**
 
 - Server-streamed share and upload links are revocable: deleting the grant stops
-  the URL immediately, and the URL dies at its expiry or on server restart.
+  new requests immediately. A download already streaming is stopped on the
+  replica that receives the revoke; one streaming from another replica runs to
+  its end. The URL dies at its expiry or on server restart.
+- HSTS is sent as `max-age=63072000` on HTTPS responses. `includeSubDomains`
+  and `preload` are off unless the operator sets `GALIOT_HSTS_INCLUDE_SUBDOMAINS=1`
+  and `GALIOT_HSTS_PRELOAD=1` (preload needs the former).
 - Upload links through the server accept one PUT to one fixed key, up to the byte
   cap chosen at creation (10 MiB / 100 MiB / 1 GiB) and refused with `413` above
   it; `Content-Length` is required.

@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { CompressedAssets, contentTypeFor, isCompressible, pickEncoding, resolveStaticPath } from './static';
 import { brotliDecompressSync, gunzipSync } from 'node:zlib';
-import { CONTENT_SECURITY_POLICY, headersForPath } from './securityHeaders';
+import { CONTENT_SECURITY_POLICY, headersForPath, hstsValue } from './securityHeaders';
 
 const ROOT = new URL('../..', import.meta.url).pathname;
 
@@ -17,6 +17,14 @@ describe('static hosting helpers', () => {
     expect(global['X-Content-Type-Options']).toBe('nosniff');
     expect(headersForPath('/assets/app.js')['Cache-Control']).toContain('immutable');
     expect(headersForPath('/index.html')['Cache-Control']).toBe('no-cache');
+  });
+
+  test('HSTS pins subdomains and asks for preload only when the operator opts in', () => {
+    expect(headersForPath('/index.html')['Strict-Transport-Security']).toBe('max-age=63072000');
+    expect(hstsValue({})).toBe('max-age=63072000');
+    expect(hstsValue({ GALIOT_HSTS_INCLUDE_SUBDOMAINS: '1' })).toBe('max-age=63072000; includeSubDomains');
+    expect(hstsValue({ GALIOT_HSTS_PRELOAD: '1' })).toBe('max-age=63072000');
+    expect(hstsValue({ GALIOT_HSTS_INCLUDE_SUBDOMAINS: '1', GALIOT_HSTS_PRELOAD: '1' })).toBe('max-age=63072000; includeSubDomains; preload');
   });
 
   test('a path cannot escape the static root', () => {
