@@ -835,7 +835,6 @@ function FolderWorkspace({
             type="file"
             multiple
             className="hidden"
-            // @ts-expect-error non-standard but widely supported attribute
             webkitdirectory=""
             onChange={handleFileInput}
             aria-label="Select a folder to upload"
