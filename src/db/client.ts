@@ -243,6 +243,51 @@ export function requestStartFresh(): void {
   upgradeChannel()?.postMessage({ request: 'skip' } satisfies UpgradeRequest);
 }
 
+/** How long a tab waits for the worker to answer a retry before it reloads itself. */
+export const RETRY_REPLY_MS = 5_000;
+
+/**
+ * Asks the database worker to try the failed upgrade again. The worker runs in
+ * one tab only (the leader), and a reload in any other tab reconnects to the
+ * same stuck worker, so a retry goes over the channel. The worker answers with
+ * `reload`, which reloads every tab (any upgrade event counts as an answer).
+ * If nothing answers within `replyMs`
+ * the leader is gone, so this reloads the tab, which elects a new leader that
+ * runs the upgrade again. Returns a function that cancels the wait.
+ */
+export function retryDatabaseUpgrade(
+  channel: UpgradeChannelLike | null,
+  reload: () => void,
+  clock: Clock = realClock,
+  replyMs = RETRY_REPLY_MS,
+): () => void {
+  if (!channel) {
+    reload();
+    return () => {};
+  }
+  let timer: unknown = null;
+  const finish = () => {
+    if (timer !== null) clock.clearTimeout(timer);
+    timer = null;
+    channel.removeEventListener('message', onMessage);
+  };
+  const onMessage = (event: { data: unknown }) => {
+    if (isUpgradeEvent(event.data)) finish();
+  };
+  channel.addEventListener('message', onMessage);
+  timer = clock.setTimeout(() => {
+    finish();
+    reload();
+  }, replyMs);
+  channel.postMessage({ request: 'retry' });
+  return finish;
+}
+
+/** The failure screens' Retry: see `retryDatabaseUpgrade`. */
+export function requestUpgradeRetry(): void {
+  retryDatabaseUpgrade(upgradeChannel(), () => window.location.reload());
+}
+
 let dbPromise: Promise<AppDB> | null = null;
 
 /**

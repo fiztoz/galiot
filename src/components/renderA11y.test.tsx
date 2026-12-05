@@ -492,6 +492,61 @@ describe('rendered dialog accessibility', () => {
     expect(document.activeElement === reload).toBe(true);
   });
 
+  test('BuildMismatchScreen Reload calls onReload when given, and reloads the page otherwise', () => {
+    let reloads = 0;
+    const location = window.location as { reload: () => void };
+    const originalReload = location.reload;
+    location.reload = () => { reloads++; };
+    try {
+      let handled = 0;
+      const withHandler = render(<BuildMismatchScreen onReload={() => { handled++; }} />);
+      const reloadButton = (el: HTMLElement) => [...el.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Reload');
+      // The wording does not change with the handler.
+      expect(withHandler.querySelector('[role="alert"]')?.textContent).toContain('Close or reload your other');
+      act(() => reloadButton(withHandler)?.click());
+      expect(handled).toBe(1);
+      expect(reloads).toBe(0);
+
+      const plain = render(<BuildMismatchScreen />);
+      act(() => reloadButton(plain)?.click());
+      expect(reloads).toBe(1);
+      expect(handled).toBe(1);
+    } finally {
+      location.reload = originalReload;
+    }
+  });
+
+  test('DatabaseUpgradeFailedScreen Retry calls its handler without reloading, and shows a retry in progress', () => {
+    let reloads = 0;
+    const location = window.location as { reload: () => void };
+    const originalReload = location.reload;
+    location.reload = () => { reloads++; };
+    try {
+      let retried = 0;
+      const render1 = (retrying: boolean) => render(
+        <DatabaseUpgradeFailedScreen
+          reason="The old local database could not be opened."
+          onRetry={() => { retried++; }}
+          retrying={retrying}
+          onStartFresh={() => {}}
+        />,
+      );
+      const idle = render1(false);
+      const retry = [...idle.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Retry');
+      act(() => retry?.click());
+      expect(retried).toBe(1);
+      expect(reloads).toBe(0);
+
+      const busy = render1(true);
+      const waiting = [...busy.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Retrying…');
+      expect(waiting?.disabled).toBe(true);
+      act(() => waiting?.click());
+      expect(retried).toBe(1);
+    } finally {
+      location.reload = originalReload;
+    }
+  });
+
   test('DatabaseUpgradeScreen is a labelled, busy dialog that says the upgrade happens once', () => {
     const el = render(<DatabaseUpgradeScreen />);
     const dialog = el.querySelector('[role="dialog"]');

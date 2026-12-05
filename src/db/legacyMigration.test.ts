@@ -19,6 +19,8 @@ import {
 import type { OpfsDirectoryLike, StorageEnv } from './storage';
 
 const SLOW = 120_000;
+/** Long enough for the real old database to open and be read, short enough to keep the test quick. */
+const SLOW_ATTEMPT_MS = 4_000;
 
 const PROFILE_A = '11111111-1111-4111-8111-111111111111';
 const PROFILE_B = '22222222-2222-4222-8222-222222222222';
@@ -398,8 +400,8 @@ function workerChannel(): UpgradeChannel & { posted: UpgradeEvent[]; send(reques
 }
 
 /** Waits until `check` holds, polling the event loop. */
-async function until(check: () => boolean): Promise<void> {
-  for (let i = 0; i < 500 && !check(); i++) await new Promise((resolve) => setTimeout(resolve, 5));
+async function until(check: () => boolean, polls = 500): Promise<void> {
+  for (let i = 0; i < polls && !check(); i++) await new Promise((resolve) => setTimeout(resolve, 5));
   expect(check()).toBe(true);
 }
 
@@ -456,6 +458,336 @@ describe('upgrade channel', () => {
     }
   }, SLOW);
 
+  const HELD = () => new DOMException('Access handle is already open', 'NoModificationAllowedError');
+
+  /** Runs the upgrade against an old database that cannot be opened, until its failure is posted. */
+  async function failedUpgrade(channel: ReturnType<typeof workerChannel>, newDb: MigrationDb) {
+    const state = { opens: 0, outcome: null as string | null };
+    const openLegacy = async (): Promise<LegacyDb> => {
+      state.opens++;
+      throw HELD();
+    };
+    const run = runLegacyUpgrade({ legacyDataDir: 'opfs-ahp://galiot', openLegacy, newDb, channel })
+      .then((result) => { state.outcome = result; });
+    await until(() => channel.posted.some((event) => event.phase === 'failed'));
+    return { state, run };
+  }
+
+  test('a retry after a failure reloads every tab and does not migrate again in this worker', async () => {
+    const newDb = await newDatabase();
+    const channel = workerChannel();
+    try {
+      const { state } = await failedUpgrade(channel, newDb);
+      expect(channel.posted.map((event) => event.phase)).toEqual(['migrating', 'failed']);
+
+      channel.send({ request: 'retry' });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(channel.posted.map((event) => event.phase)).toEqual(['migrating', 'failed', 'reload']);
+      // The worker's open of the old database ran once, and init is not resolved
+      // with an unmigrated database: the reload ends this worker.
+      expect(state.opens).toBe(1);
+      expect(state.outcome).toBeNull();
+      expect(channel.listeners).toBe(1);
+      expect(await metaValue(newDb, LEGACY_MIGRATION_SKIPPED)).toBeNull();
+      expect(await needsMigration(newDb, 'opfs-ahp://galiot')).toBe(true);
+    } finally {
+      await newDb.close();
+    }
+  }, SLOW);
+
+  test('a duplicate retry, and a skip, after the reload was posted are ignored', async () => {
+    const newDb = await newDatabase();
+    const channel = workerChannel();
+    try {
+      const { state } = await failedUpgrade(channel, newDb);
+      channel.send({ request: 'retry' });
+      channel.send({ request: 'retry' });
+      channel.send({ request: 'skip' });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(channel.posted.filter((event) => event.phase === 'reload')).toHaveLength(1);
+      expect(state.opens).toBe(1);
+      expect(state.outcome).toBeNull();
+      expect(await metaValue(newDb, LEGACY_MIGRATION_SKIPPED)).toBeNull();
+    } finally {
+      await newDb.close();
+    }
+  }, SLOW);
+
+  test('a retry before any failure is ignored, and does not carry over to the failure', async () => {
+    const newDb = await newDatabase();
+    const channel = workerChannel();
+    try {
+      let opens = 0;
+      const openLegacy = async (): Promise<LegacyDb> => {
+        opens++;
+        channel.send({ request: 'retry' });
+        throw HELD();
+      };
+      let outcome = null as string | null;
+      const run = runLegacyUpgrade({ legacyDataDir: 'opfs-ahp://galiot', openLegacy, newDb, channel })
+        .then((result) => { outcome = result; });
+      await until(() => channel.posted.some((event) => event.phase === 'failed'));
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(channel.posted.map((event) => event.phase)).toEqual(['migrating', 'failed']);
+      expect(opens).toBe(1);
+      expect(outcome).toBeNull();
+      // The worker is still waiting for a real request.
+      channel.send({ request: 'skip' });
+      await run;
+      expect(outcome).toBe('skipped');
+    } finally {
+      await newDb.close();
+    }
+  }, SLOW);
+
+  test('a retry before the migration starts is ignored when the migration then succeeds', async () => {
+    const legacyDir = legacyCopy();
+    const newDb = await newDatabase();
+    const channel = workerChannel();
+    try {
+      const openLegacy = async (dir: string) => {
+        channel.send({ request: 'retry' });
+        return openLegacyDatabase(dir);
+      };
+      expect(await runLegacyUpgrade({ legacyDataDir: legacyDir, openLegacy, newDb, channel })).toBe('migrated');
+      expect(channel.posted).toEqual([{ phase: 'migrating' }, { phase: 'done' }]);
+    } finally {
+      await newDb.close();
+    }
+  }, SLOW);
+
+  test('a skip after a failure still records "Start fresh" and reloads every tab', async () => {
+    const newDb = await newDatabase();
+    const channel = workerChannel();
+    try {
+      const { state, run } = await failedUpgrade(channel, newDb);
+      channel.send({ request: 'skip' });
+      await run;
+      expect(state.outcome).toBe('skipped');
+      expect(channel.posted.at(-1)).toEqual({ phase: 'reload' });
+      expect(await metaValue(newDb, LEGACY_MIGRATION_SKIPPED)).not.toBeNull();
+      expect(channel.listeners).toBe(0);
+    } finally {
+      await newDb.close();
+    }
+  }, SLOW);
+
+  test('a retry ends the worker once, after posting reload; a skip does not', async () => {
+    for (const request of ['retry', 'skip'] as const) {
+      const newDb = await newDatabase();
+      const channel = workerChannel();
+      try {
+        const closed: string[][] = [];
+        const openLegacy = async (): Promise<LegacyDb> => { throw HELD(); };
+        runLegacyUpgrade({
+          legacyDataDir: 'opfs-ahp://galiot', openLegacy, newDb, channel,
+          closeWorker: () => { closed.push(channel.posted.map((event) => event.phase)); },
+        }).catch(() => {});
+        await until(() => channel.posted.some((event) => event.phase === 'failed'));
+        channel.send({ request });
+        channel.send({ request: 'retry' });
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        if (request === 'retry') {
+          // Called once, with `reload` already posted.
+          expect(closed).toEqual([['migrating', 'failed', 'reload']]);
+        } else {
+          expect(closed).toEqual([]);
+          expect(channel.posted.at(-1)).toEqual({ phase: 'reload' });
+        }
+      } finally {
+        await newDb.close();
+      }
+    }
+  }, SLOW);
+
+  test('an attempt that never settles is reported as a timeout failure, and a retry then ends the worker', async () => {
+    const newDb = await newDatabase();
+    const channel = workerChannel();
+    try {
+      let closed = 0;
+      const openLegacy = (): Promise<LegacyDb> => new Promise(() => {});
+      runLegacyUpgrade({
+        legacyDataDir: 'opfs-ahp://galiot', openLegacy, newDb, channel, timeoutMs: 40, closeWorker: () => { closed++; },
+      }).catch(() => {});
+      await until(() => channel.posted.some((event) => event.phase === 'failed'));
+      expect(channel.posted).toEqual([
+        { phase: 'migrating' },
+        {
+          phase: 'failed',
+          reason: 'The upgrade did not finish in time. Close your other Galiot tabs, then retry.',
+          detail: 'timeout',
+        },
+      ]);
+      // A tab that opens now is told about the failure.
+      channel.send({ request: 'status' });
+      expect(channel.posted.at(-1)).toMatchObject({ phase: 'failed', detail: 'timeout' });
+      channel.send({ request: 'retry' });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(channel.posted.at(-1)).toEqual({ phase: 'reload' });
+      expect(closed).toBe(1);
+    } finally {
+      await newDb.close();
+    }
+  }, SLOW);
+
+  /** A stand-in for the old database: a seeded database of the current engine, which opens in milliseconds. */
+  async function seededStandIn(): Promise<LegacyDb> {
+    const db = await newDatabase();
+    await db.exec(SEED);
+    return db as unknown as LegacyDb;
+  }
+
+  /** `newDb` whose every statement in the copy takes `delayMs`, and that can be made to hang after `hangAfter` of them. */
+  function slowCopy(real: PGlite, delayMs: number, hang?: { after: number; gate: Promise<void> }): MigrationDb {
+    let statements = 0;
+    const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+    return {
+      query: (sql, params) => real.query(sql, params),
+      exec: (sql) => real.exec(sql),
+      transaction: (callback) => real.transaction((tx) => callback({
+        query: async (sql, params) => {
+          statements++;
+          if (hang && statements > hang.after) await hang.gate;
+          await sleep(delayMs);
+          return tx.query(sql, params);
+        },
+        exec: (sql) => tx.exec(sql),
+      })),
+    };
+  }
+
+  test('a migration that keeps making progress is not timed out, however long it takes in total', async () => {
+    const real = await newDatabase();
+    const channel = workerChannel();
+    try {
+      const timeoutMs = 400;
+      // Every statement of the copy takes timeoutMs / 8: far under the limit each time.
+      const newDb = slowCopy(real, timeoutMs / 8);
+      const started = Date.now();
+      const run = runLegacyUpgrade({
+        legacyDataDir: 'opfs-ahp://galiot', openLegacy: seededStandIn, newDb, channel, timeoutMs,
+      });
+      // After a (wrong) timeout the worker waits for a request, so stop waiting on a failure.
+      const outcome = await Promise.race([
+        run,
+        new Promise<string>((resolve) => {
+          const poll = setInterval(() => {
+            if (channel.posted.some((event) => event.phase === 'failed')) resolve('failed');
+          }, 5);
+          void run.finally(() => clearInterval(poll));
+        }),
+      ]);
+      expect(Date.now() - started).toBeGreaterThan(timeoutMs);
+      expect(outcome).toBe('migrated');
+      expect(channel.posted).toEqual([{ phase: 'migrating' }, { phase: 'done' }]);
+      expect(await metaValue(real, LEGACY_MIGRATED_AT)).not.toBeNull();
+      expect(await count(real, 'transfer_parts')).toBe(450);
+    } finally {
+      await real.close();
+    }
+  }, SLOW);
+
+  test('a migration whose progress stops is timed out after the quiet period, and nothing is committed', async () => {
+    const real = await newDatabase();
+    const channel = workerChannel();
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    try {
+      const timeoutMs = 400;
+      // Progress arrives for a while, then the copy hangs mid-way.
+      const newDb = slowCopy(real, 10, { after: 6, gate });
+      const started = Date.now();
+      runLegacyUpgrade({
+        legacyDataDir: 'opfs-ahp://galiot', openLegacy: seededStandIn, newDb, channel, timeoutMs,
+      }).catch(() => {});
+      await until(() => channel.posted.some((event) => event.phase === 'failed'), 1_000);
+      // The deadline counted from the last progress, so it is not the first one.
+      expect(Date.now() - started).toBeGreaterThanOrEqual(timeoutMs);
+      expect(channel.posted).toEqual([
+        { phase: 'migrating' },
+        {
+          phase: 'failed',
+          reason: 'The upgrade did not finish in time. Close your other Galiot tabs, then retry.',
+          detail: 'timeout',
+        },
+      ]);
+      release();
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      // The abandoned copy stopped and rolled back.
+      expect(await metaValue(real, LEGACY_MIGRATED_AT)).toBeNull();
+      expect(await count(real, 'profiles')).toBe(0);
+      expect(channel.posted.map((event) => event.phase)).toEqual(['migrating', 'failed']);
+    } finally {
+      release();
+      await real.close();
+    }
+  }, SLOW);
+
+  test('an attempt that settles after its timeout posts nothing and changes nothing', async () => {
+    const legacyDir = legacyCopy();
+    const newDb = await newDatabase();
+    const channel = workerChannel();
+    try {
+      let release: () => void = () => {};
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      let legacyClosed = false;
+      const openLegacy = async (dir: string): Promise<LegacyDb> => {
+        await gate;
+        const legacy = await openLegacyDatabase(dir);
+        const close = legacy.close.bind(legacy);
+        legacy.close = async () => { legacyClosed = true; await close(); };
+        return legacy;
+      };
+      let outcome = null as string | null;
+      runLegacyUpgrade({ legacyDataDir: legacyDir, openLegacy, newDb, channel, timeoutMs: 40 })
+        .then((result) => { outcome = result; });
+      await until(() => channel.posted.some((event) => event.phase === 'failed'));
+      const before = channel.posted.length;
+      release();
+      await until(() => legacyClosed);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(channel.posted).toHaveLength(before);
+      expect(channel.posted.at(-1)).toMatchObject({ phase: 'failed', detail: 'timeout' });
+      expect(outcome).toBeNull();
+      expect(await metaValue(newDb, LEGACY_MIGRATED_AT)).toBeNull();
+      expect(await count(newDb, 'profiles')).toBe(0);
+    } finally {
+      await newDb.close();
+    }
+  }, SLOW);
+
+  test('an attempt that timed out while copying rolls the copy back instead of committing it', async () => {
+    const legacyDir = legacyCopy();
+    const real = await newDatabase();
+    const channel = workerChannel();
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    try {
+      // Holds the copy back until the timeout has been reported.
+      const newDb: MigrationDb = {
+        query: (sql, params) => real.query(sql, params),
+        exec: (sql) => real.exec(sql),
+        transaction: (callback) => real.transaction(async (tx) => {
+          await gate;
+          return callback(tx);
+        }),
+      };
+      runLegacyUpgrade({ legacyDataDir: legacyDir, openLegacy: openLegacyDatabase, newDb, channel, timeoutMs: SLOW_ATTEMPT_MS })
+        .catch(() => {});
+      await until(() => channel.posted.some((event) => event.phase === 'failed'), 4_000);
+      expect(channel.posted.at(-1)).toMatchObject({ phase: 'failed', detail: 'timeout' });
+      release();
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      expect(await metaValue(real, LEGACY_MIGRATED_AT)).toBeNull();
+      expect(await count(real, 'profiles')).toBe(0);
+      expect(channel.posted.map((event) => event.phase)).toEqual(['migrating', 'failed']);
+    } finally {
+      // A held transaction would block close() if an assertion failed above.
+      release();
+      await real.close();
+    }
+  }, SLOW);
+
   test('nothing is posted when there is nothing to migrate', async () => {
     const newDb = await newDatabase();
     const channel = workerChannel();
@@ -476,6 +808,7 @@ describe('upgrade channel', () => {
     expect(isUpgradeEvent(null)).toBe(false);
     expect(isUpgradeRequest({ request: 'skip' })).toBe(true);
     expect(isUpgradeRequest({ request: 'status' })).toBe(true);
+    expect(isUpgradeRequest({ request: 'retry' })).toBe(true);
     expect(isUpgradeRequest({ request: 'delete' })).toBe(false);
     expect(isUpgradeRequest('skip')).toBe(false);
   });

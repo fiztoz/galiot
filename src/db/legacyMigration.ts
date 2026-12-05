@@ -47,12 +47,20 @@ export const COPIED_TABLES = ['_meta', 'profiles', 'transfer_tasks', 'transfer_p
 /** Vault key material that must arrive byte-identical. */
 export const VAULT_KEYS = ['salt', 'wrapped_dek', 'vault_generation', 'vault_passkey'] as const;
 
+/**
+ * How long a migration attempt (opening the old database and copying it) may go
+ * without any sign of progress before it counts as stalled. It does not limit
+ * the total time of an attempt that keeps advancing.
+ */
+export const LEGACY_MIGRATION_TIMEOUT_MS = 60_000;
+const LEGACY_MIGRATION_TIMEOUT_REASON = 'The upgrade did not finish in time. Close your other Galiot tabs, then retry.';
+
 /** BroadcastChannel the worker uses to tell every tab about the upgrade. */
 export const DB_UPGRADE_CHANNEL = 'galiot-db-upgrade';
 
 /**
  * What the worker posts on `DB_UPGRADE_CHANNEL`: progress, a failure, and
- * `reload` once "Start fresh" has been recorded.
+ * `reload` once "Start fresh" has been recorded or a tab asked to retry.
  */
 export type UpgradeEvent =
   | { phase: 'migrating' }
@@ -62,9 +70,11 @@ export type UpgradeEvent =
 
 /**
  * What a tab posts on `DB_UPGRADE_CHANNEL`: `status` asks the worker to repeat
- * its last event (for a tab that opened later), `skip` is "Start fresh".
+ * its last event (for a tab that opened later), `skip` is "Start fresh" and
+ * `retry` has every tab reload so a fresh worker tries again. Any tab may send
+ * either; only the worker, which runs in the leader tab, acts on them.
  */
-export type UpgradeRequest = { request: 'status' } | { request: 'skip' };
+export type UpgradeRequest = { request: 'status' } | { request: 'skip' } | { request: 'retry' };
 
 export function isUpgradeEvent(value: unknown): value is UpgradeEvent {
   if (typeof value !== 'object' || value === null) return false;
@@ -84,7 +94,7 @@ export function isUpgradeEvent(value: unknown): value is UpgradeEvent {
 export function isUpgradeRequest(value: unknown): value is UpgradeRequest {
   if (typeof value !== 'object' || value === null) return false;
   const request = (value as Record<string, unknown>).request;
-  return request === 'status' || request === 'skip';
+  return request === 'status' || request === 'skip' || request === 'retry';
 }
 
 /**
@@ -277,8 +287,14 @@ function sameRows(a: TextRow[], b: TextRow[], columns: string[]): boolean {
   return left.every((key, i) => key === right[i]);
 }
 
-async function copyInto(tx: MigrationTx, snapshot: LegacySnapshot, legacyDataDir: string): Promise<void> {
+async function copyInto(
+  tx: MigrationTx,
+  snapshot: LegacySnapshot,
+  legacyDataDir: string,
+  progress: () => void = () => {},
+): Promise<void> {
   await tx.exec(TEXT_FORMAT_SETTINGS);
+  progress();
 
   // The new database must not hold anything yet beyond its schema version.
   const meta = await tx.query<{ key: string }>('SELECT key FROM _meta');
@@ -323,10 +339,12 @@ async function copyInto(tx: MigrationTx, snapshot: LegacySnapshot, legacyDataDir
         `INSERT INTO ${quoteIdent(table)} (${names.map(quoteIdent).join(', ')}) VALUES ${tuples.join(', ')}${conflict}`,
         params,
       );
+      progress();
     }
     for (const sequence of snapshot.sequences.get(table) ?? []) {
       await tx.query(`SELECT setval($1::regclass, $2::bigint, $3::boolean)`, [sequence.name, sequence.last_value, sequence.is_called]);
     }
+    progress();
   }
 
   await tx.query(
@@ -352,6 +370,7 @@ async function copyInto(tx: MigrationTx, snapshot: LegacySnapshot, legacyDataDir
     if (!sameRows(copied, expected, names)) {
       throw new LegacyMigrationError(`The copied ${table} rows differ from the old database.`);
     }
+    progress();
   }
   const legacyMeta = new Map((snapshot.rows.get('_meta') ?? []).map((row) => [row.key, row.value]));
   const { rows: newMetaRows } = await tx.query<{ key: string; value: string }>(
@@ -379,6 +398,19 @@ export interface MigrateLegacyOptions {
   /** The new database, already at `SCHEMA_VERSION`. */
   newDb: MigrationDb;
   report?: (event: UpgradeEvent) => void;
+  /**
+   * True once the caller has given up on this attempt (it timed out). The
+   * migration then stops at its next step and, before the copy commits, throws
+   * so that the copy rolls back: an abandoned attempt must not change anything
+   * after the caller reported a failure.
+   */
+  cancelled?: () => boolean;
+  /**
+   * Called at every step boundary and after every INSERT batch of the copy, so
+   * the caller can tell a long migration that advances from one that stalled.
+   * A step that cannot report from inside (a single query) is one call apart.
+   */
+  progress?: () => void;
 }
 
 /**
@@ -387,15 +419,22 @@ export interface MigrateLegacyOptions {
  * transaction that is verified before it commits. Any failure rolls back and
  * throws `LegacyMigrationError`; the old database is closed either way.
  */
-export async function migrateLegacy({ legacyDataDir, openLegacy, newDb, report }: MigrateLegacyOptions): Promise<void> {
+export async function migrateLegacy({ legacyDataDir, openLegacy, newDb, report, cancelled, progress }: MigrateLegacyOptions): Promise<void> {
   report?.({ phase: 'migrating' });
+  progress?.();
   let legacy: LegacyDb | null = null;
+  // A step boundary: stops an abandoned attempt, and tells the caller it is alive.
+  const ensureActive = () => {
+    if (cancelled?.()) throw new LegacyMigrationError('The upgrade was abandoned.', 'cancelled');
+    progress?.();
+  };
   try {
     try {
       legacy = await openLegacy(legacyDataDir);
     } catch (err) {
       throw new LegacyMigrationError('The old local database could not be opened.', describeError(err), { cause: err });
     }
+    ensureActive();
     try {
       // runMigrations is typed for the current engine; the 0.5 engine has the
       // same transaction/query/exec surface it uses.
@@ -403,6 +442,7 @@ export async function migrateLegacy({ legacyDataDir, openLegacy, newDb, report }
     } catch (err) {
       throw new LegacyMigrationError(`The old local database could not be brought to schema ${SCHEMA_VERSION}.`, describeError(err), { cause: err });
     }
+    ensureActive();
     let snapshot: LegacySnapshot;
     try {
       snapshot = await readLegacy(legacy);
@@ -410,8 +450,14 @@ export async function migrateLegacy({ legacyDataDir, openLegacy, newDb, report }
       if (err instanceof LegacyMigrationError) throw err;
       throw new LegacyMigrationError('The old local database could not be read.', describeError(err), { cause: err });
     }
+    ensureActive();
     try {
-      await newDb.transaction((tx) => copyInto(tx, snapshot, legacyDataDir));
+      await newDb.transaction(async (tx) => {
+        // Each batch is a step boundary too, so an abandoned copy stops early.
+        await copyInto(tx, snapshot, legacyDataDir, ensureActive);
+        // Throwing here, still inside the transaction, rolls the copy back.
+        ensureActive();
+      });
     } catch (err) {
       if (err instanceof LegacyMigrationError) throw err;
       throw new LegacyMigrationError('Copying into the new local database failed.', describeError(err), { cause: err });
@@ -457,37 +503,138 @@ export interface UpgradeChannel {
  * The worker's upgrade step with progress on `channel`.
  *
  * Migrates when needed. If the migration fails, the failure is posted and
- * this stays pending, so no tab is served, until a tab asks to skip ("Start
- * fresh"). It then records `legacy_migration_skipped`, posts `reload` and
- * resolves. Retry is a reload, which runs this again in the next leader.
+ * this stays pending, so no tab is served, until a tab asks for one of two
+ * things. `skip` ("Start fresh") records `legacy_migration_skipped`, posts
+ * `reload` and resolves. `retry` posts `reload` so every tab reloads, and this
+ * worker keeps waiting (its tab is reloading). The next attempt runs in a
+ * fresh worker, because one whose open of the old database failed cannot be
+ * trusted to run the migration again.
+ *
+ * This worker runs in whichever tab won the leader election, and no user can
+ * tell which. A tab that is not the leader therefore sends `retry` instead of
+ * reloading: its own reload would only reach the same stuck leader.
+ *
+ * After posting `reload` for a retry the worker calls `closeWorker`, so its
+ * storage handles are gone before the reloaded tabs elect a new worker. A new
+ * worker that opened the old database while the failed one still held handles
+ * stalled instead of failing. `skip` does not close the worker.
+ *
+ * The timeout is for a stall, not for a long migration. An attempt that shows
+ * no progress for `timeoutMs` (progress is reported at each step and after each
+ * INSERT batch of the copy; the timer restarts on each signal) is reported as a
+ * failure (detail `timeout`) and handled like any other: a stalled open must
+ * not leave every tab on the upgrade screen. A large old database that keeps
+ * advancing never times out, however long it takes. The abandoned attempt is cancelled: its
+ * events are dropped and it stops at its next step or, if it already copied,
+ * rolls the copy back before commit (the copy is one transaction). The one
+ * window left is an attempt that passed that last check just as the timeout
+ * fired; its copy then commits. That is safe: `legacy_migrated_at` is written
+ * with the data, so the next worker finds nothing to migrate, and a skip
+ * written meanwhile only adds a marker that stops a migration of data that is
+ * already there.
+ *
+ * Both requests count only while the last posted event is a failure that no
+ * request has answered yet. At any other time they are ignored.
  */
 export async function runLegacyUpgrade(
-  options: Omit<MigrateLegacyOptions, 'legacyDataDir' | 'report'> & { legacyDataDir: string | null; channel: UpgradeChannel },
+  options: Omit<MigrateLegacyOptions, 'legacyDataDir' | 'report' | 'cancelled' | 'progress'> & {
+    legacyDataDir: string | null;
+    channel: UpgradeChannel;
+    /** Ends this worker after a retry; the database worker passes `() => self.close()`. */
+    closeWorker?: () => void;
+    /** How long an attempt may go without progress; `LEGACY_MIGRATION_TIMEOUT_MS` by default. */
+    timeoutMs?: number;
+  },
 ): Promise<'not-needed' | 'migrated' | 'skipped'> {
-  const { channel, ...rest } = options;
+  const { channel, closeWorker, timeoutMs = LEGACY_MIGRATION_TIMEOUT_MS, ...rest } = options;
+  type Action = 'skip' | 'retry';
   let last: UpgradeEvent | null = null;
+  // Whether the posted failure was answered already by a skip or a retry.
+  let answered = false;
+  let queued: Action | null = null;
+  let wake: ((action: Action) => void) | null = null;
   const post = (event: UpgradeEvent) => {
     last = event;
+    if (event.phase === 'failed') answered = false;
     channel.post(event);
   };
-  let skipRequested: () => void = () => {};
-  const skip = new Promise<void>((resolve) => {
-    skipRequested = resolve;
+  // The failure is posted before the migration call returns, so a request can
+  // arrive before this worker waits for one; it is kept until then.
+  const nextAction = () => new Promise<Action>((resolve) => {
+    if (queued) {
+      const action = queued;
+      queued = null;
+      resolve(action);
+    } else {
+      wake = resolve;
+    }
   });
   const stop = channel.onRequest((request) => {
-    if (request.request === 'status' && last) channel.post(last);
-    // Only a posted failure can be skipped; a skip sent at any other time is ignored.
-    if (request.request === 'skip' && last?.phase === 'failed') skipRequested();
+    if (request.request === 'status') {
+      if (last) channel.post(last);
+      return;
+    }
+    if (last?.phase !== 'failed' || answered) return;
+    answered = true;
+    if (wake) {
+      const resolve = wake;
+      wake = null;
+      resolve(request.request);
+    } else {
+      queued = request.request;
+    }
   });
+  // Set when the attempt stalled. From then on its events are dropped and
+  // `migrateLegacy` stops at its next step or rolls its copy back.
+  let abandoned = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     try {
-      return (await upgradeFromLegacy({ ...rest, report: post })) ? 'migrated' : 'not-needed';
-    } catch (err) {
-      if (!(err instanceof LegacyMigrationError)) throw err;
-      await skip;
-      await skipLegacyMigration(rest.newDb);
+      let timedOut: () => void = () => {};
+      const deadline = new Promise<{ timedOut: true }>((resolve) => {
+        timedOut = () => resolve({ timedOut: true });
+      });
+      // The deadline counts from the last sign of progress, not from the start.
+      const armDeadline = () => {
+        clearTimeout(timer);
+        timer = setTimeout(timedOut, timeoutMs);
+      };
+      armDeadline();
+      const attempt = upgradeFromLegacy({
+        ...rest,
+        report: (event) => { if (!abandoned) post(event); },
+        cancelled: () => abandoned,
+        progress: () => { if (!abandoned) armDeadline(); },
+      }).then((migrated) => ({ migrated }), (error: unknown) => ({ error }));
+      // The attempt's rejection is handled above, so one that arrives after the
+      // timeout is not reported as unhandled.
+      const result = await Promise.race([attempt, deadline]);
+      if ('migrated' in result) return result.migrated ? 'migrated' : 'not-needed';
+      if ('error' in result) {
+        if (!(result.error instanceof LegacyMigrationError)) throw result.error;
+      } else {
+        abandoned = true;
+        post({ phase: 'failed', reason: LEGACY_MIGRATION_TIMEOUT_REASON, detail: 'timeout' });
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+    for (;;) {
+      if ((await nextAction()) === 'skip') {
+        await skipLegacyMigration(rest.newDb);
+        post({ phase: 'reload' });
+        return 'skipped';
+      }
+      // A retry reloads every tab, this worker's tab included. The migration
+      // is not run again here: a worker whose open of the old database failed
+      // is not reusable (the engine may hold storage handles or be half
+      // initialised), so a fresh worker must make the next attempt. Closing
+      // the worker releases its storage handles before any new worker can
+      // open the old database. If it keeps running (no `closeWorker`, as in
+      // tests), it waits and never serves an unmigrated database. With
+      // `reload` posted, further requests are ignored.
       post({ phase: 'reload' });
-      return 'skipped';
+      closeWorker?.();
     }
   } finally {
     stop();
