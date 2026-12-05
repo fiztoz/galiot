@@ -49,8 +49,9 @@ async function seed(db: PGlite, rows: number): Promise<number> {
 
   // Build the dataset first, then insert in batches: one statement per row is
   // dominated by round-trip overhead and would measure the harness, not PG.
-  type Row = [string, string, string, string, number, string, string, boolean];
-  const fileRows: Row[] = [];
+  type FileRow = [string, string, string, string, string, number, string, string];
+  type DirRow = [string, string, string, string, string, number, string, boolean];
+  const fileRows: FileRow[] = [];
   const dirKeys = new Map<string, string>();
 
   for (let i = 0; i < rows; i += 1) {
@@ -74,7 +75,7 @@ async function seed(db: PGlite, rows: number): Promise<number> {
     }
   }
 
-  const dirRows: Row[] = [...dirKeys.entries()].map(([key, name]) => [
+  const dirRows: DirRow[] =[...dirKeys.entries()].map(([key, name]) => [
     PROFILE_ID,
     BUCKET,
     key,
@@ -87,7 +88,7 @@ async function seed(db: PGlite, rows: number): Promise<number> {
 
   const BATCH = 500;
 
-  const insertBatch = async (batch: Row[], isDir: boolean): Promise<void> => {
+  const insertBatch = async (batch: (FileRow | DirRow)[], isDir: boolean): Promise<void> => {
     if (batch.length === 0) return;
     const values: string[] = [];
     const params: unknown[] = [];

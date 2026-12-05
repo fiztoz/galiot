@@ -10,7 +10,8 @@
     "server": "bun run scripts/server.ts",
     "build": "bun scripts/copy-pdfjs-assets.ts && vite build",
     "preview": "vite preview",
-    "type-check": "tsc --noEmit",
+    "type-check": "tsc --noEmit && tsc --noEmit -p tsconfig.tools.json",
+    "lint": "oxlint -c .oxlintrc.json --max-warnings 11 src tests",
     "test": "bun test",
     "test:ui": "bash scripts/ui-checks.sh",
     "test:integrity": "bun run scripts/integrity-test.ts",
@@ -56,6 +57,7 @@
     "@types/react-dom": "^19.0.0",
     "@vitejs/plugin-react": "^6.3.0",
     "happy-dom": "^21.0.4",
+    "oxlint": "1.96.0",
     "tailwindcss": "^4.3.3",
     "typescript": "^7.0.2",
     "vite": "^8.3.0"

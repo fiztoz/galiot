@@ -22,9 +22,8 @@
  */
 
 import { AwsClient } from '../src/lib/aws4fetch';
-import { S3Client, S3RequestError } from '../src/s3/client';
+import { S3Client } from '../src/s3/client';
 import { presignGetUrl, presignPutUrl } from '../src/s3/presign';
-import { xmlFirst } from '../src/s3/xml';
 
 const endpoint = process.env.GALIOT_S3_ENDPOINT ?? '';
 const bucket = process.env.GALIOT_S3_BUCKET ?? '';
