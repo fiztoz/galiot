@@ -60,6 +60,16 @@ describe('vault backup verification', () => {
     await expect(openManifest(file(legacy([{ ...row(), custom_headers: { 'x-tenant': 1 } }])), password)).rejects.toThrow('integrity');
   });
 
+  test('restore refuses an sftp profile', async () => {
+    await expect(openManifest(file(legacy([{ ...row(), protocol: 'sftp' }])), password)).rejects.toThrow('integrity');
+    await expect(sealManifest(vault, { ...sealed, profiles: [{ ...row(), protocol: 'sftp' }] })).rejects.toThrow('restorable backup');
+  });
+
+  test('restore accepts a profile without protocol and an s3 profile', async () => {
+    expect((await openManifest(file(legacy([row()])), password)).profiles[0]?.protocol).toBeUndefined();
+    expect((await openManifest(file(legacy([{ ...row(), protocol: 's3' }])), password)).profiles[0]?.protocol).toBe('s3');
+  });
+
   test('a backup carrying a now-refused header restores without it and reports the drop', async () => {
     const stale = { ...row(), custom_headers: { 'x-tenant': 'archive', 'x-amz-acl': 'public-read', authorization: 'fixture' } };
     const verified = await openManifest(file(legacy([stale])), password);

@@ -23,7 +23,7 @@ import {
   AlertTriangle,
   ExternalLink,
 } from 'lucide-react';
-import type { AppDB, ConnectionRow, ObjectRow } from '../db/client';
+import { PROFILE_SELECT_COLUMNS, type AppDB, type ConnectionRow, type ObjectRow } from '../db/client';
 import { applyUploadedKey, loadListing, loadNextListingPage, deleteKeys, forgetCachedFolder, harvestFolderStats, listingCredentials, planDeletion, profileConfig, type DeletionPlan } from '../db/objects';
 import { DeleteDialog } from './DeleteDialog';
 import { ConfirmDialog } from './ConfirmDialog';
@@ -190,9 +190,7 @@ export function Explorer(props: ExplorerProps) {
   // version here as well, so even a same-millisecond credential edit invalidates
   // this workspace. Read the visible settings in that same snapshot.
   const profile = useLiveQuery<ProfileSnapshot>(
-    `SELECT xmin::text AS profile_revision, id, name, protocol, endpoint, region, bucket, path_style,
-            network, storage_class, custom_headers, verify_editor_writes, created_at, updated_at
-       FROM profiles WHERE id = $1`, [props.profile.id],
+    `SELECT xmin::text AS profile_revision, ${PROFILE_SELECT_COLUMNS} FROM profiles WHERE id = $1`, [props.profile.id],
   )?.rows[0];
   // Keep the same editor mounted through peer edits while it has a draft or
   // an upload in flight. Its pinned profile revision also binds credential lookup.
