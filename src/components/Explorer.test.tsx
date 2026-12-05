@@ -385,6 +385,63 @@ test('a peer refresh drops implicit off-page selection without replacing an open
   });
 });
 
+function classedPage(): ListObjectsResult {
+  const object = (key: string, size: number, storageClass: string) =>
+    ({ key, size, lastModified: '2025-01-01', eTag: '', storageClass });
+  return {
+    objects: [object('a.txt', 100, 'STANDARD'), object('b.txt', 200, 'GLACIER'), object('c.txt', 300, 'STANDARD')],
+    prefixes: [], isTruncated: false,
+  };
+}
+
+test('changing a filter drops a selection that includes rows the filter now hides', async () => {
+  await withExplorer(async ({ profile, render, until, container, button }) => {
+    vaultService.call = (async (op: string) => {
+      if (op === 's3.list') return classedPage();
+      throw new Error(`Unexpected operation: ${op}`);
+    }) as typeof vaultService.call;
+    await render(profile);
+    await until(() => container.textContent!.includes('3 loaded items'));
+    await act(async () => container.querySelector<HTMLInputElement>('input[aria-label="Select all objects in view"]')!.click());
+    expect(container.textContent).toContain('3 selected');
+
+    await act(async () => button('Filters')!.click());
+    await act(async () => container.querySelector<HTMLButtonElement>('#filter-storage-class')!.click());
+    const glacier = [...container.querySelectorAll<HTMLElement>('[role="option"]')].find(option => option.textContent === 'GLACIER')!;
+    await act(async () => glacier.click());
+    await until(() => container.textContent!.includes('1 loaded item'));
+    expect(container.textContent).not.toContain('selected');
+    expect(button('Clear selection')).toBeUndefined();
+  });
+});
+
+test('a lasso after a density toggle uses the new row height', async () => {
+  await withExplorer(async ({ profile, render, until, container, button }) => {
+    vaultService.call = (async (op: string) => {
+      if (op === 's3.list') return classedPage();
+      throw new Error(`Unexpected operation: ${op}`);
+    }) as typeof vaultService.call;
+    await render(profile);
+    await until(() => container.textContent!.includes('3 loaded items'));
+    await act(async () => button('Toggle compact rows')!.click());
+    expect(button('Toggle compact rows')!.getAttribute('aria-pressed')).toBe('true');
+
+    // happy-dom reports a zero rect and no scroll offset, so clientY is the offset in the list.
+    // Compact rows are 28px: 60..70 lies in the third row (c.txt, 300 B). At the stale
+    // 36px height it would pick the second row (b.txt, 200 B).
+    const scroller = container.querySelector('[role="grid"]')!.parentElement!;
+    const fire = (type: string, clientY: number) => act(async () => {
+      scroller.dispatchEvent(new window.MouseEvent(type, { bubbles: true, button: 0, clientX: 10, clientY }) as unknown as Event);
+    });
+    await fire('mousedown', 60);
+    await fire('mousemove', 65);
+    await fire('mouseup', 70);
+    await until(() => container.textContent!.includes('1 selected'));
+    expect(container.textContent).toContain('300 B');
+    expect(container.textContent).not.toContain('200 B');
+  });
+});
+
 test('a failed append that races with a peer completing the listing leaves no retry banner', async () => {
   await withExplorer(async ({ app, profile, render, until, container, button }) => {
     const pending = Promise.withResolvers<ListObjectsResult>();

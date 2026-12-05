@@ -1,5 +1,5 @@
 import { localFolder } from '../transfer/download';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   FolderOpen,
   Folder,
@@ -59,6 +59,12 @@ export function LocalPane({ onDownloadToLocal, onError }: LocalPaneProps) {
   const [dropActive, setDropActive] = useState(false);
   const listingInputRef = useRef<HTMLInputElement>(null);
 
+  /** Callers pass a fresh callback each render; the latest one is read from a ref so it never re-triggers a listing. */
+  const onErrorRef = useRef(onError);
+  useLayoutEffect(() => {
+    onErrorRef.current = onError;
+  });
+
   /** Only the newest listing may land: a slow folder must not overwrite the one navigated to next. */
   const loadSeq = useRef(0);
   const loadEntries = useCallback(
@@ -82,13 +88,13 @@ export function LocalPane({ onDownloadToLocal, onError }: LocalPaneProps) {
         if (current()) setEntries(listed);
       } catch (err) {
         if (!current()) return;
-        onError(err instanceof Error ? err.message : String(err));
+        onErrorRef.current(err instanceof Error ? err.message : String(err));
         setEntries([]);
       } finally {
         if (current()) setLoading(false);
       }
     },
-    [root, onError],
+    [root],
   );
 
   useEffect(() => {
@@ -139,9 +145,9 @@ export function LocalPane({ onDownloadToLocal, onError }: LocalPaneProps) {
 
       // Files can be dragged onto the remote pane; double-click opens nothing
       // in-browser, so we surface the path instead.
-      onError(`Local file: ${joinPath(path, entry.name)}`);
+      onErrorRef.current(`Local file: ${joinPath(path, entry.name)}`);
     },
-    [navigate, onError, path],
+    [navigate, path],
   );
 
   const handleFileDragStart = useCallback(
@@ -182,10 +188,10 @@ export function LocalPane({ onDownloadToLocal, onError }: LocalPaneProps) {
         const handle = root?.kind === 'directory' && canWrite ? await localFolder(root.handle, path) : null;
         if (items.length > 0) onDownloadToLocal(items, handle);
       } catch {
-        onError('Could not read the dropped items.');
+        onErrorRef.current('Could not read the dropped items.');
       }
     },
-    [onDownloadToLocal, onError, root, canWrite, path],
+    [onDownloadToLocal, root, canWrite, path],
   );
 
   const eject = useCallback(() => {
