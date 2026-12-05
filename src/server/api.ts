@@ -1,12 +1,10 @@
 import { timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
-import { relayObjectResponse as relay } from './objectResponse.ts';
 import { assertConnectionEndpoint } from '../s3/endpoint.ts';
 import { parseStoredHeaders } from '../s3/customHeaders.ts';
-import { assertSafeObjectKey, buildS3Url } from '../s3/url.ts';
-import { isStrongETag } from '../s3/clientHeaders.ts';
+import { buildS3Url } from '../s3/url.ts';
 import { probeEditorWrites } from './editorWriteProbe.ts';
-import { isLinkToken, LinkStoreUnavailableError, type LinkRecord } from './links.ts';
+import { LinkStoreUnavailableError } from './links.ts';
 import {
   S3_ACCESS_TOKEN_HEADER,
   S3_API_PREFIX,
@@ -23,7 +21,6 @@ import {
 import { checkProxyTarget, isLoopbackHost } from './proxy.ts';
 import {
   client,
-  linksOf,
   policyOf,
   probe,
   s3Failure,
@@ -37,25 +34,15 @@ import { handleMultipartCall } from './calls/multipart.ts';
 import { handleObjectsCall } from './calls/objects.ts';
 import { handleProbeCall } from './calls/probe.ts';
 import { handleVersionsCall } from './calls/versions.ts';
-import {
-  linkFailure,
-  linkStoreFailure,
-  linkUpstreamFailure,
-  revokeLink,
-  sendLink,
-  streamLink,
-} from './linkRoutes.ts';
+import { handleLinkRoute, linkStoreFailure } from './linkRoutes.ts';
+import { handleObjectRoute } from './objectRoutes.ts';
 import {
   asString,
   BadRequestError,
-  contentMd5Header,
-  countedBody,
   customHeadersWithinCaps,
   json,
   PayloadTooLargeError,
   readJson,
-  UPLOAD_CAP_DEFAULT,
-  uploadLength,
 } from './requestBody.ts';
 
 export type { AppApiOptions } from './apiContext.ts';
@@ -215,32 +202,6 @@ function sessionMaterial(
   };
 }
 
-async function streamObject(
-  request: Request,
-  session: SessionView,
-  key: string,
-  options: AppApiOptions,
-  versionId?: string,
-  raw = false,
-): Promise<Response> {
-  const s3 = client(session, options);
-  const headers: Record<string, string> = {};
-  const range = request.headers.get('range');
-  if (range && /^bytes=\d+-\d*$/.test(range)) headers.range = range;
-  const url = s3.objectUrl(key, versionId ? { versionId } : undefined);
-  const upstream = await s3.send(url, { method: request.method, headers, signal: request.signal });
-  return relay(upstream, request.method, key, request.headers.get('sec-fetch-dest'), raw);
-}
-
-/** A 400 response when a query-string key cannot be addressed exactly, else null. */
-function keyError(key: string): Response | null {
-  try {
-    assertSafeObjectKey(key);
-    return null;
-  } catch (error) {
-    return json({ ok: false, error: error instanceof Error ? error.message : 'Invalid object key.' }, 400);
-  }
-}
 
 /**
  * Same-origin API. The browser names an operation; this process signs it and
@@ -264,105 +225,12 @@ export async function handleAppRequest(request: Request, options: AppApiOptions)
 
   if (request.method === 'OPTIONS') return new Response(null, { status: 204 });
 
-  const links = linksOf(options);
-  const expiredLink = () => json({ ok: false, error: 'This link expired or was revoked.' }, 404);
-
-  const media = /^\/api\/s3\/media\/([A-Za-z0-9_-]{32,128})$/.exec(url.pathname);
-  if (media) {
-    const token = media[1] ?? '';
-    // Share links live in the link store; session-bound preview grants live
-    // in this process. The token format says which.
-    const shareLink = isLinkToken(token);
-    // Revoking needs the operator gate, not the bearer token: anyone holding
-    // the link can read it, but only the operator can cut it off early.
-    if (request.method === 'DELETE') {
-      if (!trustedControlRequest(request, options)) {
-        return json({ ok: false, error: 'Missing or incorrect server access token.', reason: 'bad-token' }, 403);
-      }
-      if (shareLink) return revokeLink(links, token);
-      return json({ ok: true, result: { revoked: sessions.revokeMedia(token) } }, 200);
-    }
-    if (request.method === 'GET' || request.method === 'HEAD') {
-      if (!shareLink) {
-        const grant = sessions.useMedia(token);
-        if (!grant) return expiredLink();
-        try {
-          return await streamObject(request, grant.session, grant.key, options, grant.versionId);
-        } catch (err) {
-          return linkFailure(err);
-        }
-      }
-      let record: LinkRecord | null;
-      try {
-        record = await links.open(token);
-      } catch (err) {
-        return linkStoreFailure(err);
-      }
-      if (!record || record.kind !== 'read') return expiredLink();
-      try {
-        return await streamLink(request, record, token, options);
-      } catch (err) {
-        return linkFailure(err);
-      }
-    }
-    return json({ ok: false, error: 'Read links accept GET only.' }, 405);
-  }
-
-  const upload = /^\/api\/s3\/upload\/([A-Za-z0-9_-]{32,128})$/.exec(url.pathname);
-  if (upload) {
-    const token = upload[1] ?? '';
-    if (request.method === 'DELETE') {
-      if (!trustedControlRequest(request, options)) {
-        return json({ ok: false, error: 'Missing or incorrect server access token.', reason: 'bad-token' }, 403);
-      }
-      return revokeLink(links, token);
-    }
-    if (request.method !== 'PUT') {
-      return json({ ok: false, error: 'Upload links accept PUT only.' }, 405);
-    }
-    let grant: LinkRecord | null;
-    try {
-      grant = await links.open(token);
-    } catch (err) {
-      return linkStoreFailure(err);
-    }
-    if (!grant || grant.kind !== 'write') return expiredLink();
-    const length = uploadLength(request);
-    if (!length.ok) {
-      return json(
-        { ok: false, error: length.status === 411 ? 'Uploads require Content-Length.' : 'Invalid Content-Length.', reason: 'length-required' },
-        length.status,
-      );
-    }
-    const cap = grant.maxBytes ?? UPLOAD_CAP_DEFAULT;
-    if (Number(length.length) > cap) {
-      return json({ ok: false, error: `This link accepts at most ${cap} bytes.` }, 413);
-    }
-    if (!request.body && length.length !== '0') return json({ ok: false, error: 'Upload body is empty.' }, 400);
-    // All local checks passed. Claim atomically before dispatch: the outcome
-    // of a disconnected PUT cannot safely be retried with the same authority,
-    // and with a shared store only one replica may win the claim.
-    let claimed: LinkRecord | null;
-    try {
-      claimed = await links.claim(token);
-    } catch (err) {
-      return linkStoreFailure(err);
-    }
-    if (!claimed || claimed.kind !== 'write' || !claimed.put) return expiredLink();
-    const counted = request.body ? countedBody(request.body, cap) : null;
-    // A presigned PUT carries its authority in the URL: no payload-hash header.
-    const headers: Record<string, string> = { 'content-length': length.length };
-    const type = request.headers.get('content-type');
-    if (type) headers['content-type'] = type;
-    try {
-      const upstream = await sendLink(claimed, 'PUT', claimed.put, headers, options, request.signal, counted?.body);
-      if (!upstream.ok) return linkUpstreamFailure(upstream, 'write');
-      return relay(upstream, 'PUT');
-    } catch (err) {
-      if (counted?.exceeded()) return json({ ok: false, error: `This link accepts at most ${cap} bytes.` }, 413);
-      return linkFailure(err);
-    }
-  }
+  const linked = await handleLinkRoute(request, url, {
+    options,
+    sessions,
+    trustedControlRequest: (candidate) => trustedControlRequest(candidate, options),
+  });
+  if (linked) return linked;
 
   if (!trustedControlRequest(request, options)) {
     return json({ ok: false, error: 'Missing or incorrect server access token.', reason: 'bad-token' }, 403);
@@ -454,69 +322,8 @@ export async function handleAppRequest(request: Request, options: AppApiOptions)
     }
     const session = sessions.use(sessionId);
     if (!session) return json({ ok: false, error: 'S3 session expired or unknown.' }, 404);
-    if (rest === '/object' && (request.method === 'GET' || request.method === 'HEAD' || request.method === 'PUT')) {
-      const key = url.searchParams.get('key');
-      if (!key) return json({ ok: false, error: 'Object key is required.' }, 400);
-      const invalidKey = keyError(key);
-      if (invalidKey) return invalidKey;
-      if (request.method === 'PUT') {
-        const length = uploadLength(request);
-        if (!length.ok) {
-          return json(
-            { ok: false, error: length.status === 411 ? 'S3 uploads require Content-Length.' : 'Invalid Content-Length.', reason: 'length-required' },
-            length.status,
-          );
-        }
-        const headers: Record<string, string> = {
-          'x-amz-content-sha256': 'UNSIGNED-PAYLOAD',
-          'content-length': length.length,
-          ...contentMd5Header(request),
-        };
-        const type = request.headers.get('content-type');
-        if (type) headers['content-type'] = type;
-        const s3 = client(session, options, sessions.editorWriteCheck(sessionId)?.verified === true);
-        const ifMatch = request.headers.get('if-match');
-        if (ifMatch !== null) {
-          if (!isStrongETag(ifMatch)) return json({ ok: false, error: 'A single strong ETag is required.' }, 400);
-          if (!s3.supportsCondition('put')) return json({ ok: false, error: 'Conditional writes are unverified for this bucket.' }, 501);
-          headers['if-match'] = ifMatch;
-        }
-        const upstream = await s3.send(s3.objectUrl(key), {
-          method: 'PUT',
-          headers,
-          body: request.body,
-          signal: request.signal,
-          duplex: 'half',
-        } as RequestInit);
-        return relay(upstream, 'PUT');
-      }
-      const versionId = url.searchParams.get('versionId') ?? undefined;
-      return await streamObject(request, session, key, options, versionId, url.searchParams.get('raw') === '1');
-    }
-    if (rest === '/part' && request.method === 'PUT') {
-      const key = url.searchParams.get('key');
-      const uploadId = url.searchParams.get('uploadId');
-      const partNumber = url.searchParams.get('partNumber');
-      if (!key || !uploadId || !partNumber) return json({ ok: false, error: 'Part upload is missing key, uploadId, or partNumber.' }, 400);
-      const invalidKey = keyError(key);
-      if (invalidKey) return invalidKey;
-      const length = uploadLength(request);
-      if (!length.ok) {
-        return json(
-          { ok: false, error: length.status === 411 ? 'S3 uploads require Content-Length.' : 'Invalid Content-Length.', reason: 'length-required' },
-          length.status,
-        );
-      }
-      const s3 = client(session, options);
-      const upstream = await s3.send(s3.objectUrl(key, { uploadId, partNumber }), {
-        method: 'PUT',
-        headers: { 'x-amz-content-sha256': 'UNSIGNED-PAYLOAD', 'content-length': length.length, ...contentMd5Header(request) },
-        body: request.body,
-        signal: request.signal,
-        duplex: 'half',
-      } as RequestInit);
-      return relay(upstream, 'PUT');
-    }
+    const routed = await handleObjectRoute(request, url, rest, session, sessionId, options, sessions);
+    if (routed) return routed;
     return json({ ok: false, error: 'not found' }, 404);
   } catch (err) {
     if (err instanceof BlockedProxyTargetError) return json({ ok: false, error: err.message, reason: 'bad-target' }, 400);

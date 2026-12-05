@@ -1,10 +1,11 @@
 import { presignProxiedUrl } from '../s3/presign.ts';
 import { pinnedDispatch } from './engine.ts';
-import { LinkStore, LinkStoreUnavailableError, type LinkRecord } from './links.ts';
+import { isLinkToken, LinkStore, LinkStoreUnavailableError, type LinkRecord } from './links.ts';
 import { relayObjectResponse as relay } from './objectResponse.ts';
-import { policyOf, signer, targetOf, type AppApiOptions } from './apiContext.ts';
-import { CONTROL_HEADERS, json } from './requestBody.ts';
-import type { SessionView } from './sessions.ts';
+import { linksOf, policyOf, signer, targetOf, type AppApiOptions } from './apiContext.ts';
+import { streamObject } from './objectRoutes.ts';
+import { CONTROL_HEADERS, countedBody, json, UPLOAD_CAP_DEFAULT, uploadLength } from './requestBody.ts';
+import type { SessionStore, SessionView } from './sessions.ts';
 import { forwardRequest } from './upstream.ts';
 
 /**
@@ -174,4 +175,119 @@ export async function streamLink(request: Request, record: LinkRecord, token: st
     return response;
   }
   return new Response(trackedBody(response.body, signal, release), { status: response.status, headers: response.headers });
+}
+
+export interface LinkRouteContext {
+  options: AppApiOptions;
+  sessions: SessionStore;
+  /** The operator gate: cutting a link off early needs it, reading or writing one does not. */
+  trustedControlRequest: (request: Request) => boolean;
+}
+
+/**
+ * Share-link and preview-grant routes (`/api/s3/media/:token`, `/api/s3/upload/:token`).
+ * Returns null for any other path, so the caller answers it.
+ */
+export async function handleLinkRoute(request: Request, url: URL, ctx: LinkRouteContext): Promise<Response | null> {
+  const { options, sessions } = ctx;
+  const links = linksOf(options);
+  const expiredLink = () => json({ ok: false, error: 'This link expired or was revoked.' }, 404);
+
+  const media = /^\/api\/s3\/media\/([A-Za-z0-9_-]{32,128})$/.exec(url.pathname);
+  if (media) {
+    const token = media[1] ?? '';
+    // Share links live in the link store; session-bound preview grants live
+    // in this process. The token format says which.
+    const shareLink = isLinkToken(token);
+    // Revoking needs the operator gate, not the bearer token: anyone holding
+    // the link can read it, but only the operator can cut it off early.
+    if (request.method === 'DELETE') {
+      if (!ctx.trustedControlRequest(request)) {
+        return json({ ok: false, error: 'Missing or incorrect server access token.', reason: 'bad-token' }, 403);
+      }
+      if (shareLink) return revokeLink(links, token);
+      return json({ ok: true, result: { revoked: sessions.revokeMedia(token) } }, 200);
+    }
+    if (request.method === 'GET' || request.method === 'HEAD') {
+      if (!shareLink) {
+        const grant = sessions.useMedia(token);
+        if (!grant) return expiredLink();
+        try {
+          return await streamObject(request, grant.session, grant.key, options, grant.versionId);
+        } catch (err) {
+          return linkFailure(err);
+        }
+      }
+      let record: LinkRecord | null;
+      try {
+        record = await links.open(token);
+      } catch (err) {
+        return linkStoreFailure(err);
+      }
+      if (!record || record.kind !== 'read') return expiredLink();
+      try {
+        return await streamLink(request, record, token, options);
+      } catch (err) {
+        return linkFailure(err);
+      }
+    }
+    return json({ ok: false, error: 'Read links accept GET only.' }, 405);
+  }
+
+  const upload = /^\/api\/s3\/upload\/([A-Za-z0-9_-]{32,128})$/.exec(url.pathname);
+  if (upload) {
+    const token = upload[1] ?? '';
+    if (request.method === 'DELETE') {
+      if (!ctx.trustedControlRequest(request)) {
+        return json({ ok: false, error: 'Missing or incorrect server access token.', reason: 'bad-token' }, 403);
+      }
+      return revokeLink(links, token);
+    }
+    if (request.method !== 'PUT') {
+      return json({ ok: false, error: 'Upload links accept PUT only.' }, 405);
+    }
+    let grant: LinkRecord | null;
+    try {
+      grant = await links.open(token);
+    } catch (err) {
+      return linkStoreFailure(err);
+    }
+    if (!grant || grant.kind !== 'write') return expiredLink();
+    const length = uploadLength(request);
+    if (!length.ok) {
+      return json(
+        { ok: false, error: length.status === 411 ? 'Uploads require Content-Length.' : 'Invalid Content-Length.', reason: 'length-required' },
+        length.status,
+      );
+    }
+    const cap = grant.maxBytes ?? UPLOAD_CAP_DEFAULT;
+    if (Number(length.length) > cap) {
+      return json({ ok: false, error: `This link accepts at most ${cap} bytes.` }, 413);
+    }
+    if (!request.body && length.length !== '0') return json({ ok: false, error: 'Upload body is empty.' }, 400);
+    // All local checks passed. Claim atomically before dispatch: the outcome
+    // of a disconnected PUT cannot safely be retried with the same authority,
+    // and with a shared store only one replica may win the claim.
+    let claimed: LinkRecord | null;
+    try {
+      claimed = await links.claim(token);
+    } catch (err) {
+      return linkStoreFailure(err);
+    }
+    if (!claimed || claimed.kind !== 'write' || !claimed.put) return expiredLink();
+    const counted = request.body ? countedBody(request.body, cap) : null;
+    // A presigned PUT carries its authority in the URL: no payload-hash header.
+    const headers: Record<string, string> = { 'content-length': length.length };
+    const type = request.headers.get('content-type');
+    if (type) headers['content-type'] = type;
+    try {
+      const upstream = await sendLink(claimed, 'PUT', claimed.put, headers, options, request.signal, counted?.body);
+      if (!upstream.ok) return linkUpstreamFailure(upstream, 'write');
+      return relay(upstream, 'PUT');
+    } catch (err) {
+      if (counted?.exceeded()) return json({ ok: false, error: `This link accepts at most ${cap} bytes.` }, 413);
+      return linkFailure(err);
+    }
+  }
+  return null;
 }
