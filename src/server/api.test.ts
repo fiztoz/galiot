@@ -1273,3 +1273,112 @@ describe('upload integrity', () => {
     expect(calls[1]?.headers['content-md5']).toBeUndefined();
   });
 });
+
+describe('input validation', () => {
+  async function ready(responses: ScriptedResponse[] = []) {
+    const { calls, forward } = scripted(responses);
+    const options = { expectedToken: GATE, sessions: new SessionStore(), lookup: LOOKUP, forward };
+    const { result } = await (await open(options)).json() as { result: { sessionId: string } };
+    return { calls, options, sessionId: result.sessionId };
+  }
+
+  test('a key with a dot segment is a 400 before any S3 call', async () => {
+    const { calls, options, sessionId } = await ready();
+    const head = await handleAppRequest(callRequest(sessionId, { op: 'head', key: 'a/../b.txt' }), options);
+    expect(head.status).toBe(400);
+    const copy = await handleAppRequest(callRequest(sessionId, { op: 'copy', sourceKey: 'a.txt', destKey: 'a/../b.txt' }), options);
+    expect(copy.status).toBe(400);
+    expect(((await copy.json()) as { error: string }).error).toContain('destKey');
+    expect(calls).toHaveLength(0);
+  });
+
+  test('the object and part routes answer a dot-segment key with 400', async () => {
+    const { calls, options, sessionId } = await ready();
+    const headers = { 'x-galiot-access-token': GATE };
+    const get = await handleAppRequest(
+      new Request(`http://127.0.0.1/api/s3/sessions/${sessionId}/object?key=${encodeURIComponent('a/./b')}`, { headers }), options);
+    expect(get.status).toBe(400);
+    const part = await handleAppRequest(new Request(
+      `http://127.0.0.1/api/s3/sessions/${sessionId}/part?key=${encodeURIComponent('a/../b')}&uploadId=u&partNumber=1`,
+      { method: 'PUT', headers: { ...headers, 'content-length': '1' }, body: 'x' }), options);
+    expect(part.status).toBe(400);
+    expect(calls).toHaveLength(0);
+  });
+
+  test('a bucket name that cannot form a virtual-hosted URL is refused at session creation', async () => {
+    const options = { expectedToken: GATE, sessions: new SessionStore(), lookup: LOOKUP };
+    const unaddressable = ['a', 'b'].join('#');
+    const response = await open(options, sessionBody({ bucket: unaddressable, pathStyle: false }));
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ ok: false, reason: 'bad-target' });
+  });
+
+  test('an over-long session token is refused, not dropped', async () => {
+    const { calls, forward } = scripted([]);
+    const options = { expectedToken: GATE, sessions: new SessionStore(), lookup: LOOKUP, forward };
+    const sessionToken = 't'.repeat(5000);
+    const created = await open(options, sessionBody({ sessionToken }));
+    expect(created.status).toBe(400);
+    expect(((await created.json()) as { error: string }).error).toContain('4096');
+    const buckets = await handleAppRequest(new Request('http://127.0.0.1/api/s3/list-buckets', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-galiot-access-token': GATE },
+      body: JSON.stringify({ endpoint: 'https://s3.example.com', region: 'us-east-1', accessKeyId: 'AKIA', secretAccessKey: 'secret', sessionToken }),
+    }), options);
+    expect(buckets.status).toBe(400);
+    expect(calls).toHaveLength(0);
+  });
+
+  test('a folder copy needs a slash-terminated destination', async () => {
+    const bad = await ready();
+    const refused = await handleAppRequest(callRequest(bad.sessionId, { op: 'copy', sourceKey: 'photos/', destKey: 'archive' }), bad.options);
+    expect(refused.status).toBe(400);
+    expect(bad.calls).toHaveLength(0);
+
+    const good = await ready([{ body: LIST_TWO }, { status: 404 }, {}]);
+    const accepted = await handleAppRequest(callRequest(good.sessionId, { op: 'copy', sourceKey: 'a/', destKey: 'archive/' }), good.options);
+    expect(accepted.status).toBe(200);
+    expect(good.calls.map(c => c.method)).toEqual(['GET', 'HEAD', 'HEAD']);
+  });
+
+  test.each([0, 1001, 1.5])('list refuses maxKeys %p', async maxKeys => {
+    const { calls, options, sessionId } = await ready();
+    const response = await handleAppRequest(callRequest(sessionId, { op: 'list', maxKeys }), options);
+    expect(response.status).toBe(400);
+    expect(calls).toHaveLength(0);
+  });
+
+  test('list accepts maxKeys 500', async () => {
+    const { calls, options, sessionId } = await ready([{ body: '<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>' }]);
+    const response = await handleAppRequest(callRequest(sessionId, { op: 'list', maxKeys: 500 }), options);
+    expect(response.status).toBe(200);
+    expect(new URL(calls[0]?.url ?? '').searchParams.get('max-keys')).toBe('500');
+  });
+
+  test('a control request over 1 MB is a 413', async () => {
+    const { calls, options, sessionId } = await ready();
+    const response = await handleAppRequest(callRequest(sessionId, { op: 'list', prefix: 'p'.repeat(1_100_000) }), options);
+    expect(response.status).toBe(413);
+    expect(calls).toHaveLength(0);
+  });
+
+  test('putText with 1.5 MB of text is a 413', async () => {
+    const { calls, options, sessionId } = await ready();
+    const response = await handleAppRequest(callRequest(sessionId, { op: 'putText', key: 'big.txt', body: 'x'.repeat(1_500_000) }), options);
+    expect(response.status).toBe(413);
+    expect(calls).toHaveLength(0);
+  });
+
+  test('an oversized S3 response is a 502, not the caller\'s 413', async () => {
+    const { options, sessionId } = await ready([{ body: 'x'.repeat(9 * 1024 * 1024) }]);
+    const original = console.error;
+    console.error = () => {};
+    try {
+      const response = await handleAppRequest(callRequest(sessionId, { op: 'list' }), options);
+      expect(response.status).toBe(502);
+      expect(((await response.json()) as { error: string }).error).toContain('The S3 response was larger than Galiot accepts.');
+    } finally {
+      console.error = original;
+    }
+  });
+});
