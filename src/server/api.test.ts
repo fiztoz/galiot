@@ -265,7 +265,10 @@ describe('browser control and share boundaries', () => {
     store.destroy = session => { wiped.push(session); destroy(session); };
     store.revokeMedia = token => { revoked.push(token); return revoke(token); };
     store.use(id, 10);
-    await Bun.sleep(40);
+    // The expiry timer is real: poll for its effect instead of guessing how long it takes.
+    for (const deadline = Date.now() + 1000; !(wiped.includes(id) && revoked.includes(grant!)) && Date.now() < deadline;) {
+      await Bun.sleep(1);
+    }
     expect(wiped).toContain(id);
     expect(revoked).toContain(grant!);
   });

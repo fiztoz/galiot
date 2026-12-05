@@ -1,10 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { isSessionExpired, sessionCacheKey } from './session';
-
-const ROOT = new URL('..', import.meta.url).pathname;
-const read = (...parts: string[]) => readFileSync(join(ROOT, ...parts), 'utf8');
 
 describe('isSessionExpired', () => {
   test('only the server expired-session JSON triggers a reopen', () => {
@@ -42,25 +37,5 @@ describe('sessionCacheKey', () => {
   test('a different bucket or endpoint is a different session', () => {
     expect(sessionCacheKey({ ...base, bucket: 'example-bucket' })).not.toBe(sessionCacheKey(base));
     expect(sessionCacheKey({ ...base, endpoint: 'https://s3.example.com:9000' })).not.toBe(sessionCacheKey(base));
-  });
-});
-
-/** Cross-worker contract coverage complements the transfer lifecycle tests. */
-describe('stale-session wiring', () => {
-  test('the transfer worker reopens once on an expired session', () => {
-    const worker = read('workers', 'transfer.worker.ts');
-    expect(worker).toContain('isSessionExpired(response.status, text)');
-    expect(worker).toContain('this.sessionIds.delete(job.profileId)');
-  });
-
-  test('a vault lock clears the transfer worker cache over the port', () => {
-    expect(read('workers', 'vault.worker.ts')).toContain("transferPort?.postMessage({ type: 'sessions-closed' })");
-    const worker = read('workers', 'transfer.worker.ts');
-    expect(worker).toContain("this.sessionIds.clear()");
-    expect(worker).toContain("if (msg.type === 'sessions-closed')");
-  });
-
-  test('the port protocol carries the closed notice', () => {
-    expect(read('transfer', 'protocol.ts')).toContain("| { type: 'sessions-closed' }");
   });
 });

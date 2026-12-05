@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test';
 import { Window } from 'happy-dom';
 import { act } from 'react';
+import type { Root } from 'react-dom/client';
 import { Select } from './Select';
 import { Checkbox } from './Checkbox';
 import { ConfirmDialog } from './ConfirmDialog';
@@ -8,7 +9,7 @@ import { ExplorerFilterBar, EMPTY_FILTER_PANEL } from './ExplorerFilterBar';
 import { ShortcutsDialog } from './ShortcutsDialog';
 
 /** Mounts into a fresh happy-dom window, restoring globals afterwards. */
-async function withDom(run: (container: HTMLElement, window: Window) => Promise<void>) {
+async function withDom(run: (container: HTMLElement, window: Window, root: Root) => Promise<void>) {
   const window = new Window({ url: 'https://example.com' });
   const previous = Object.getOwnPropertyDescriptors(globalThis);
   Object.assign(globalThis, { window, document: window.document, IS_REACT_ACT_ENVIRONMENT: true });
@@ -17,7 +18,7 @@ async function withDom(run: (container: HTMLElement, window: Window) => Promise<
   document.body.appendChild(container);
   const root = createRoot(container);
   try {
-    await run(container, window);
+    await run(container, window, root);
   } finally {
     await act(async () => root.unmount());
     container.remove();
@@ -35,10 +36,8 @@ const OPTIONS = [
 ];
 
 test('Select opens a themed listbox and commits clicks and keys', async () => {
-  await withDom(async (container, window) => {
+  await withDom(async (container, window, root) => {
     const picked: string[] = [];
-    const { createRoot } = await import('react-dom/client');
-    const root = createRoot(container);
     const render = (value: string) =>
       act(async () => root.render(<Select value={value} onChange={(next) => picked.push(next)} options={OPTIONS} ariaLabel="Class" />));
     await render('b');
@@ -77,10 +76,8 @@ test('Select opens a themed listbox and commits clicks and keys', async () => {
 });
 
 test('Checkbox keeps native semantics behind a themed box', async () => {
-  await withDom(async (container) => {
+  await withDom(async (container, _window, root) => {
     const changes: boolean[] = [];
-    const { createRoot } = await import('react-dom/client');
-    const root = createRoot(container);
     await act(async () => root.render(
       <Checkbox checked={false} onChange={(next) => changes.push(next)}>Include headers</Checkbox>,
     ));
@@ -101,9 +98,7 @@ test('Checkbox keeps native semantics behind a themed box', async () => {
 });
 
 test('Escape dismisses an open Select without closing the host filter panel', async () => {
-  await withDom(async (container, window) => {
-    const { createRoot } = await import('react-dom/client');
-    const root = createRoot(container);
+  await withDom(async (container, window, root) => {
     await act(async () => root.render(
       <ExplorerFilterBar value={EMPTY_FILTER_PANEL} onChange={() => {}} />,
     ));
@@ -128,9 +123,7 @@ test('Escape dismisses an open Select without closing the host filter panel', as
 });
 
 test('Checkbox exposes the indeterminate select-all state', async () => {
-  await withDom(async (container) => {
-    const { createRoot } = await import('react-dom/client');
-    const root = createRoot(container);
+  await withDom(async (container, _window, root) => {
     await act(async () => root.render(
       <Checkbox checked={false} indeterminate onChange={() => {}} ariaLabel="Select all" />,
     ));
@@ -146,10 +139,8 @@ test('Checkbox exposes the indeterminate select-all state', async () => {
 });
 
 test('ShortcutsDialog lists real shortcuts and escapes', async () => {
-  await withDom(async (container, window) => {
+  await withDom(async (container, window, root) => {
     const events: string[] = [];
-    const { createRoot } = await import('react-dom/client');
-    const root = createRoot(container);
     await act(async () => root.render(<ShortcutsDialog onClose={() => events.push('close')} />));
     expect(container.textContent).toContain('Command palette');
     expect(container.textContent).toContain('Extend selection');
@@ -162,10 +153,8 @@ test('ShortcutsDialog lists real shortcuts and escapes', async () => {
 });
 
 test('ConfirmDialog confirms, cancels and escapes like a modal', async () => {
-  await withDom(async (container, window) => {
+  await withDom(async (container, window, root) => {
     const events: string[] = [];
-    const { createRoot } = await import('react-dom/client');
-    const root = createRoot(container);
     await act(async () => root.render(
       <ConfirmDialog
         title="Replace existing files?"

@@ -1,7 +1,9 @@
 import { describe, expect, spyOn, test } from 'bun:test';
 import {
   deriveKEK,
+  derivePasskeyKEK,
   generateDEK,
+  rewrapDEK,
   generateSalt,
   wrapDEK,
   unwrapDEK,
@@ -90,6 +92,45 @@ describe('vault crypto primitives', () => {
 
     const wrapped = await wrapDEK(kek, dek);
     await expect(unwrapDEK(wrongKek, wrapped)).rejects.toThrow();
+  });
+
+  test('rewrapDEK moves a DEK to a new KEK without changing what it decrypts', async () => {
+    const newKEK = () => crypto.subtle.generateKey({ name: 'AES-KW', length: 256 }, false, ['wrapKey', 'unwrapKey']);
+    const kekA = await newKEK();
+    const kekB = await newKEK();
+    const dek = await generateDEK();
+    const payload = await encrypt(dek, 'survives rewrap');
+    const rewrapped = await rewrapDEK(kekA, kekB, await wrapDEK(kekA, dek));
+
+    const unwrapped = await unwrapDEK(kekB, rewrapped);
+    expect(unwrapped.extractable).toBe(false);
+    expect(await decrypt(unwrapped, payload)).toBe('survives rewrap');
+    await expect(unwrapDEK(kekA, rewrapped)).rejects.toThrow();
+  });
+
+  describe('derivePasskeyKEK', () => {
+    const prf = (length: number, fill: number) => new Uint8Array(length).fill(fill).buffer as ArrayBuffer;
+
+    test('the same 32-byte output derives a working KEK every time', async () => {
+      const dek = await generateDEK();
+      const payload = await encrypt(dek, 'passkey sealed');
+      const wrapped = await wrapDEK(await derivePasskeyKEK(prf(32, 7)), dek);
+      const again = await derivePasskeyKEK(prf(32, 7));
+      expect(again.extractable).toBe(false);
+      expect(await decrypt(await unwrapDEK(again, wrapped), payload)).toBe('passkey sealed');
+    });
+
+    test('different outputs derive KEKs that cannot unwrap each other', async () => {
+      const dek = await generateDEK();
+      const wrapped = await wrapDEK(await derivePasskeyKEK(prf(32, 7)), dek);
+      await expect(unwrapDEK(await derivePasskeyKEK(prf(32, 8)), wrapped)).rejects.toThrow();
+    });
+
+    test('an output that is not exactly 32 bytes is refused', async () => {
+      for (const length of [0, 31, 33, 64]) {
+        await expect(derivePasskeyKEK(prf(length, 7))).rejects.toThrow('Invalid passkey output');
+      }
+    });
   });
 
   test('zeroBuffer wipes the memory it is given', () => {
