@@ -12,7 +12,7 @@
 
 ### The Core Architectural Pillars:
 1. **Self-hosted server, local vault**: You run Galiot. The Bun server signs each S3 request and opens the connection. Credentials are sealed in the browser vault and sent to your own server for the session only. It is not a Cloudflare Worker or a Vercel function.
-2. **PGlite WASM Engine**: Runs genuine PostgreSQL 18.3 compiled to WebAssembly inside a browser Web Worker, persisting data locally to the browser's **Origin Private File System (OPFS)**.
+2. **PGlite WASM Engine**: Runs genuine PostgreSQL 19 (PGlite 0.6) compiled to WebAssembly inside a browser Web Worker, persisting data locally to the browser's **Origin Private File System (OPFS)**, or to IndexedDB where PGlite's OPFS backend cannot run (Safari). Data written by earlier releases on PostgreSQL 18 is upgraded automatically on first load.
 3. **The host must reach S3**: listing, transfer, edit, and preview all go through the server. The visitor's browser does not need a route to the bucket, and the bucket does not need CORS for those operations. A private MinIO or on-premises gateway works when the Galiot host can reach it and the operator lists its exact origin in `GALIOT_S3_PRIVATE_ORIGINS`.
 4. **HTML5 Dual-Pane Local Explorer**: Mounts local computer directories using the **File System Access API** (`window.showDirectoryPicker()`).
 5. **In-Browser CodeMirror 6 Editor**: Edit remote files, review a side-by-side diff, and preview Markdown drafts before saving to the bucket. Share the saved Markdown as a rendered document with an expiring server link. Images, PDFs, audio and video also have previews. [Markdown sharing guide](docs/OPERATIONS.md#share-a-rendered-markdown-file)
@@ -39,7 +39,7 @@
 |   │   └── Command Palette (Cmd + K) and keyboard-first shortcuts          |
 |   │                                                                       |
 |   ├── PGlite WASM Engine (Web Worker)                                      |
-|   │   ├── Genuine PostgreSQL 18.3 compiled to WebAssembly                  |
+|   │   ├── Genuine PostgreSQL 19 compiled to WebAssembly                    |
 |   │   ├── Persists to OPFS (IDB fallback) — profiles, cache, ledger       |
 |   │   ├── Trigram-indexed search, recursive CTE folder roll-ups            |
 |   │   └── live.query() drives the UI, no global state store               |
@@ -109,7 +109,7 @@ The complete research and technical specification suite for Galiot:
 |---|---|
 | [**docs/OPERATIONS.md**](docs/OPERATIONS.md) | Operator guide: running the server (Bun, container, Kubernetes via `deploy/helm/galiot`), host reachability, the access gate, where credentials live, and which network each feature uses. |
 | [**docs/STACK_DECISION.md**](docs/STACK_DECISION.md) | Verified stack comparison with sources, provisional decisions, and corrections to earlier specs (2026-09-17; pass 3 2026-09-18). |
-| [**docs/FEASIBILITY_AND_RISKS.md**](docs/FEASIBILITY_AND_RISKS.md) | Browser feasibility pass: Postgres 18.3, memory-resident IDB VFS, Safari 7-day storage deletion, part-buffered S3 uploads, and the revised Phase 1 spike list (2026-09-18). |
+| [**docs/FEASIBILITY_AND_RISKS.md**](docs/FEASIBILITY_AND_RISKS.md) | Browser feasibility pass: Postgres 18.3 at the time (now PostgreSQL 19 / PGlite 0.6, see `docs/STACK_DECISION.md` §46), memory-resident IDB VFS, Safari 7-day storage deletion, part-buffered S3 uploads, and the revised Phase 1 spike list (2026-09-18). |
 | [**SECURITY_DEEP_DIVE.md**](SECURITY_DEEP_DIVE.md) | Comprehensive security threat model: WebCrypto vault, memory zeroing, CSP, browser extension defense, and untrusted file sandboxing. Historical spec — its "Current security model (2026-11)" correction covers the self-hosted server that now signs and calls S3. |
 | [**ARCHITECTURE.md**](ARCHITECTURE.md) | Original architectural blueprint (client-only PWA era). Its hosting and CORS model is superseded — see the correction banner at its top and STACK_DECISION §22. |
 | [**PGLITE_SPEC.md**](PGLITE_SPEC.md) | Complete WASM Postgres blueprint: schema, OPFS storage worker, live reactive queries, CTEs, and vector search. |
