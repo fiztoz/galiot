@@ -69,6 +69,19 @@ export function client(
   );
 }
 
+/** What every `/call` operation group receives besides the session and the request body. */
+export interface CallContext {
+  options: AppApiOptions;
+  sessions: SessionStore;
+  sessionId: string;
+  requestSignal: AbortSignal | undefined;
+  /** Bound to the session and request signals: a disconnect stops its calls. */
+  s3: ReturnType<typeof client>;
+  /** Bound to neither: used only to abort a multipart upload that a copy left behind. */
+  cleanup: ReturnType<typeof client>;
+  verify: () => ReturnType<SessionStore['startEditorWriteCheck']>;
+}
+
 export function signer(session: SessionView): AwsClient {
   return new AwsClient({
     accessKeyId: session.accessKeyId,
