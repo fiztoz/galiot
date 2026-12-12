@@ -33,10 +33,20 @@ describe('mapLimit', () => {
   test('the first error stops new starts, waits for running calls and is the one thrown', async () => {
     const started: number[] = [];
     const finished: number[] = [];
+    let markThreeStarted!: () => void;
+    const threeStarted = new Promise<void>(resolve => { markThreeStarted = resolve; });
     const run = mapLimit(Array.from({ length: 10 }, (_, i) => i), 2, async item => {
       started.push(item);
-      if (item === 2) throw new Error('first failure');
-      await new Promise(resolve => setTimeout(resolve, item === 3 ? 15 : 1));
+      // Item 2 fails only once item 3 is running, so the failure always lands
+      // while a call is in flight, however the runner schedules timers.
+      if (item === 2) {
+        await threeStarted;
+        throw new Error('first failure');
+      }
+      if (item === 3) {
+        markThreeStarted();
+        await tick();
+      }
       finished.push(item);
       if (item === 3) throw new Error('later failure');
       return item;
