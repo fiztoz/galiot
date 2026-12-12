@@ -12,3 +12,6 @@ public/pdfjs/
 .DS_Store
 .vite/
 *.tsbuildinfo
+
+# Local agent plans (improve skill). May describe unfixed security issues; never commit.
+plans/
