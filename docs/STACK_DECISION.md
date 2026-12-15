@@ -1990,8 +1990,13 @@ leave two engines running. Unit-tested with a `create` that never settles
   without the 12 s wait, and a reload reaches it again (the stored backend is
   reused, so no OPFS attempt and no deadline on reload). The hang path itself
   was not reproduced in a browser; it is covered by the never-settling fake.
-- The Safari matrix above was not re-run after this change, and no engine other
-  than WebKit is known to hang today.
+- **Safari 27.2 (macOS 27.2.1), 2026-12-15:** a fresh loopback origin in the
+  desktop Safari app reached "Set a master password" without a stall (WebKit
+  goes straight to IndexedDB through `opfsAhpUnsupportedEngine`, so no 12 s
+  deadline is paid), and a second load of the same origin reached it again
+  with the stored marker reused. That is checks 3 and the reuse half of 4
+  from the matrix; the rest of the #80 matrix was not re-run, and no engine
+  other than WebKit is known to hang today.
 - **Safari older than 15.2, simulated (2026-12-15):** `chooseDataDir` with no
   OPFS root and no sync access handles (the pre-15.2 WebKit shape) starts on
   IndexedDB, reuses an existing `/pglite/galiot` database as `existing`,
