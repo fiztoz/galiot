@@ -1992,6 +1992,19 @@ leave two engines running. Unit-tested with a `create` that never settles
   was not reproduced in a browser; it is covered by the never-settling fake.
 - The Safari matrix above was not re-run after this change, and no engine other
   than WebKit is known to hang today.
+- **Safari older than 15.2, simulated (2026-12-15):** `chooseDataDir` with no
+  OPFS root and no sync access handles (the pre-15.2 WebKit shape) starts on
+  IndexedDB, reuses an existing `/pglite/galiot` database as `existing`,
+  never treats the old name as the new PostgreSQL 19 database, and rethrows
+  an IndexedDB open failure instead of offering an empty database
+  (`src/db/storage.test.ts`). `findLegacyDatabase` already returns
+  `idb://galiot` with no OPFS root (`src/db/legacyMigration.test.ts`). No
+  real Safari 15.0/15.1 runtime was available, so the browser half of #86's
+  second item is still open.
+- **Upstream status (checked 2026-12-15):** the hang is present on PGlite
+  `main` (`b7a6f9ae`, still 0.6.3). PR electric-sql/pglite#1064 fixed the three
+  pool sites and was closed unmerged on 2026-10-13. A draft report lives at
+  `plans/upstream-pglite-report.md` (ignored, not posted).
 
 ---
 

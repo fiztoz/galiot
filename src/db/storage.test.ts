@@ -420,6 +420,53 @@ describe('chooseDataDir where OPFS-AHP is not usable (WebKit)', () => {
   });
 });
 
+describe('chooseDataDir on Safari older than 15.2 (no OPFS, IndexedDB only)', () => {
+  /** Pre-15.2 WebKit: no `navigator.storage.getDirectory` and no sync access handles. */
+  const preOpfsSafari = () => harness({ opfs: false, syncAccessHandles: false });
+
+  test('a fresh location starts on IndexedDB and records the choice in the IndexedDB marker store', async () => {
+    const h = preOpfsSafari();
+    expect(await chooseDataDir('galiot-pg19', h.env)).toMatchObject({
+      backend: 'idb', dataDir: 'idb://galiot-pg19', source: 'fresh',
+    });
+    expect(h.created).toEqual(['idb://galiot-pg19']);
+    expect(JSON.parse(h.idbMarker.text ?? '{}')).toEqual({ version: 1, databases: { 'galiot-pg19': 'idb' } });
+  });
+
+  test('reuses an existing IndexedDB database from an earlier build instead of replacing it', async () => {
+    const h = preOpfsSafari();
+    // v0.6.3 wrote its database here where OPFS was absent (Safari 15.0 and 15.1).
+    h.idbNames.add(idbDatabaseName('galiot'));
+    expect(await chooseDataDir('galiot', h.env)).toMatchObject({
+      backend: 'idb', dataDir: 'idb://galiot', source: 'existing',
+    });
+    expect(h.created).toEqual(['idb://galiot']);
+    expect(JSON.parse(h.idbMarker.text ?? '{}')).toEqual({ version: 1, databases: { galiot: 'idb' } });
+  });
+
+  test('the old database name does not count as the new database', async () => {
+    const h = preOpfsSafari();
+    h.idbNames.add(idbDatabaseName('galiot'));
+    // The new PostgreSQL 19 location is fresh, so `galiot` can be migrated into it.
+    expect(await chooseDataDir('galiot-pg19', h.env)).toMatchObject({
+      backend: 'idb', dataDir: 'idb://galiot-pg19', source: 'fresh',
+    });
+    expect(await existingDatabase('galiot', h.env)).toBe('idb');
+  });
+
+  test('an existing IndexedDB database that fails to open is rethrown, never treated as fresh', async () => {
+    const h = harness({
+      opfs: false,
+      syncAccessHandles: false,
+      create: async () => { throw new Error('IndexedDB is unavailable'); },
+    });
+    h.idbNames.add(idbDatabaseName('galiot'));
+    await expect(chooseDataDir('galiot', h.env)).rejects.toThrow('IndexedDB is unavailable');
+    expect(h.created).toEqual(['idb://galiot']);
+    expect(h.idbMarker.text).toBeNull();
+  });
+});
+
 describe('chooseDataDir with an unfinished OPFS directory where OPFS-AHP works', () => {
   test('tries OPFS-AHP again in that directory as a fresh location', async () => {
     const h = harness({
