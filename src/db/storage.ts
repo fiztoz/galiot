@@ -13,6 +13,14 @@
  * swapped for a new, empty IndexedDB one. If it cannot be opened, the error is
  * rethrown so the "close your other tabs" screen appears.
  *
+ * A fresh-location OPFS-AHP attempt is bounded by `OPFS_AHP_ATTEMPT_DEADLINE_MS`.
+ * The engine whose handle pool runs dry leaves `PGlite.create` pending instead
+ * of rejecting, so the guard is a deadline and not a `catch`. A hang is raised
+ * as `OpfsAhpHangError` and is never worked around in place: the abandoned
+ * attempt may still be writing, so the worker records IndexedDB and closes
+ * itself (`src/workers/pglite.worker.ts`), which frees its handles. The first
+ * hang also switches every later fresh location in that tab to IndexedDB.
+ *
  * Every helper takes its browser dependencies as parameters, so the tests can
  * pass fakes. `browserStorageEnv` builds the real ones inside the worker.
  */
@@ -24,6 +32,12 @@ export type ExistingDatabase = StorageBackend | 'both' | null;
 export const STORAGE_MARKER_FILE = 'galiot-storage.json';
 /** Key of the marker in the small IndexedDB store, used when OPFS is absent. */
 export const STORAGE_MARKER_KEY = 'galiot-storage';
+/**
+ * Key of the recovery note in the same small IndexedDB store. It is written
+ * after an OPFS-AHP attempt hung, when the OPFS marker file may be out of
+ * reach because the abandoned attempt still holds the handles.
+ */
+export const STORAGE_RECOVERY_KEY = 'galiot-storage-recovery';
 /** Galiot's own small IndexedDB database for the marker. Not a PGlite database. */
 export const STORAGE_MARKER_IDB_NAME = 'galiot-storage';
 const STORAGE_MARKER_IDB_STORE = 'marker';
@@ -32,6 +46,51 @@ const STORAGE_MARKER_IDB_STORE = 'marker';
 const PGLITE_STATE_FILE = 'state.txt';
 /** initdb writes this file into PGDATA; the AHP state file then records its name. */
 const COMPLETED_DATABASE_FILE = 'PG_VERSION';
+
+/**
+ * How long a fresh-location OPFS-AHP attempt may stay unsettled before it is
+ * treated as hung. initdb normally finishes well inside this; the deadline
+ * only exists for the engines where `PGlite.create` never settles at all.
+ */
+export const OPFS_AHP_ATTEMPT_DEADLINE_MS = 12_000;
+
+/**
+ * Engines where an OPFS-AHP attempt has already hung in this tab. A hang is a
+ * property of the engine, not of one database name, so no later fresh location
+ * pays the deadline again.
+ */
+let opfsAhpHungHere = false;
+
+/** Test hook: forget that an OPFS-AHP attempt hung in this tab. */
+export function resetOpfsAhpHang(): void {
+  opfsAhpHungHere = false;
+}
+
+/** Raised for a fresh-location OPFS-AHP attempt that never settles. */
+export class OpfsAhpHangError extends Error {
+  constructor(ms: number) {
+    super(`PGlite.create did not settle within ${ms / 1000} seconds: this engine cannot open an OPFS-AHP database.`);
+    this.name = 'OpfsAhpHangError';
+  }
+}
+
+/**
+ * Rejects with `OpfsAhpHangError` when `attempt` has not settled within `ms`.
+ * The attempt itself cannot be cancelled, so it is abandoned: its handles stay
+ * held and the caller must not use the database it may still create. `ms <= 0`
+ * or `ms === Infinity` keeps the bare attempt, for a caller that wants no
+ * deadline at all.
+ */
+function withDeadline<DB>(attempt: Promise<DB>, ms: number): Promise<DB> {
+  if (!(ms > 0) || ms === Infinity) return attempt;
+  return new Promise<DB>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new OpfsAhpHangError(ms)), ms);
+    attempt.then(
+      (value) => { clearTimeout(timer); resolve(value); },
+      (err) => { clearTimeout(timer); reject(err); },
+    );
+  });
+}
 
 /** The IndexedDB database name PGlite's IDB backend uses for `idb://<name>`. */
 export function idbDatabaseName(name: string): string {
@@ -66,6 +125,10 @@ export interface OpfsDirectoryLike {
 export interface MarkerStore {
   read(): Promise<string | null>;
   write(text: string): Promise<void>;
+  /** Reads one key, for the recovery note. Optional so the tests can omit it. */
+  readKey?(key: string): Promise<string | null>;
+  /** Writes one key, for the recovery note. Optional so the tests can omit it. */
+  writeKey?(key: string, text: string): Promise<void>;
 }
 
 /** Browser dependencies, passed in so tests can replace each one. */
@@ -83,6 +146,12 @@ export interface StorageEnv<DB> {
   syncAccessHandles: boolean;
   /** Opens a database, normally `PGlite.create(dataDir, options)`. */
   create(dataDir: string): Promise<DB>;
+  /**
+   * How long the fresh-location OPFS-AHP attempt may stay unsettled before it
+   * counts as hung. Defaults to `OPFS_AHP_ATTEMPT_DEADLINE_MS` and may be
+   * Infinity, in which case the attempt is awaited with no deadline.
+   */
+  opfsAttemptDeadlineMs?: number;
   log?(message: string): void;
 }
 
@@ -213,6 +282,60 @@ function serializeMarker(map: MarkerMap): string {
   return JSON.stringify({ version: 1, databases: map });
 }
 
+/** The recovery note the worker leaves after an OPFS-AHP attempt hung. */
+export interface StorageRecovery {
+  /** The backend to use for fresh locations in every later load. */
+  backend: StorageBackend;
+  reason: 'opfs-ahp-hang';
+}
+
+/**
+ * Reads the recovery note left after a hung OPFS-AHP attempt, or null. Only
+ * the small IndexedDB store is consulted: the point of the note is to work
+ * when OPFS writing cannot be reached.
+ */
+export async function readStorageRecovery(env: StorageEnv<unknown>): Promise<StorageRecovery | null> {
+  if (!env.idbMarker) return null;
+  let text: string | null;
+  try {
+    text = await env.idbMarker.readKey?.(STORAGE_RECOVERY_KEY) ?? null;
+  } catch (err) {
+    env.log?.(`Could not read the storage recovery note: ${describeError(err)}`);
+    return null;
+  }
+  if (!text) return null;
+  try {
+    const parsed = JSON.parse(text) as { backend?: unknown };
+    return parsed.backend === 'idb' || parsed.backend === 'opfs'
+      ? { backend: parsed.backend, reason: 'opfs-ahp-hang' }
+      : null;
+  } catch {
+    env.log?.('Ignoring an unreadable storage recovery note.');
+    return null;
+  }
+}
+
+/**
+ * Records that OPFS-AHP hangs here: the marker first (so the next load opens
+ * IndexedDB directly), then the IndexedDB recovery note as a backup for when
+ * the marker cannot be written. Both failures are logged, never thrown: the
+ * worker closes either way.
+ */
+export async function recordStorageRecovery(name: string, env: StorageEnv<unknown>): Promise<void> {
+  const note: StorageRecovery = { backend: 'idb', reason: 'opfs-ahp-hang' };
+  try {
+    await recordStorageBackend(name, 'idb', env);
+  } catch (err) {
+    env.log?.(`Could not record the storage choice after a hang: ${describeError(err)}`);
+  }
+  if (!env.idbMarker) return;
+  try {
+    await env.idbMarker.writeKey?.(STORAGE_RECOVERY_KEY, JSON.stringify(note));
+  } catch (err) {
+    env.log?.(`Could not write the storage recovery note: ${describeError(err)}`);
+  }
+}
+
 async function readMarkerText(root: OpfsDirectoryLike | null, env: StorageEnv<unknown>): Promise<string | null> {
   if (root) {
     const file = await getFile(root, STORAGE_MARKER_FILE);
@@ -272,6 +395,28 @@ async function recordChoice(
 }
 
 /**
+ * Records `backend` as the choice for `name`, so the next load opens it
+ * directly. Used when a backend had to be given up before a database could be
+ * opened there (a hung OPFS-AHP attempt). A marker that cannot be written is
+ * logged, not thrown: detection still finds the database on the next load.
+ */
+export async function recordStorageBackend(
+  name: string,
+  backend: StorageBackend,
+  env: StorageEnv<unknown>,
+): Promise<void> {
+  const log = env.log ?? (() => {});
+  const root = await env.getOpfsRoot();
+  let marker: MarkerMap = {};
+  try {
+    marker = parseMarker(await readMarkerText(root, env), log);
+  } catch (err) {
+    log(`Could not read the storage marker: ${describeError(err)}`);
+  }
+  await recordChoice(root, env, marker, name, backend);
+}
+
+/**
  * Picks the backend for database `name`, opens it there and returns it.
  *
  * 1. A marker for `name` wins.
@@ -281,11 +426,17 @@ async function recordChoice(
  *    alone it means a fresh location, next to IndexedDB it means IndexedDB. A
  *    state file that cannot be read still counts as a database.
  * 3. Otherwise, for a fresh location, OPFS-AHP is tried when the OPFS root
- *    exists and OPFS-AHP is usable (`syncAccessHandles`). If that fails, the
- *    directory the attempt created is removed (only when its state file shows
- *    no finished database) and IndexedDB is used. An attempt that did finish
- *    initdb is rethrown instead.
+ *    exists and OPFS-AHP is usable (`syncAccessHandles`). If the attempt
+ *    rejects, the directory it created is removed (only when its state file
+ *    shows no finished database) and IndexedDB is used; an attempt that did
+ *    finish initdb is rethrown instead. If the attempt does not settle at all
+ *    within `OPFS_AHP_ATTEMPT_DEADLINE_MS`, `OpfsAhpHangError` is thrown and
+ *    the caller decides, because the abandoned attempt may still be writing.
  * 4. The choice is recorded in the marker.
+ *
+ * The deadline applies to step 3 only. An existing database (step 2) and a
+ * recorded choice (step 1) are awaited with no deadline: those are known to
+ * have opened before, and a user waiting on a large open is not a hang.
  *
  * An existing OPFS database that fails to open is rethrown, never replaced by
  * IndexedDB.
@@ -327,12 +478,26 @@ export async function chooseDataDir<DB>(name: string, env: StorageEnv<DB>): Prom
 
   let backend: StorageBackend = 'idb';
   let db: DB | undefined;
-  if (root && env.syncAccessHandles) {
+  if (root && env.syncAccessHandles && !opfsAhpHungHere) {
     const existedBefore = (await getDirectory(root, name)) !== null;
     try {
-      db = await env.create(dataDirFor('opfs', name));
+      db = await withDeadline(
+        env.create(dataDirFor('opfs', name)),
+        env.opfsAttemptDeadlineMs ?? OPFS_AHP_ATTEMPT_DEADLINE_MS,
+      );
       backend = 'opfs';
     } catch (err) {
+      // A hang is not a rejection: the attempt is abandoned, so nothing may be
+      // cleaned up or worked around on top of it. PGlite may still be running
+      // initdb on that directory and holding its sync access handles, and two
+      // instances in one worker is exactly what the choice avoids.
+      if (err instanceof OpfsAhpHangError) {
+        // A hang is the engine's, not this name's: no later fresh location in
+        // this tab should wait for it again.
+        opfsAhpHungHere = true;
+        log(`OPFS-AHP did not settle for "${name}" (${describeError(err)}); this engine cannot open an OPFS-AHP database.`);
+        throw err;
+      }
       // The location held no PGlite files before this attempt, so whatever is
       // there now came from it and holds no user data. Still, a finished
       // database is never deleted or bypassed: the error surfaces instead.
@@ -352,9 +517,11 @@ export async function chooseDataDir<DB>(name: string, env: StorageEnv<DB>): Prom
       log(`OPFS-AHP could not open "${name}" (${describeError(err)}); using IndexedDB.`);
     }
   } else {
-    log(root
-      ? `OPFS-AHP is not usable in this browser; using IndexedDB for "${name}".`
-      : `OPFS is unavailable; using IndexedDB for "${name}".`);
+    log(!root
+      ? `OPFS is unavailable; using IndexedDB for "${name}".`
+      : opfsAhpHungHere
+        ? `OPFS-AHP hung earlier in this tab; using IndexedDB for "${name}".`
+        : `OPFS-AHP is not usable in this browser; using IndexedDB for "${name}".`);
   }
 
   db ??= await env.create(dataDirFor('idb', name));
@@ -372,40 +539,48 @@ export function indexedDbMarkerStore(factory: IDBFactory): MarkerStore {
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error ?? new Error('Could not open the storage marker store.'));
   });
+  const readKey = async (key: string) => {
+    const db = await open();
+    try {
+      return await new Promise<string | null>((resolve, reject) => {
+        const request = db.transaction(STORAGE_MARKER_IDB_STORE, 'readonly')
+          .objectStore(STORAGE_MARKER_IDB_STORE)
+          .get(key);
+        request.onsuccess = () => resolve(typeof request.result === 'string' ? request.result : null);
+        request.onerror = () => reject(request.error ?? new Error('Could not read the storage marker.'));
+      });
+    } finally {
+      db.close();
+    }
+  };
+  const writeKey = async (key: string, text: string) => {
+    const db = await open();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(STORAGE_MARKER_IDB_STORE, 'readwrite');
+        tx.objectStore(STORAGE_MARKER_IDB_STORE).put(text, key);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error ?? new Error('Could not write the storage marker.'));
+        tx.onabort = () => reject(tx.error ?? new Error('Writing the storage marker was aborted.'));
+      });
+    } finally {
+      db.close();
+    }
+  };
   return {
-    async read() {
-      const db = await open();
-      try {
-        return await new Promise<string | null>((resolve, reject) => {
-          const request = db.transaction(STORAGE_MARKER_IDB_STORE, 'readonly')
-            .objectStore(STORAGE_MARKER_IDB_STORE)
-            .get(STORAGE_MARKER_KEY);
-          request.onsuccess = () => resolve(typeof request.result === 'string' ? request.result : null);
-          request.onerror = () => reject(request.error ?? new Error('Could not read the storage marker.'));
-        });
-      } finally {
-        db.close();
-      }
-    },
-    async write(text) {
-      const db = await open();
-      try {
-        await new Promise<void>((resolve, reject) => {
-          const tx = db.transaction(STORAGE_MARKER_IDB_STORE, 'readwrite');
-          tx.objectStore(STORAGE_MARKER_IDB_STORE).put(text, STORAGE_MARKER_KEY);
-          tx.oncomplete = () => resolve();
-          tx.onerror = () => reject(tx.error ?? new Error('Could not write the storage marker.'));
-          tx.onabort = () => reject(tx.error ?? new Error('Writing the storage marker was aborted.'));
-        });
-      } finally {
-        db.close();
-      }
-    },
+    read: () => readKey(STORAGE_MARKER_KEY),
+    write: (text) => writeKey(STORAGE_MARKER_KEY, text),
+    readKey,
+    writeKey,
   };
 }
 
 /**
- * Whether `userAgent` is the WebKit engine, where OPFS-AHP cannot work. Safari
+ * Whether `userAgent` is the WebKit engine, where OPFS-AHP cannot work. This is
+ * the cheap half of the guard: it keeps every WebKit engine from paying the
+ * `OPFS_AHP_ATTEMPT_DEADLINE_MS` wait that the deadline alone would add. The
+ * deadline covers the engines this sniff cannot know about (a future WebKit
+ * build, a Chromium build with a lower handle cap, an unidentified fork). Safari
  * caps sync access handles at 252 (docs/STACK_DECISION.md §11 item 5, citing
  * PGlite's Filesystems docs) and PGlite's opfs-ahp opens a pool of 1000. It does
  * not reject there: each refused handle leaves a pool promise pending, so
@@ -435,6 +610,7 @@ export function browserStorageEnv<DB>(create: (dataDir: string) => Promise<DB>):
     syncAccessHandles: typeof FileSystemFileHandle !== 'undefined' &&
       typeof (FileSystemFileHandle.prototype as { createSyncAccessHandle?: unknown }).createSyncAccessHandle === 'function' &&
       !(typeof navigator !== 'undefined' && opfsAhpUnsupportedEngine(navigator.userAgent)),
+    opfsAttemptDeadlineMs: OPFS_AHP_ATTEMPT_DEADLINE_MS,
     create,
     log: (message) => console.warn(`[galiot storage] ${message}`),
   };
