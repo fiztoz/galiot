@@ -1890,7 +1890,10 @@ in order:
    `FileSystemFileHandle.prototype.createSyncAccessHandle` exists. If
    `PGlite.create` rejects, only the directory that attempt created is
    removed, and only when its state file records no finished initdb.
-   IndexedDB is then used.
+   IndexedDB is then used. If the attempt instead does not settle within
+   `OPFS_AHP_ATTEMPT_DEADLINE_MS` (12 s), `OpfsAhpHangError` is thrown: a
+   hang is not a rejection, and nothing is opened over an abandoned attempt
+   that may still be writing.
 4. The choice is recorded in the marker.
 
 An existing OPFS database that fails to open is rethrown, never replaced by
@@ -1898,6 +1901,35 @@ an empty IndexedDB one. Chromium with existing data keeps OPFS. Safari, whose
 252 sync-access-handle cap rules out OPFS-AHP (§11 item 5,
 https://pglite.dev/docs/filesystems), falls back to IndexedDB on its first
 load.
+
+**Two Safari guards, deliberately overlapping.** The user-agent check
+(`opfsAhpUnsupportedEngine`, true for `AppleWebKit` without `Chrome/`,
+`Chromium/` or `Edg/`, so every iOS browser too) keeps WebKit from paying for
+the hang at all: those engines go straight to IndexedDB. The 12 s deadline
+covers what the check cannot know about — a future WebKit build, a Chromium
+build under a lower handle cap, an unidentified fork. It cannot be a `catch`,
+because the failing `PGlite.create` never rejects, and it cannot be a preflight
+handle-count probe without a write, so time is the only signal.
+
+A hang is a property of the engine, not of one database name:
+
+- The deadline covers the fresh-location attempt (step 3) only. A recorded
+  choice (step 1) and an existing database (step 2) are awaited without it:
+  they opened before, and a slow open is not a hang.
+- The first hang switches every later fresh location in that tab to IndexedDB
+  without a second wait.
+- The worker records `idb` in the marker, then closes itself. A hanging attempt
+  is abandoned, not cancelled, so PGlite keeps running initdb on that directory
+  and keeps its sync access handles: opening an IndexedDB database in the same
+  worker would put two PGlite instances in one process. `self.close()` frees
+  the handles, the tab's existing 30 s startup deadline reports "The database
+  worker did not become ready", and the next load opens IndexedDB directly.
+- Writing the marker needs an OPFS handle of its own, which the abandoned
+  attempt may be holding. So the recovery is written twice: the marker, whose
+  failure is logged, and a `galiot-storage-recovery` key in the small IndexedDB
+  store, which needs no OPFS handle. Every load reads that note first, and a
+  `backend: idb` note turns OPFS-AHP off before `chooseDataDir` runs. Without
+  it, a lost marker write would repeat the 12 s hang on every reload.
 
 **Retention and follow-up.** The old database is kept for one release as a
 rollback. `deleteLegacyStorage()` exists but runs only when
@@ -1944,7 +1976,43 @@ origin, against v0.6.3 data created by the v0.6.3 build.
     - A fresh origin starts on IndexedDB, and a reload shows Unlock.
     - An origin holding a half-created v0.6.3 `galiot` directory starts with no upgrade screen and no stall.
     - An origin holding a half-created `galiot-pg19` directory from the failed candidate also starts, and both reload to Unlock.
-- **Not covered:** Safari with v0.6.3 data in IndexedDB. v0.6.3 picked OPFS wherever `navigator.storage.getDirectory` existed, so only a Safari older than 15.2 could hold such data, and none was available to test.
+- **Not covered:** Safari with v0.6.3 data in IndexedDB. v0.6.3 picked OPFS wherever `navigator.storage.getDirectory` existed, so only a Safari older than 15.2 could hold such data, and none was available to test (issue #86).
+
+**Engine-agnostic guard (issue #86).** The user-agent check alone was a list of
+engines known to fail. A fresh-location OPFS-AHP attempt now also has a 12 s
+deadline (`OPFS_AHP_ATTEMPT_DEADLINE_MS`, overridable per `StorageEnv`), the
+first hang switches the whole tab to IndexedDB, and the worker records `idb` in
+the marker and closes itself so a permanently pending `PGlite.create` cannot
+leave two engines running. Unit-tested with a `create` that never settles
+(`src/db/storage.test.ts`).
+
+- **Chromium, fresh loopback origin, 2026-12-12:** the vault screen is reached
+  without the 12 s wait, and a reload reaches it again (the stored backend is
+  reused, so no OPFS attempt and no deadline on reload). The hang path itself
+  was not reproduced in a browser; it is covered by the never-settling fake.
+- **Safari 27.2 (macOS 27.2.1), 2026-12-15:** a fresh loopback origin in the
+  desktop Safari app reached "Set a master password" without a stall (WebKit
+  goes straight to IndexedDB through `opfsAhpUnsupportedEngine`, so no 12 s
+  deadline is paid), and a second load of the same origin reached it again
+  with the stored marker reused. That is checks 3 and the reuse half of 4
+  from the matrix; the rest of the #80 matrix was not re-run, and no engine
+  other than WebKit is known to hang today.
+- **Safari older than 15.2, simulated (2026-12-15):** `chooseDataDir` with no
+  OPFS root and no sync access handles (the pre-15.2 WebKit shape) starts on
+  IndexedDB, reuses an existing `/pglite/galiot` database as `existing`,
+  never treats the old name as the new PostgreSQL 19 database, and rethrows
+  an IndexedDB open failure instead of offering an empty database
+  (`src/db/storage.test.ts`). `findLegacyDatabase` already returns
+  `idb://galiot` with no OPFS root (`src/db/legacyMigration.test.ts`). No
+  real Safari 15.0/15.1 runtime was available, so the browser half of #86's
+  second item is still open.
+- **Upstream status (checked 2026-12-15):** the hang is present on PGlite
+  `main` (`b7a6f9ae`, still 0.6.3). PR electric-sql/pglite#1064 fixed the three
+  pool sites and was closed unmerged on 2026-10-13. Filed on 2026-12-15:
+  electric-sql/pglite#1301 (the hang) and electric-sql/pglite#1303 (a revival
+  of #1064 on current `main`, with stub-based regression tests). Galiot keeps
+  both Safari guards until an upstream release carries the fix and is
+  re-tested in Safari.
 
 ---
 

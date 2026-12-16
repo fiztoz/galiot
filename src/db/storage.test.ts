@@ -1,6 +1,8 @@
-import { describe, expect, test } from 'bun:test';
+import { beforeEach, describe, expect, test } from 'bun:test';
 import {
-  chooseDataDir, existingDatabase, idbDatabaseName, opfsAhpUnsupportedEngine, STORAGE_MARKER_FILE,
+  chooseDataDir, existingDatabase, idbDatabaseName, OPFS_AHP_ATTEMPT_DEADLINE_MS, OpfsAhpHangError,
+  opfsAhpUnsupportedEngine, readStorageRecovery, recordStorageBackend, recordStorageRecovery,
+  resetOpfsAhpHang, STORAGE_MARKER_FILE, STORAGE_RECOVERY_KEY,
   type MarkerStore, type OpfsDirectoryLike, type OpfsFileLike, type StorageEnv,
 } from './storage';
 
@@ -79,12 +81,15 @@ interface Harness {
   created: string[];
   logs: string[];
   idbMarker: { text: string | null };
+  /** The recovery note, kept in its own key like the real marker store. */
+  idbRecovery: { text: string | null };
 }
 
 function harness(options: {
   opfs?: boolean;
   syncAccessHandles?: boolean;
   databasesApi?: boolean;
+  opfsAttemptDeadlineMs?: number;
   create?: (dataDir: string, h: Harness) => Promise<FakeDb>;
 } = {}): Harness {
   const root = new FakeDirectory();
@@ -92,12 +97,18 @@ function harness(options: {
   const created: string[] = [];
   const logs: string[] = [];
   const idbMarker = { text: null as string | null };
+  const idbRecovery = { text: null as string | null };
   const markerStore: MarkerStore = {
     read: async () => idbMarker.text,
     write: async (text) => { idbMarker.text = text; },
+    readKey: async (key) => (key === STORAGE_RECOVERY_KEY ? idbRecovery.text : idbMarker.text),
+    writeKey: async (key, text) => {
+      if (key === STORAGE_RECOVERY_KEY) idbRecovery.text = text;
+      else idbMarker.text = text;
+    },
   };
   const h: Harness = {
-    root, idbNames, created, logs, idbMarker,
+    root, idbNames, created, logs, idbMarker, idbRecovery,
     env: {
       getOpfsRoot: async () => (options.opfs === false ? null : root),
       listIdbDatabases: options.databasesApi === false
@@ -105,6 +116,7 @@ function harness(options: {
         : async () => [...idbNames].map((name) => ({ name, version: 21 })),
       idbMarker: markerStore,
       syncAccessHandles: options.syncAccessHandles ?? true,
+      opfsAttemptDeadlineMs: options.opfsAttemptDeadlineMs ?? OPFS_AHP_ATTEMPT_DEADLINE_MS,
       create: async (dataDir) => {
         created.push(dataDir);
         if (options.create) return options.create(dataDir, h);
@@ -408,6 +420,53 @@ describe('chooseDataDir where OPFS-AHP is not usable (WebKit)', () => {
   });
 });
 
+describe('chooseDataDir on Safari older than 15.2 (no OPFS, IndexedDB only)', () => {
+  /** Pre-15.2 WebKit: no `navigator.storage.getDirectory` and no sync access handles. */
+  const preOpfsSafari = () => harness({ opfs: false, syncAccessHandles: false });
+
+  test('a fresh location starts on IndexedDB and records the choice in the IndexedDB marker store', async () => {
+    const h = preOpfsSafari();
+    expect(await chooseDataDir('galiot-pg19', h.env)).toMatchObject({
+      backend: 'idb', dataDir: 'idb://galiot-pg19', source: 'fresh',
+    });
+    expect(h.created).toEqual(['idb://galiot-pg19']);
+    expect(JSON.parse(h.idbMarker.text ?? '{}')).toEqual({ version: 1, databases: { 'galiot-pg19': 'idb' } });
+  });
+
+  test('reuses an existing IndexedDB database from an earlier build instead of replacing it', async () => {
+    const h = preOpfsSafari();
+    // v0.6.3 wrote its database here where OPFS was absent (Safari 15.0 and 15.1).
+    h.idbNames.add(idbDatabaseName('galiot'));
+    expect(await chooseDataDir('galiot', h.env)).toMatchObject({
+      backend: 'idb', dataDir: 'idb://galiot', source: 'existing',
+    });
+    expect(h.created).toEqual(['idb://galiot']);
+    expect(JSON.parse(h.idbMarker.text ?? '{}')).toEqual({ version: 1, databases: { galiot: 'idb' } });
+  });
+
+  test('the old database name does not count as the new database', async () => {
+    const h = preOpfsSafari();
+    h.idbNames.add(idbDatabaseName('galiot'));
+    // The new PostgreSQL 19 location is fresh, so `galiot` can be migrated into it.
+    expect(await chooseDataDir('galiot-pg19', h.env)).toMatchObject({
+      backend: 'idb', dataDir: 'idb://galiot-pg19', source: 'fresh',
+    });
+    expect(await existingDatabase('galiot', h.env)).toBe('idb');
+  });
+
+  test('an existing IndexedDB database that fails to open is rethrown, never treated as fresh', async () => {
+    const h = harness({
+      opfs: false,
+      syncAccessHandles: false,
+      create: async () => { throw new Error('IndexedDB is unavailable'); },
+    });
+    h.idbNames.add(idbDatabaseName('galiot'));
+    await expect(chooseDataDir('galiot', h.env)).rejects.toThrow('IndexedDB is unavailable');
+    expect(h.created).toEqual(['idb://galiot']);
+    expect(h.idbMarker.text).toBeNull();
+  });
+});
+
 describe('chooseDataDir with an unfinished OPFS directory where OPFS-AHP works', () => {
   test('tries OPFS-AHP again in that directory as a fresh location', async () => {
     const h = harness({
@@ -419,6 +478,173 @@ describe('chooseDataDir with an unfinished OPFS directory where OPFS-AHP works',
     addOpfsDatabase(h.root, 'galiot', false);
     expect(await chooseDataDir('galiot', h.env)).toMatchObject({ backend: 'opfs', dataDir: 'opfs-ahp://galiot', source: 'fresh' });
     expect(h.created).toEqual(['opfs-ahp://galiot']);
+  });
+});
+
+describe('a fresh-location OPFS-AHP attempt that never settles', () => {
+  beforeEach(() => resetOpfsAhpHang());
+
+  /** An engine whose OPFS-AHP attempt stays pending, like Safari's handle pool. */
+  const hanging = () => harness({
+    opfsAttemptDeadlineMs: 5,
+    create: (dataDir) => (dataDir.startsWith('opfs-ahp://')
+      ? new Promise<FakeDb>(() => {})
+      : Promise.resolve(new FakeDb(dataDir))),
+  });
+
+  test('throws OpfsAhpHangError instead of opening IndexedDB on top of it', async () => {
+    const h = hanging();
+    await expect(chooseDataDir('galiot', h.env)).rejects.toBeInstanceOf(OpfsAhpHangError);
+    // Nothing was tried after it and nothing was recorded: the abandoned
+    // attempt may still be writing, so the caller must close the worker first.
+    expect(h.created).toEqual(['opfs-ahp://galiot']);
+    expect(h.logs.some((line) => /did not settle for "galiot"/.test(line))).toBe(true);
+    expect(opfsMarker(h)).toBeNull();
+  });
+
+  test('leaves a directory the attempt may still be writing alone', async () => {
+    const h = harness({
+      opfsAttemptDeadlineMs: 5,
+      create: (dataDir, harnessRef) => {
+        if (!dataDir.startsWith('opfs-ahp://')) return Promise.resolve(new FakeDb(dataDir));
+        addOpfsDatabase(harnessRef.root, 'galiot', false);
+        return new Promise<FakeDb>(() => {});
+      },
+    });
+    await expect(chooseDataDir('galiot', h.env)).rejects.toBeInstanceOf(OpfsAhpHangError);
+    expect(h.root.dirs.has('galiot')).toBe(true);
+  });
+
+  test('makes every later fresh location skip OPFS-AHP in this tab', async () => {
+    const h = hanging();
+    await expect(chooseDataDir('galiot', h.env)).rejects.toBeInstanceOf(OpfsAhpHangError);
+    h.created.length = 0;
+    expect(await chooseDataDir('another', h.env)).toMatchObject({ backend: 'idb', source: 'fresh' });
+    // No second attempt, so no second 12 s wait.
+    expect(h.created).toEqual(['idb://another']);
+    expect(h.logs.some((line) => /OPFS-AHP hung earlier in this tab/.test(line))).toBe(true);
+  });
+
+  test('does not affect an existing or recorded OPFS database', async () => {
+    const h = hanging();
+    await expect(chooseDataDir('galiot', h.env)).rejects.toBeInstanceOf(OpfsAhpHangError);
+
+    // A recorded choice is opened with no deadline.
+    await recordStorageBackend('galiot', 'idb', h.env);
+    expect(await chooseDataDir('galiot', h.env)).toMatchObject({ backend: 'idb', source: 'marker' });
+    expect(h.created).toEqual(['opfs-ahp://galiot', 'idb://galiot']);
+
+    // An existing finished OPFS database is still opened, with no deadline.
+    const existing = harness({ create: async (dataDir) => new FakeDb(dataDir) });
+    addOpfsDatabase(existing.root, 'galiot');
+    expect(await chooseDataDir('galiot', existing.env)).toMatchObject({ backend: 'opfs', source: 'existing' });
+  });
+
+  test('is not reported for a rejected attempt, which still falls back', async () => {
+    const h = harness({
+      opfsAttemptDeadlineMs: 5,
+      create: async (dataDir, harnessRef) => {
+        if (!dataDir.startsWith('opfs-ahp://')) return new FakeDb(dataDir);
+        addOpfsDatabase(harnessRef.root, 'galiot', false);
+        throw new Error('Too many open sync access handles');
+      },
+    });
+    expect(await chooseDataDir('galiot', h.env)).toMatchObject({ backend: 'idb', source: 'fresh' });
+  });
+
+  test('a deadline of Infinity waits out a slow but working OPFS-AHP open', async () => {
+    const h = harness({
+      opfsAttemptDeadlineMs: Infinity,
+      create: async (dataDir, harnessRef) => {
+        if (dataDir.startsWith('opfs-ahp://')) addOpfsDatabase(harnessRef.root, 'galiot');
+        return new FakeDb(dataDir);
+      },
+    });
+    expect(await chooseDataDir('galiot', h.env)).toMatchObject({ backend: 'opfs', source: 'fresh' });
+  });
+});
+
+describe('OpfsAhpHangError', () => {
+  test('names the deadline it reached', () => {
+    expect(new OpfsAhpHangError(12_000).message).toContain('12 seconds');
+    expect(new OpfsAhpHangError(12_000).name).toBe('OpfsAhpHangError');
+  });
+});
+
+describe('recordStorageBackend', () => {
+  beforeEach(() => resetOpfsAhpHang());
+
+  test('records IndexedDB so the next load skips the OPFS attempt', async () => {
+    const h = harness();
+    await recordStorageBackend('galiot', 'idb', h.env);
+    expect(opfsMarker(h)).toEqual({ galiot: 'idb' });
+    h.created.length = 0;
+    expect(await chooseDataDir('galiot', h.env)).toMatchObject({ backend: 'idb', source: 'marker' });
+    expect(h.created).toEqual(['idb://galiot']);
+  });
+
+  test('keeps the choices already recorded for other names', async () => {
+    const h = harness();
+    await recordStorageBackend('one', 'opfs', h.env);
+    h.root.files.get(STORAGE_MARKER_FILE)!.text = '{"version":1,"databases":{"one":"opfs"}}';
+    await recordStorageBackend('two', 'idb', h.env);
+    expect(opfsMarker(h)).toEqual({ one: 'opfs', two: 'idb' });
+  });
+
+  test('logs instead of throwing where no marker can be written', async () => {
+    const logs: string[] = [];
+    const env: StorageEnv<unknown> = {
+      getOpfsRoot: async () => null,
+      listIdbDatabases: null,
+      idbMarker: null,
+      syncAccessHandles: false,
+      create: async () => ({}),
+      log: (message) => logs.push(message),
+    };
+    await recordStorageBackend('galiot', 'idb', env);
+    expect(logs.some((line) => /No place to record the storage marker/.test(line))).toBe(true);
+  });
+});
+
+describe('the recovery note left after a hung OPFS-AHP attempt', () => {
+  test('records IndexedDB in the marker and in the separate recovery key', async () => {
+    const h = harness();
+    await recordStorageRecovery('galiot', h.env);
+    expect(opfsMarker(h)).toEqual({ galiot: 'idb' });
+    expect(JSON.parse(h.idbRecovery.text ?? '{}')).toEqual({ backend: 'idb', reason: 'opfs-ahp-hang' });
+    expect(await readStorageRecovery(h.env)).toEqual({ backend: 'idb', reason: 'opfs-ahp-hang' });
+  });
+
+  test('still lands the recovery key when the OPFS marker cannot be written', async () => {
+    const h = harness();
+    // What a held sync access handle looks like: no writable, no access handle.
+    h.root.getFileHandle = async (name) => {
+      if (name === STORAGE_MARKER_FILE) return new FakeFile();
+      throw new DOMException('Missing', 'NotFoundError');
+    };
+    // What a held sync access handle looks like: neither writer works.
+    const writable = FakeFile.prototype as { createWritable?: unknown };
+    delete writable.createWritable;
+    await recordStorageRecovery('galiot', h.env);
+    expect(await readStorageRecovery(h.env)).toEqual({ backend: 'idb', reason: 'opfs-ahp-hang' });
+    expect(h.logs.some((line) => /Could not record the storage choice/.test(line))).toBe(true);
+  });
+
+  test('is null before any hang, and for an unreadable note', async () => {
+    const h = harness();
+    expect(await readStorageRecovery(h.env)).toBeNull();
+    h.idbRecovery.text = 'not json';
+    expect(await readStorageRecovery(h.env)).toBeNull();
+    h.idbRecovery.text = '{"backend":"opfs"}';
+    expect(await readStorageRecovery(h.env)).toEqual({ backend: 'opfs', reason: 'opfs-ahp-hang' });
+  });
+
+  test('is null where the browser has no small IndexedDB store', async () => {
+    const h = harness({ opfs: false });
+    const env = { ...h.env, idbMarker: null };
+    expect(await readStorageRecovery(env)).toBeNull();
+    await recordStorageRecovery('galiot', env);
+    expect(await readStorageRecovery(env)).toBeNull();
   });
 });
 
