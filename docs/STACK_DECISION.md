@@ -2008,8 +2008,11 @@ leave two engines running. Unit-tested with a `create` that never settles
   second item is still open.
 - **Upstream status (checked 2026-12-15):** the hang is present on PGlite
   `main` (`b7a6f9ae`, still 0.6.3). PR electric-sql/pglite#1064 fixed the three
-  pool sites and was closed unmerged on 2026-10-13. A draft report lives at
-  `plans/upstream-pglite-report.md` (ignored, not posted).
+  pool sites and was closed unmerged on 2026-10-13. Filed on 2026-12-15:
+  electric-sql/pglite#1301 (the hang) and electric-sql/pglite#1303 (a revival
+  of #1064 on current `main`, with stub-based regression tests). Galiot keeps
+  both Safari guards until an upstream release carries the fix and is
+  re-tested in Safari.
 
 ---
 
