@@ -31,6 +31,12 @@ interface ConnectionsViewProps {
   db: AppDB;
 }
 
+/** Shared connection files picked together. Each needs its own keys, so they open one after another. */
+interface ShareQueue {
+  items: { fileName: string; share: ConnectionShare }[];
+  position: number;
+}
+
 function hostOf(endpoint: string): string {
   try {
     return new URL(endpoint).host;
@@ -111,8 +117,8 @@ function ConnectionsHome({ db, rows, unavailable, onOpen, onDismiss }: Connectio
   const [importOpen, setImportOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [sharingId, setSharingId] = useState<string | null>(null);
-  const [draft, setDraft] = useState<ConnectionShare | null>(null);
-  const [importError, setImportError] = useState<string | null>(null);
+  const [shareQueue, setShareQueue] = useState<ShareQueue | null>(null);
+  const [importErrors, setImportErrors] = useState<{ fileName: string; error: string }[]>([]);
   const connectionFileRef = useRef<HTMLInputElement>(null);
   const settingsTrapRef = useFocusTrap<HTMLDivElement>(settingsOpen);
   useEffect(() => {
@@ -127,16 +133,34 @@ function ConnectionsHome({ db, rows, unavailable, onOpen, onDismiss }: Connectio
   const editing = editingId ? rows.find((r) => r.id === editingId) ?? null : null;
   const sharing = sharingId ? rows.find((r) => r.id === sharingId) ?? null : null;
 
-  const handleConnectionFile = useCallback(async (file: File) => {
-    setImportError(null);
-    try {
-      const parsed = parseConnectionShare(await file.text());
-      setDraft(parsed);
+  const queued = shareQueue?.items[shareQueue.position] ?? null;
+
+  const handleConnectionFiles = useCallback(async (files: File[]) => {
+    const items: ShareQueue['items'] = [];
+    const errors: typeof importErrors = [];
+    for (const file of files) {
+      try {
+        items.push({ fileName: file.name, share: parseConnectionShare(await file.text()) });
+      } catch (err) {
+        errors.push({ fileName: file.name, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+    setImportErrors(errors);
+    if (items.length > 0) {
+      setShareQueue({ items, position: 0 });
       setDialogOpen(true);
-    } catch (err) {
-      setImportError(err instanceof Error ? err.message : String(err));
     }
   }, []);
+
+  const closeConnectionDialog = useCallback(() => {
+    if (shareQueue && shareQueue.position + 1 < shareQueue.items.length) {
+      setShareQueue({ ...shareQueue, position: shareQueue.position + 1 });
+      return;
+    }
+    setDialogOpen(false);
+    setEditingId(null);
+    setShareQueue(null);
+  }, [shareQueue]);
 
   const handleDelete = useCallback(
     async (id: string) => {
@@ -182,13 +206,15 @@ function ConnectionsHome({ db, rows, unavailable, onOpen, onDismiss }: Connectio
             <input
               ref={connectionFileRef}
               type="file"
+              multiple
               accept=".json,application/json"
               className="hidden"
-              aria-label={`Choose a ${BRAND.name} connection file`}
+              aria-label={`Choose ${BRAND.name} connection files`}
               onChange={(event) => {
-                const file = event.target.files?.[0];
-                if (file) void handleConnectionFile(file);
+                // Copied before the reset below, which empties the live FileList.
+                const files = Array.from(event.target.files ?? []);
                 event.target.value = '';
+                if (files.length > 0) void handleConnectionFiles(files);
               }}
             />
             {rows.length > 0 && (
@@ -211,10 +237,15 @@ function ConnectionsHome({ db, rows, unavailable, onOpen, onDismiss }: Connectio
           </div>
         )}
 
-        {(deleteError || importError) && (
-          <div className="mb-4 p-3 bg-red-50 dark:bg-red-900/20 text-red-600 dark:text-red-400 text-sm rounded-lg border border-red-100 dark:border-red-900/30">
-            {deleteError ?? importError}
-          </div>
+        {deleteError && <div className={ERROR_CLASS}>{deleteError}</div>}
+        {importErrors.length > 0 && (
+          <ul role="alert" aria-label="Files that were not imported" className={`${ERROR_CLASS} space-y-1`}>
+            {importErrors.map((entry, index) => (
+              <li key={index} className="break-words">
+                <span className="font-medium">{entry.fileName}</span>: {entry.error}
+              </li>
+            ))}
+          </ul>
         )}
 
         <ProxyAccessPanel />
@@ -337,19 +368,18 @@ function ConnectionsHome({ db, rows, unavailable, onOpen, onDismiss }: Connectio
       </div>
 
       {(dialogOpen || editing !== null) && <ConnectionDialog
+        // A new key per queued file gives each one a fresh form, so keys typed for one never carry over.
+        key={queued && shareQueue ? `share-${shareQueue.position}` : 'connection'}
         db={db}
         open
-        onClose={() => {
-          setDialogOpen(false);
-          setEditingId(null);
-          setDraft(null);
-        }}
+        onClose={closeConnectionDialog}
         editing={editing}
-        draft={draft}
-        onSaved={() => {
-          setEditingId(null);
-          setDraft(null);
-        }}
+        draft={queued?.share ?? null}
+        draftNote={queued && shareQueue && shareQueue.items.length > 1
+          ? `File ${shareQueue.position + 1} of ${shareQueue.items.length}: ${queued.fileName}.${
+              shareQueue.position + 1 < shareQueue.items.length ? ' Close this form to skip to the next file.' : ''}`
+          : undefined}
+        onSaved={() => setEditingId(null)}
       />}
 
       {sharing && (
@@ -407,3 +437,5 @@ function ConnectionsHome({ db, rows, unavailable, onOpen, onDismiss }: Connectio
     </div>
   );
 }
+
+const ERROR_CLASS = 'mb-4 p-3 bg-red-50 dark:bg-red-900/20 text-red-600 dark:text-red-400 text-sm rounded-lg border border-red-100 dark:border-red-900/30';

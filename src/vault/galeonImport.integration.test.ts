@@ -5,6 +5,7 @@ import { runMigrations } from '../db/migrations';
 import { insertSealedConnections } from './repository';
 import { VaultManager } from './vault';
 import { buildGaleonPreview, prepareGaleonImport } from './galeonImport';
+import { importGaleonFiles, previewGaleonFiles } from './galeonBatch';
 import { S3Client } from '../s3/client';
 import type { AppDB } from '../db/client';
 
@@ -235,6 +236,44 @@ describe('Galeon import end to end', () => {
 
     const rows = await db.query('SELECT * FROM profiles');
     expect(rows.rows).toHaveLength(0);
+
+    vault.lock();
+    await db.close();
+  });
+
+  test('several files import together, and a failing file leaves none of its rows behind', async () => {
+    const db = await PGlite.create(undefined, { extensions: { pg_trgm } });
+    await runMigrations(db);
+    const appDb = db as unknown as AppDB;
+    const { vault } = await VaultManager.create('fourth passphrase');
+
+    const file = (fileName: string, ...names: string[]) => {
+      const doc = JSON.parse(galeonExport(`127.0.0.1:${port}`)) as { profiles: Record<string, unknown>[] };
+      doc.profiles = names.map((name) => ({ ...doc.profiles[0], name }));
+      return new File([JSON.stringify(doc)], fileName);
+    };
+
+    const previews = await previewGaleonFiles(
+      [file('a.json', 'A1', 'A2'), new File(['{'], 'broken.json'), file('clash.json', 'C1', 'C2'), file('b.json', 'B1')],
+      async (f) => buildGaleonPreview(await f.text()),
+    );
+    const results = await importGaleonFiles(previews, {
+      prepare: async (f, hash) => {
+        // Both rows of clash.json get one id, so its second insert hits the primary key.
+        const newId = f.name === 'clash.json' ? () => 'same-id' : undefined;
+        return prepareGaleonImport(await f.text(), hash, (credentials) => vault.encryptCredentials(credentials), newId);
+      },
+      insert: (prepared) => insertSealedConnections(appDb, prepared.rows),
+    });
+
+    expect(results.map((entry) => [entry.fileName, entry.status])).toEqual([
+      ['a.json', 'done'],
+      ['broken.json', 'failed'],
+      ['clash.json', 'failed'],
+      ['b.json', 'done'],
+    ]);
+    const rows = await db.query<{ name: string }>('SELECT name FROM profiles ORDER BY name');
+    expect(rows.rows.map((row) => row.name)).toEqual(['A1', 'A2', 'B1']);
 
     vault.lock();
     await db.close();

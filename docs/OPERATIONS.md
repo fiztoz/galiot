@@ -459,13 +459,15 @@ Three different tools, three different trust levels:
   region and addressing. The sender may opt in to including screened routing
   headers after checking their values. The recipient imports it
   (**Import connection → Shared connection file**) and types their own credentials. A file that contains
-  credential fields is refused on import.
+  credential fields is refused on import. Several files can be selected
+  together: a form opens for each one in turn, and closing a form skips that file.
 - **Vault backup / restore** encrypts and authenticates connection settings and
   sealed credentials. Restoring requires the backup's master password. When
   restoring a version 1 backup, review each connection destination before
   confirming. That format stored settings outside the authenticated ciphertext.
-- **Import connection → Galeon export**: reads a Galeon profile export with credentials and
-  seals them into this vault.
+- **Import connection → Galeon export**: reads one or more Galeon profile exports with
+  credentials and seals them into this vault. Each file is imported on its own, and the
+  result names any file that failed and why.
 
 There is deliberately no "share connection with keys" button: handing someone
 a working key is a credential decision, not a convenience feature, and the

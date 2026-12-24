@@ -14,10 +14,12 @@ import { useFocusTrap } from '../lib/useFocusTrap';
 import { vaultService } from '../vault/vaultService';
 import { insertSealedConnections } from '../vault/repository';
 import {
-  MAX_IMPORT_FILE_BYTES,
-  type GaleonImportPreview,
-  type GaleonSkippedEntry,
-} from '../vault/galeonImport';
+  importGaleonFiles,
+  previewGaleonFiles,
+  type GaleonFilePreview,
+  type GaleonFileResult,
+} from '../vault/galeonBatch';
+import type { GaleonImportPreview, GaleonSkippedEntry } from '../vault/galeonImport';
 
 interface GaleonImportDialogProps {
   db: AppDB;
@@ -29,35 +31,34 @@ interface GaleonImportDialogProps {
 
 type Phase = 'choose' | 'preview' | 'done';
 
+const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ? '' : 's'}`;
+
 /**
- * Imports a Galeon profile export (`galeon.profiles`).
+ * Imports one or more Galeon profile exports (`galeon.profiles`).
  *
- * The file is handed to the vault worker, which parses it and encrypts the
- * credentials; the main thread only ever sees the redacted preview and the
- * sealed rows. The worker reads the File handle per call rather
- * than kept in React state, so plaintext keys are not parked in component
- * state (where devtools would happily show them).
+ * Each file is handed to the vault worker, which parses it and encrypts the
+ * credentials; the main thread only ever sees the redacted previews and the
+ * sealed rows. State holds File handles, never file text: the worker reads the
+ * handle per call, so plaintext keys are not parked in component state (where
+ * devtools would happily show them).
+ *
+ * Files succeed or fail one by one. A file that cannot be read or saved is
+ * listed with its reason, and the others are still imported.
  */
 export function GaleonImportDialog({ db, open, onClose, onImported }: GaleonImportDialogProps) {
   const [phase, setPhase] = useState<Phase>('choose');
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [preview, setPreview] = useState<GaleonImportPreview | null>(null);
+  const [previews, setPreviews] = useState<GaleonFilePreview[]>([]);
+  const [results, setResults] = useState<GaleonFileResult[]>([]);
   const trapRef = useFocusTrap<HTMLDivElement>(open);
-  const [importedCount, setImportedCount] = useState(0);
-  const [importedSkipped, setImportedSkipped] = useState<GaleonSkippedEntry[]>([]);
-  const fileRef = useRef<File | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (open) {
       setPhase('choose');
       setBusy(false);
-      setError(null);
-      setPreview(null);
-      setImportedCount(0);
-      setImportedSkipped([]);
-      fileRef.current = null;
+      setPreviews([]);
+      setResults([]);
     }
   }, [open]);
 
@@ -70,62 +71,56 @@ export function GaleonImportDialog({ db, open, onClose, onImported }: GaleonImpo
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [busy, onClose, open]);
 
-  const loadPreview = useCallback(
-    async (file: File) => {
-      setBusy(true);
-      setError(null);
-      try {
-        if (file.size > MAX_IMPORT_FILE_BYTES) throw new Error('The Galeon import limit is 5 MB.');
-        const result = await vaultService.call('galeon.preview', { file });
-        setPreview(result);
-        setPhase('preview');
-      } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
-      } finally {
-        setBusy(false);
-      }
-    },
-    [],
-  );
-
-  const handleFile = useCallback(
-    (event: React.ChangeEvent<HTMLInputElement>) => {
-      const file = event.target.files?.[0];
-      event.target.value = '';
-      if (!file) return;
-      fileRef.current = file;
-      void loadPreview(file);
-    },
-    [loadPreview],
-  );
-
-  const handleImport = useCallback(async () => {
-    const file = fileRef.current;
-    if (!file || !preview) return;
+  const loadPreviews = useCallback(async (files: File[]) => {
     setBusy(true);
-    setError(null);
     try {
-      const prepared = await vaultService.call('galeon.prepare', {
-        file,
-        expectedHash: preview.contentHash,
-      });
-      const count = await insertSealedConnections(db, prepared.rows, prepared.generation);
-      setImportedCount(count);
-      setImportedSkipped(prepared.skipped);
-      setPhase('done');
-      onImported?.(count);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      const next = await previewGaleonFiles(files, (file) => vaultService.call('galeon.preview', { file }));
+      setPreviews(next);
+      setPhase(next.some((entry) => entry.status === 'ready') ? 'preview' : 'choose');
     } finally {
       setBusy(false);
     }
-  }, [db, onImported, preview]);
+  }, []);
+
+  const handleFiles = useCallback(
+    (event: React.ChangeEvent<HTMLInputElement>) => {
+      // Copied before the reset below, which empties the live FileList.
+      const files = Array.from(event.target.files ?? []);
+      event.target.value = '';
+      if (files.length > 0) void loadPreviews(files);
+    },
+    [loadPreviews],
+  );
+
+  const handleImport = useCallback(async () => {
+    setBusy(true);
+    try {
+      const next = await importGaleonFiles(previews, {
+        prepare: (file, expectedHash) => vaultService.call('galeon.prepare', { file, expectedHash }),
+        insert: (prepared) => insertSealedConnections(db, prepared.rows, prepared.generation),
+      });
+      setResults(next);
+      setPhase('done');
+      const count = countImported(next);
+      if (count > 0) onImported?.(count);
+    } finally {
+      setBusy(false);
+    }
+  }, [db, onImported, previews]);
 
   if (!open) return null;
 
-  const notes = preview?.importable.flatMap((entry) =>
-    entry.notes.map((note) => `${entry.name}: ${note}`),
-  ) ?? [];
+  const ready = previews.flatMap((entry) => (entry.status === 'ready' ? [entry] : []));
+  const unreadable = previews.flatMap((entry) => (entry.status === 'failed' ? [entry] : []));
+  const importable = ready.reduce((sum, { preview }) => sum + preview.importable.length, 0);
+  const total = ready.reduce((sum, { preview }) => sum + preview.total, 0);
+  const noteCount = ready.reduce(
+    (sum, { preview }) => sum + preview.importable.reduce((notes, entry) => notes + entry.notes.length, 0),
+    0,
+  );
+  const importedCount = countImported(results);
+  const importedFiles = results.filter((entry) => entry.status === 'done' && entry.imported > 0).length;
+  const anyFailed = results.some((entry) => entry.status === 'failed');
 
   return (
     <div
@@ -147,7 +142,7 @@ export function GaleonImportDialog({ db, open, onClose, onImported }: GaleonImpo
               Import from Galeon
             </h2>
             <p className="text-sm text-zinc-500 dark:text-zinc-400 mt-0.5">
-              Reads a Galeon profile export and brings its S3 connections across.
+              Reads one or more Galeon profile exports and brings their S3 connections across.
             </p>
           </div>
           <button
@@ -181,92 +176,41 @@ export function GaleonImportDialog({ db, open, onClose, onImported }: GaleonImpo
                   <FileJson size={20} className="text-zinc-500" />
                 )}
                 <span className="text-sm font-medium text-zinc-700 dark:text-zinc-300">
-                  {busy ? 'Reading the file…' : 'Choose a Galeon export (.json)'}
+                  {busy ? 'Reading the files…' : 'Choose Galeon exports (.json)'}
                 </span>
+                {!busy && (
+                  <span className="text-xs text-zinc-500 dark:text-zinc-400">You can select several files at once.</span>
+                )}
               </button>
+
+              <FailedFiles entries={unreadable} />
             </>
           )}
 
-          {phase === 'preview' && preview && (
+          {phase === 'preview' && (
             <>
               <div className="flex items-center gap-2 text-sm">
                 <span className="font-medium text-zinc-900 dark:text-zinc-50">
-                  {preview.importable.length} of {preview.total} connection
-                  {preview.total === 1 ? '' : 's'} ready to import
+                  {importable} of {plural(total, 'connection')}
+                  {previews.length > 1 ? ` from ${plural(ready.length, 'file')}` : ''} ready to import
                 </span>
-                {preview.includesSecrets && (
+                {ready.some(({ preview }) => preview.includesSecrets) && (
                   <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-400 text-[11px] font-medium">
                     contains credentials
                   </span>
                 )}
               </div>
 
-              {preview.importable.length > 0 && (
-                <ul className="divide-y divide-zinc-100 dark:divide-zinc-800 rounded-xl border border-zinc-200 dark:border-zinc-800">
-                  {preview.importable.map((entry) => (
-                    <li key={`${entry.name}-${entry.bucket}`} className="px-3 py-2.5">
-                      <div className="flex items-center justify-between gap-3">
-                        <span className="text-sm font-medium text-zinc-900 dark:text-zinc-100 truncate">
-                          {entry.name}
-                        </span>
-                        <span className="text-[11px] px-2 py-0.5 rounded-full bg-zinc-100 dark:bg-zinc-800 text-zinc-500 dark:text-zinc-400 whitespace-nowrap">
-                          {entry.pathStyle ? 'path-style' : 'virtual-hosted'}
-                        </span>
-                      </div>
-                      <p className="mt-0.5 text-xs font-mono text-zinc-500 dark:text-zinc-400 truncate">
-                        {entry.endpoint} · {entry.bucket} · {entry.region}
-                      </p>
-                      {entry.notes.length > 0 && (
-                        <ul className="mt-1 space-y-0.5">
-                          {entry.notes.map((note) => (
-                            <li
-                              key={note}
-                              className="text-[11px] text-amber-600 dark:text-amber-400"
-                            >
-                              {note}
-                            </li>
-                          ))}
-                        </ul>
-                      )}
-                    </li>
-                  ))}
-                </ul>
-              )}
+              <FailedFiles entries={unreadable} />
 
-              {preview.skipped.length > 0 && (
-                <div className="rounded-xl border border-amber-200 dark:border-amber-900/50 bg-amber-50/60 dark:bg-amber-950/25 p-3">
-                  <p className="flex items-center gap-1.5 text-xs font-medium text-amber-800 dark:text-amber-300">
-                    <AlertTriangle size={13} />
-                    {preview.skipped.length} connection
-                    {preview.skipped.length === 1 ? '' : 's'} will be skipped
-                  </p>
-                  <ul className="mt-1.5 space-y-1">
-                    {preview.skipped.map((entry) => (
-                      <li key={`${entry.name}-${entry.reason}`} className="text-[11px]">
-                        <span className="font-medium text-amber-800 dark:text-amber-300">
-                          {entry.name}
-                        </span>
-                        <span className="text-amber-700/80 dark:text-amber-400/80">
-                          {' — '}
-                          {entry.reason}
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
+              {ready.map(({ fileName, preview }, index) => (
+                <FilePreview key={index} fileName={fileName} preview={preview} />
+              ))}
 
-              {preview.importable.length === 0 && (
-                <p className="text-sm text-zinc-500 dark:text-zinc-400">
-                  Nothing in this file can be imported. Re-export from Galeon with credentials
-                  included, or add the connections manually.
-                </p>
-              )}
-
-              {notes.length > 0 && (
+              {noteCount > 0 && (
                 <p className="flex items-start gap-2 text-[11px] text-zinc-500 dark:text-zinc-400 leading-relaxed">
                   <AlertTriangle size={13} className="flex-none mt-0.5 text-amber-500" />
-                  <span>{notes.length} field{notes.length === 1 ? '' : 's'} adjusted on import.</span>
+                  <span>{plural(noteCount, 'field')} adjusted on import.</span>
                 </p>
               )}
 
@@ -277,18 +221,18 @@ export function GaleonImportDialog({ db, open, onClose, onImported }: GaleonImpo
                   disabled={busy}
                   className="px-3 py-2 text-xs font-medium rounded-lg border border-zinc-300 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800 transition-colors disabled:opacity-50"
                 >
-                  Choose another file
+                  Choose other files
                 </button>
                 <button
                   type="button"
                   onClick={() => void handleImport()}
-                  disabled={busy || preview.importable.length === 0}
+                  disabled={busy || importable === 0}
                   className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg bg-teal-600 hover:bg-teal-700 text-white transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   {busy ? <Loader2 size={13} className="animate-spin" /> : <Upload size={13} />}
                   {busy
                     ? 'Importing…'
-                    : `Import ${preview.importable.length} connection${preview.importable.length === 1 ? '' : 's'}`}
+                    : `Import ${plural(importable, 'connection')}`}
                 </button>
               </div>
             </>
@@ -296,30 +240,44 @@ export function GaleonImportDialog({ db, open, onClose, onImported }: GaleonImpo
 
           {phase === 'done' && (
             <div className="space-y-3">
-              <p className="flex items-start gap-2 text-sm text-green-700 dark:text-green-400">
-                <CheckCircle2 size={16} className="flex-none mt-0.5" />
-                <span>
-                  Imported {importedCount} connection{importedCount === 1 ? '' : 's'} into your
-                  vault.
-                </span>
-              </p>
-
-              {importedSkipped.length > 0 && (
-                <ul className="space-y-1">
-                  {importedSkipped.map((entry) => (
-                    <li key={`${entry.name}-${entry.reason}`} className="text-[11px] text-zinc-500">
-                      <span className="font-medium">{entry.name}</span> — {entry.reason}
-                    </li>
-                  ))}
-                </ul>
+              {importedCount > 0 ? (
+                <p role="status" className="flex items-start gap-2 text-sm text-green-700 dark:text-green-400">
+                  <CheckCircle2 size={16} className="flex-none mt-0.5" />
+                  <span>
+                    Imported {plural(importedCount, 'connection')}
+                    {results.length > 1 ? ` from ${importedFiles} of ${plural(results.length, 'file')}` : ''} into your
+                    vault.
+                  </span>
+                </p>
+              ) : (
+                <p role="status" className="flex items-start gap-2 text-sm text-amber-700 dark:text-amber-400">
+                  <AlertTriangle size={16} className="flex-none mt-0.5" />
+                  <span>No connections were imported.</span>
+                </p>
               )}
+
+              <ul className="space-y-2" aria-label="Result for each file">
+                {results.map((entry, index) => (
+                  <FileResult key={index} result={entry} />
+                ))}
+              </ul>
 
               <p className="flex items-start gap-2 text-[11px] text-zinc-500 dark:text-zinc-400 leading-relaxed">
                 <ShieldCheck size={13} className="flex-none mt-0.5" />
-                Each connection was sealed by the vault worker. The keys in the Galeon file are not
-                stored in plaintext anywhere in {BRAND.name}.
+                Each connection was sealed by the vault worker. The keys in the Galeon files are
+                not stored in plaintext anywhere in {BRAND.name}.
               </p>
 
+              {anyFailed && (
+                <button
+                  type="button"
+                  onClick={() => inputRef.current?.click()}
+                  disabled={busy}
+                  className="w-full px-3 py-2 text-xs font-medium rounded-lg border border-zinc-300 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800 transition-colors disabled:opacity-50"
+                >
+                  Choose other files
+                </button>
+              )}
               <button
                 type="button"
                 onClick={onClose}
@@ -330,23 +288,146 @@ export function GaleonImportDialog({ db, open, onClose, onImported }: GaleonImpo
             </div>
           )}
 
-          {error && (
-            <div className="flex items-start gap-2 p-2.5 text-xs rounded-lg border border-red-200 dark:border-red-900/50 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-400">
-              <AlertTriangle size={14} className="flex-none mt-0.5" />
-              <span className="break-words">{error}</span>
-            </div>
-          )}
-
           <input
             ref={inputRef}
             type="file"
+            multiple
             accept="application/json,.json"
             className="hidden"
-            onChange={handleFile}
-            aria-label="Select a Galeon profile export"
+            onChange={handleFiles}
+            aria-label="Select Galeon profile exports"
           />
         </div>
       </div>
     </div>
+  );
+}
+
+function countImported(results: readonly GaleonFileResult[]): number {
+  return results.reduce((sum, entry) => sum + (entry.status === 'done' ? entry.imported : 0), 0);
+}
+
+/** Files that could not be read at all, each with its reason. */
+function FailedFiles({ entries }: { entries: { fileName: string; error: string }[] }) {
+  if (entries.length === 0) return null;
+  return (
+    <div
+      role="alert"
+      className="p-3 text-xs rounded-xl border border-red-200 dark:border-red-900/50 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-400"
+    >
+      <p className="flex items-center gap-1.5 font-medium">
+        <AlertTriangle size={13} className="flex-none" />
+        {plural(entries.length, 'file')} cannot be imported
+      </p>
+      <ul className="mt-1.5 space-y-1">
+        {entries.map((entry, index) => (
+          <li key={index} className="break-words">
+            <span className="font-medium">{entry.fileName}</span>: {entry.error}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/** What one readable file would bring in, and what it would leave out. */
+function FilePreview({ fileName, preview }: { fileName: string; preview: GaleonImportPreview }) {
+  return (
+    <section aria-label={fileName} className="space-y-2">
+      <h3 className="flex items-center gap-1.5 text-xs font-medium text-zinc-600 dark:text-zinc-300">
+        <FileJson size={13} className="flex-none text-zinc-500" />
+        <span className="truncate" title={fileName}>{fileName}</span>
+      </h3>
+
+      {preview.importable.length > 0 && (
+        <ul className="divide-y divide-zinc-100 dark:divide-zinc-800 rounded-xl border border-zinc-200 dark:border-zinc-800">
+          {preview.importable.map((entry, index) => (
+            <li key={index} className="px-3 py-2.5">
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-sm font-medium text-zinc-900 dark:text-zinc-100 truncate">
+                  {entry.name}
+                </span>
+                <span className="text-[11px] px-2 py-0.5 rounded-full bg-zinc-100 dark:bg-zinc-800 text-zinc-500 dark:text-zinc-400 whitespace-nowrap">
+                  {entry.pathStyle ? 'path-style' : 'virtual-hosted'}
+                </span>
+              </div>
+              <p className="mt-0.5 text-xs font-mono text-zinc-500 dark:text-zinc-400 truncate">
+                {entry.endpoint} · {entry.bucket} · {entry.region}
+              </p>
+              {entry.notes.length > 0 && (
+                <ul className="mt-1 space-y-0.5">
+                  {entry.notes.map((note) => (
+                    <li
+                      key={note}
+                      className="text-[11px] text-amber-600 dark:text-amber-400"
+                    >
+                      {note}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {preview.skipped.length > 0 && (
+        <div className="rounded-xl border border-amber-200 dark:border-amber-900/50 bg-amber-50/60 dark:bg-amber-950/25 p-3">
+          <p className="flex items-center gap-1.5 text-xs font-medium text-amber-800 dark:text-amber-300">
+            <AlertTriangle size={13} />
+            {preview.skipped.length} connection
+            {preview.skipped.length === 1 ? '' : 's'} will be skipped
+          </p>
+          <ul className="mt-1.5 space-y-1">
+            {preview.skipped.map((entry, index) => (
+              <li key={index} className="text-[11px]">
+                <span className="font-medium text-amber-800 dark:text-amber-300">
+                  {entry.name}
+                </span>
+                <span className="text-amber-700/80 dark:text-amber-400/80">
+                  {' — '}
+                  {entry.reason}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {preview.importable.length === 0 && (
+        <p className="text-sm text-zinc-500 dark:text-zinc-400">
+          Nothing in this file can be imported. Re-export from Galeon with credentials
+          included, or add the connections manually.
+        </p>
+      )}
+    </section>
+  );
+}
+
+function FileResult({ result }: { result: GaleonFileResult }) {
+  if (result.status === 'failed') {
+    return (
+      <li className="text-xs text-red-700 dark:text-red-400 break-words">
+        <span className="font-medium">{result.fileName}</span>: not imported. {result.error}
+      </li>
+    );
+  }
+  return (
+    <li className="text-xs text-zinc-600 dark:text-zinc-300 break-words">
+      <span className="font-medium">{result.fileName}</span>: {result.imported} imported
+      {result.skipped.length > 0 && `, ${result.skipped.length} skipped`}
+      <SkippedReasons entries={result.skipped} />
+    </li>
+  );
+}
+
+function SkippedReasons({ entries }: { entries: readonly GaleonSkippedEntry[] }) {
+  if (entries.length === 0) return null;
+  return (
+    <ul className="mt-1 space-y-1">
+      {entries.map((entry, index) => (
+        <li key={index} className="text-[11px] text-zinc-500">
+          <span className="font-medium">{entry.name}</span> — {entry.reason}
+        </li>
+      ))}
+    </ul>
   );
 }

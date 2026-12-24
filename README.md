@@ -141,8 +141,8 @@ The complete research and technical specification suite for Galiot:
 
 ## 5. Importing connections from Galeon
 
-**Import connection → Galeon export** reads a Galeon profile export (`galeon.profiles`,
-version 1) and brings its S3 connections across.
+**Import connection → Galeon export** reads one or more Galeon profile exports
+(`galeon.profiles`, version 1) and brings their S3 connections across.
 
 In Galeon, export with **include credentials** checked. Galeon strips the keys
 otherwise, and a connection without keys cannot be imported — the dialog says so
@@ -150,6 +150,12 @@ per profile rather than importing something that cannot work.
 
 What the importer handles:
 
+- **Several files at once**: select them together in the file picker. The preview
+  lists each file separately, and the result names every file with how many
+  connections it added or why it was not imported. A file that cannot be read or
+  saved does not stop the others; within one file, either every importable
+  connection is saved or none is. The same content selected twice is imported
+  once. Connections that repeat across different files are not merged.
 - **All three file shapes** Galeon accepts: the `galeon.profiles` envelope, a
   bare profiles array, and a `config.json` snapshot.
 - **Field mapping**: endpoint (with a scheme inferred for bare hosts, `http` for

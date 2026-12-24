@@ -30,6 +30,8 @@ interface ConnectionDialogProps {
   editing?: ConnectionRow | null;
   /** Prefill for an imported secret-free connection share. Keys stay blank. */
   draft?: ConnectionShare | null;
+  /** Says which file the draft came from when several were imported together. */
+  draftNote?: string;
   /** Called after an edit is saved. */
   onSaved?: () => void;
 }
@@ -78,7 +80,7 @@ const EMPTY_FORM: FormState = {
   headers: [],
 };
 
-export function ConnectionDialog({ db, open, onClose, editing, draft, onSaved }: ConnectionDialogProps) {
+export function ConnectionDialog({ db, open, onClose, editing, draft, draftNote, onSaved }: ConnectionDialogProps) {
   const [form, setForm] = useState<FormState>(EMPTY_FORM);
   const [error, setError] = useState<string | null>(null);
   const [test, setTest] = useState<TestState>({ status: 'idle' });
@@ -455,6 +457,9 @@ export function ConnectionDialog({ db, open, onClose, editing, draft, onSaved }:
                 ? 'Stored keys stay unless you replace both of them.'
                 : 'The server running Galiot connects to this bucket. Your browser does not.'}
             </p>
+            {!isEdit && draftNote && (
+              <p className="mt-1 text-xs text-teal-700 dark:text-teal-400 break-words">{draftNote}</p>
+            )}
           </div>
           <button
             type="button"
