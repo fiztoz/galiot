@@ -2045,6 +2045,63 @@ Not supported, because the server only speaks S3: SFTP, FTP, FTPS, WebDAV, Azure
 Blob Storage and Google Cloud Storage profiles. Tested with files built from
 Galeon's field list, not with a file exported by a running Galeon.
 
+## 48. Re-verification — old local data: Safari limits and a safe cleanup (2026-12-24)
+
+Closes the open points of issue #86 and prepares issue #85. It supersedes two
+statements in §46: that only a Safari older than 15.2 could hold v0.6.3 data in
+IndexedDB, and that the 0.8 release turns the deletion on.
+
+**No Safari older than 15.4 can hold old data (#86).** Every build so far opens
+its database through PGlite's multi-tab worker, back to release 0.2.0, the
+oldest one published. That worker constructs a `BroadcastChannel` and takes
+`navigator.locks` before it opens a database (`dist/worker/index.js`, the same in
+0.5.17 and 0.6.3). Safari has both only since 15.4, and has OPFS since 15.2
+(MDN browser-compat-data 8.1.14: `api.BroadcastChannel`, `api.Navigator.locks`,
+`api.StorageManager.getDirectory`). So a Safari without OPFS cannot run any of
+these builds, and one that can run them has OPFS, where v0.6.3 never finished
+its setup (§46). The upgrade test on a real Safari 15.0 or 15.1 has nothing to
+test, and is dropped. The unit tests for that storage shape stay: a browser that
+refuses OPFS, as some do in private windows, has the same shape.
+
+**The WebKit guards stay, whatever PGlite does (#86).** The hang is reported as
+electric-sql/pglite#1301, with a fix in electric-sql/pglite#1303. PGlite 0.6.4
+(2026-12-21) does not carry the fix: `src/fs/opfs-ahp.ts` in its source map is
+identical to 0.6.3. A fix would make `PGlite.create` reject instead of hang. It
+would not make OPFS-AHP work in Safari, because Postgres needs over 300 files and
+Safari allows 252 handles (<https://pglite.dev/docs/filesystems>). So
+`opfsAhpUnsupportedEngine` stays until Safari raises that limit. The 12 s
+deadline can go once Galiot uses a PGlite release that rejects.
+
+**Deleting the old database (#85): still off.** `DELETE_LEGACY_STORAGE` stays
+false until the owner decides, because the deletion is permanent. Turning it on
+as it was written had three defects, now fixed:
+
+- It deleted whichever old database was found. If OPFS and IndexedDB both held
+  one, only one was migrated, and a later load would have deleted the other
+  without copying it. Now only the location in `legacy_source` is deleted.
+- A refusal by the browser, for example while an old tab held the files, was
+  thrown out of the worker's `init`, so Galiot did not start. An IndexedDB
+  deletion blocked by another tab left `init` waiting. Now the cleanup runs
+  beside startup, logs a refusal and tries again on the next load.
+- It had no memory of having run. Someone who went back to an older build and
+  then upgraded again would have lost the data made in between. Now
+  `legacy_deleted_at` is recorded, and nothing is deleted after that.
+
+The same switch also removes OPFS directories named `galiot` or `galiot-pg19`
+whose setup never finished, which 0.6.x left in Safari. It takes a readable,
+well-formed PGlite state file without `PG_VERSION`, and never the directory in
+use. A directory that is unreadable, empty or damaged stays.
+
+When the switch is on, the old copy goes on the first load after the one that
+migrated it. Someone who upgrades from 0.6 straight to that release keeps the
+rollback copy only until they next load the app. Changes made in an old tab after the
+migration were never copied, and go with it. The release notes must say so.
+
+Not verified: the deletion has only run against fakes and, for its queries, a
+real PGlite database. It has not run in a browser.
+
+---
+
 ---
 
 *End of stack decision. Update this file when spikes close; do not edit the
