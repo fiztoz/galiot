@@ -18,7 +18,7 @@ import { diagnoseConnection } from '../s3/connectionDiagnosis';
 import { normalizeEndpoint } from '../s3/url';
 import { assertConnectionEndpoint } from '../s3/endpoint';
 import { getProxyToken } from '../server/session';
-import type { ConnectionShare } from '../vault/share';
+import type { ConnectionDraft } from '../vault/share';
 import { useFocusTrap } from '../lib/useFocusTrap';
 import { Checkbox } from './Checkbox';
 
@@ -28,9 +28,9 @@ interface ConnectionDialogProps {
   onClose: () => void;
   /** When set, the dialog edits this connection instead of creating one. */
   editing?: ConnectionRow | null;
-  /** Prefill for an imported secret-free connection share. Keys stay blank. */
-  draft?: ConnectionShare | null;
-  /** Says which file the draft came from when several were imported together. */
+  /** Prefill for an imported connection that came without keys. Keys stay blank. */
+  draft?: ConnectionDraft | null;
+  /** Says where the draft came from and how many are left to fill in. */
   draftNote?: string;
   /** Called after an edit is saved. */
   onSaved?: () => void;
@@ -416,6 +416,7 @@ export function ConnectionDialog({ db, open, onClose, editing, draft, draftNote,
             accessKeyId: form.accessKeyId.trim(),
             secretAccessKey: form.secretAccessKey.trim(),
             sessionToken: form.sessionToken.trim() || undefined,
+            ...(draft?.storageClass ? { storageClass: draft.storageClass } : {}),
           });
         }
 
@@ -428,7 +429,7 @@ export function ConnectionDialog({ db, open, onClose, editing, draft, draftNote,
         setSaving(false);
       }
     },
-    [buildPayload, db, editing, form, isEdit, onClose, onSaved],
+    [buildPayload, db, draft, editing, form, isEdit, onClose, onSaved],
   );
 
   if (!open) return null;

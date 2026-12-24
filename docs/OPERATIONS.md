@@ -465,9 +465,10 @@ Three different tools, three different trust levels:
   sealed credentials. Restoring requires the backup's master password. When
   restoring a version 1 backup, review each connection destination before
   confirming. That format stored settings outside the authenticated ciphertext.
-- **Import connection → Galeon export**: reads one or more Galeon profile exports with
-  credentials and seals them into this vault. Each file is imported on its own, and the
-  result names any file that failed and why.
+- **Import connection → Galeon export**: reads one or more Galeon profile exports and
+  seals their credentials into this vault. Each file is imported on its own, and the
+  result names any file that failed and why. For connections exported without secrets,
+  a prefilled form opens so the user can type the keys.
 
 There is deliberately no "share connection with keys" button: handing someone
 a working key is a credential decision, not a convenience feature, and the

@@ -131,8 +131,7 @@ describe('Galeon import end to end', () => {
     expect(row.name).toBe('Imported MinIO');
     expect(row.bucket).toBe(BUCKET);
     expect(row.endpoint).toBe(`http://127.0.0.1:${port}`);
-    // An IP endpoint cannot use virtual-hosted addressing, so the mapper must
-    // have chosen path-style even though Galeon left the flag unset.
+    // Galeon left the flag unset, which there means path-style.
     expect(row.path_style).toBe(true);
 
     // 4. The sealed blob decrypts back to exactly the exported keys.
@@ -195,7 +194,7 @@ describe('Galeon import end to end', () => {
     await db.close();
   });
 
-  test('profiles without credentials are reported, not imported', async () => {
+  test('profiles without credentials ask for keys and are not saved without them', async () => {
     const db = await PGlite.create(undefined, { extensions: { pg_trgm } });
     await runMigrations(db);
     // The app talks to PGlite through a worker; in-process PGlite satisfies the
@@ -203,7 +202,7 @@ describe('Galeon import end to end', () => {
     const appDb = db as unknown as AppDB;
     const { vault } = await VaultManager.create('third passphrase');
 
-    // Exactly what Galeon writes when the user does not tick "include secrets".
+    // Exactly what Galeon writes when the user does not tick "Include secrets".
     const text = JSON.stringify({
       format: 'galeon.profiles',
       version: 1,
@@ -224,7 +223,8 @@ describe('Galeon import end to end', () => {
     const preview = await buildGaleonPreview(text);
     expect(preview.includesSecrets).toBe(false);
     expect(preview.importable).toHaveLength(0);
-    expect(preview.skipped[0]?.reason).toMatch(/include credentials/);
+    expect(preview.skipped).toEqual([]);
+    expect(preview.needsKeys.map((entry) => entry.name)).toEqual(['No keys']);
 
     const prepared = await prepareGaleonImport(
       text,

@@ -144,9 +144,9 @@ The complete research and technical specification suite for Galiot:
 **Import connection → Galeon export** reads one or more Galeon profile exports
 (`galeon.profiles`, version 1) and brings their S3 connections across.
 
-In Galeon, export with **include credentials** checked. Galeon strips the keys
-otherwise, and a connection without keys cannot be imported — the dialog says so
-per profile rather than importing something that cannot work.
+In Galeon, choose **Export** and tick **Include secrets** to bring the keys along.
+It is off by default. Without it, the connection details still come across: a
+prefilled form opens for each connection and you type its keys.
 
 What the importer handles:
 
@@ -156,16 +156,18 @@ What the importer handles:
   saved does not stop the others; within one file, either every importable
   connection is saved or none is. The same content selected twice is imported
   once. Connections that repeat across different files are not merged.
-- **All three file shapes** Galeon accepts: the `galeon.profiles` envelope, a
-  bare profiles array, and a `config.json` snapshot.
+- **Every file Galeon can produce**: an export of all profiles or only the
+  selected one, with or without secrets, and Galeon's own `config.json` (which
+  never holds keys). A bare profiles array works too, as in Galeon's importer.
 - **Field mapping**: endpoint (with a scheme inferred for bare hosts, `http` for
   self-hosted ones), region (defaulting to `us-east-1`), bucket, storage class,
   and addressing — Galeon's `useVirtualHostStyle` is the inverse of Galiot's
-  `path_style`, and when Galeon left it unset the importer infers it from the
-  endpoint, because an unset value means virtual-hosted on AWS but path-style on
-  a self-hosted MinIO.
-- **Skips it must skip**: non-S3 profiles (Galiot is S3-only) and profiles with
-  no credentials, each with the reason shown in the dialog.
+  `path_style`. Galeon writes "off" as an unset value and connects path-style, so
+  only an explicit `true` becomes virtual-hosted.
+- **Skips what Galiot cannot connect to**: SFTP, FTP, FTPS, WebDAV, Azure Blob
+  Storage and Google Cloud Storage profiles, each with the reason shown.
+- **Says what does not carry over**: an SSH tunnel (the machine running Galiot
+  must reach the endpoint directly) and Galeon's bandwidth limits.
 - **Refuses what should not be imported silently**: Galeon's "disable TLS
   verification" flag is reported and dropped — Galiot always verifies TLS.
 

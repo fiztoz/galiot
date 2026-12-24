@@ -24,6 +24,9 @@ export interface ConnectionShare {
   headers: Record<string, string>;
 }
 
+/** What the connection form can be prefilled with: a share, or a Galeon profile exported without keys. */
+export type ConnectionDraft = Omit<ConnectionShare, 'kind' | 'version'> & { storageClass?: string | null };
+
 export function buildConnectionShare(profile: ConnectionRow, includeHeaders = false): ConnectionShare {
   assertConnectionEndpoint(profile.endpoint);
   return {

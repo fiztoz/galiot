@@ -2,6 +2,7 @@ import {
   MAX_IMPORT_FILE_BYTES,
   type GaleonImportPrepareResult,
   type GaleonImportPreview,
+  type GaleonPreviewEntry,
   type GaleonSkippedEntry,
 } from './galeonImport.ts';
 
@@ -23,8 +24,21 @@ export type GaleonFilePreview =
 
 /** What happened to one selected file. */
 export type GaleonFileResult =
-  | { status: 'done'; fileName: string; imported: number; skipped: GaleonSkippedEntry[] }
+  | {
+      status: 'done';
+      fileName: string;
+      imported: number;
+      /** Not saved yet: the export had no keys for these. */
+      needsKeys: GaleonPreviewEntry[];
+      skipped: GaleonSkippedEntry[];
+    }
   | { status: 'failed'; fileName: string; error: string };
+
+/** A connection to finish in the form, and the file it came from. */
+export interface GaleonKeylessConnection {
+  fileName: string;
+  entry: GaleonPreviewEntry;
+}
 
 export interface GaleonImportSteps<P extends GaleonImportPrepareResult> {
   prepare: (file: File, expectedHash: string) => Promise<P>;
@@ -78,7 +92,8 @@ export async function importGaleonFiles<P extends GaleonImportPrepareResult>(
     try {
       const prepared = await prepare(file, preview.contentHash);
       const imported = await insert(prepared);
-      results.push({ status: 'done', fileName, imported, skipped: prepared.skipped });
+      // `prepare` checked the file against the preview's hash, so its needsKeys still holds.
+      results.push({ status: 'done', fileName, imported, needsKeys: preview.needsKeys, skipped: prepared.skipped });
     } catch (err) {
       results.push({ status: 'failed', fileName, error: messageOf(err) });
     }

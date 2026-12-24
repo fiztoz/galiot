@@ -174,6 +174,8 @@ export interface ConnectionInput {
   sessionToken?: string;
   /** Extra headers for every request. Re-validated here, not just in the UI. */
   customHeaders?: Record<string, string>;
+  /** Carried over from an import; the connection form has no field for it. */
+  storageClass?: string | null;
 }
 
 /**
@@ -202,8 +204,8 @@ export async function createConnection(db: AppDB, input: ConnectionInput): Promi
     await requireGeneration(tx, generation);
     await tx.query(
       `INSERT INTO profiles
-         (id, name, protocol, endpoint, region, bucket, path_style, network, encrypted_credentials, custom_headers, verify_editor_writes, created_at, updated_at)
-       VALUES ($1, $2, 's3', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+         (id, name, protocol, endpoint, region, bucket, path_style, network, encrypted_credentials, custom_headers, verify_editor_writes, created_at, updated_at, storage_class)
+       VALUES ($1, $2, 's3', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
       [
         id,
         input.name,
@@ -217,6 +219,7 @@ export async function createConnection(db: AppDB, input: ConnectionInput): Promi
         input.verifyEditorWrites === true,
         now,
         now,
+        input.storageClass ?? null,
       ],
     );
   });

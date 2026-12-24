@@ -100,16 +100,18 @@ describe('importGaleonFiles', () => {
         new File(['nope'], 'broken.json'),
         exportFile('sftp.json', ['tunnel'], { protocol: 'sftp' }),
         exportFile('b.json', ['three']),
+        exportFile('keyless.json', ['four'], { accessKey: undefined, secretKey: undefined }),
       ],
       preview,
     );
     const results = await importGaleonFiles(previews, { prepare, insert });
-    expect(saved).toEqual([['one', 'two'], [], ['three']]);
+    expect(saved).toEqual([['one', 'two'], [], ['three'], []]);
     expect(results).toEqual([
-      { status: 'done', fileName: 'a.json', imported: 2, skipped: [] },
+      { status: 'done', fileName: 'a.json', imported: 2, needsKeys: [], skipped: [] },
       { status: 'failed', fileName: 'broken.json', error: 'That file is not valid JSON.' },
-      { status: 'done', fileName: 'sftp.json', imported: 0, skipped: [{ name: 'tunnel', reason: expect.stringContaining('SFTP') }] },
-      { status: 'done', fileName: 'b.json', imported: 1, skipped: [] },
+      { status: 'done', fileName: 'sftp.json', imported: 0, needsKeys: [], skipped: [{ name: 'tunnel', reason: expect.stringContaining('SFTP') }] },
+      { status: 'done', fileName: 'b.json', imported: 1, needsKeys: [], skipped: [] },
+      { status: 'done', fileName: 'keyless.json', imported: 0, needsKeys: [expect.objectContaining({ name: 'four' })], skipped: [] },
     ]);
   });
 

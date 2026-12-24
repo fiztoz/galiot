@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   FileJson,
+  KeyRound,
   Loader2,
   ShieldCheck,
   Upload,
@@ -18,8 +19,9 @@ import {
   previewGaleonFiles,
   type GaleonFilePreview,
   type GaleonFileResult,
+  type GaleonKeylessConnection,
 } from '../vault/galeonBatch';
-import type { GaleonImportPreview, GaleonSkippedEntry } from '../vault/galeonImport';
+import type { GaleonImportPreview, GaleonPreviewEntry, GaleonSkippedEntry } from '../vault/galeonImport';
 
 interface GaleonImportDialogProps {
   db: AppDB;
@@ -27,9 +29,14 @@ interface GaleonImportDialogProps {
   onClose: () => void;
   /** Called after a successful import so the list can refresh. */
   onImported?: (count: number) => void;
+  /** Hands over connections that Galeon exported without keys, to be finished in the connection form. */
+  onAddKeys: (connections: GaleonKeylessConnection[]) => void;
 }
 
 type Phase = 'choose' | 'preview' | 'done';
+
+const PRIMARY_CLASS =
+  'inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg bg-teal-600 hover:bg-teal-700 text-white transition-colors disabled:opacity-50 disabled:cursor-not-allowed';
 
 const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ? '' : 's'}`;
 
@@ -44,8 +51,12 @@ const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ?
  *
  * Files succeed or fail one by one. A file that cannot be read or saved is
  * listed with its reason, and the others are still imported.
+ *
+ * Galeon leaves keys out unless "Include secrets" was ticked. Those connections
+ * are not an error: they are handed to the connection form for the user to
+ * type the keys.
  */
-export function GaleonImportDialog({ db, open, onClose, onImported }: GaleonImportDialogProps) {
+export function GaleonImportDialog({ db, open, onClose, onImported, onAddKeys }: GaleonImportDialogProps) {
   const [phase, setPhase] = useState<Phase>('choose');
   const [busy, setBusy] = useState(false);
   const [previews, setPreviews] = useState<GaleonFilePreview[]>([]);
@@ -115,9 +126,13 @@ export function GaleonImportDialog({ db, open, onClose, onImported }: GaleonImpo
   const importable = ready.reduce((sum, { preview }) => sum + preview.importable.length, 0);
   const total = ready.reduce((sum, { preview }) => sum + preview.total, 0);
   const noteCount = ready.reduce(
-    (sum, { preview }) => sum + preview.importable.reduce((notes, entry) => notes + entry.notes.length, 0),
+    (sum, { preview }) => sum + [...preview.importable, ...preview.needsKeys]
+      .reduce((notes, entry) => notes + entry.notes.length, 0),
     0,
   );
+  const previewKeyless = ready.flatMap(({ fileName, preview }) => preview.needsKeys.map((entry) => ({ fileName, entry })));
+  const resultKeyless = results.flatMap((result) =>
+    result.status === 'done' ? result.needsKeys.map((entry) => ({ fileName: result.fileName, entry })) : []);
   const importedCount = countImported(results);
   const importedFiles = results.filter((entry) => entry.status === 'done' && entry.imported > 0).length;
   const anyFailed = results.some((entry) => entry.status === 'failed');
@@ -160,8 +175,8 @@ export function GaleonImportDialog({ db, open, onClose, onImported }: GaleonImpo
           {phase === 'choose' && (
             <>
               <p className="text-sm text-zinc-600 dark:text-zinc-400 leading-relaxed">
-                In Galeon, export your profiles with <strong>include credentials</strong> checked.
-                Galeon omits the keys otherwise, and connections without keys cannot be imported.
+                In Galeon, choose Export and tick <strong>Include secrets</strong> to bring the keys
+                along. Without it, you type the keys here for each connection.
               </p>
 
               <button
@@ -223,17 +238,21 @@ export function GaleonImportDialog({ db, open, onClose, onImported }: GaleonImpo
                 >
                   Choose other files
                 </button>
-                <button
-                  type="button"
-                  onClick={() => void handleImport()}
-                  disabled={busy || importable === 0}
-                  className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg bg-teal-600 hover:bg-teal-700 text-white transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-                >
-                  {busy ? <Loader2 size={13} className="animate-spin" /> : <Upload size={13} />}
-                  {busy
-                    ? 'Importing…'
-                    : `Import ${plural(importable, 'connection')}`}
-                </button>
+                {importable === 0 && previewKeyless.length > 0 ? (
+                  <AddKeysButton count={previewKeyless.length} onClick={() => onAddKeys(previewKeyless)} />
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void handleImport()}
+                    disabled={busy || importable === 0}
+                    className={`${PRIMARY_CLASS} flex-1`}
+                  >
+                    {busy ? <Loader2 size={13} className="animate-spin" /> : <Upload size={13} />}
+                    {busy
+                      ? 'Importing…'
+                      : `Import ${plural(importable, 'connection')}`}
+                  </button>
+                )}
               </div>
             </>
           )}
@@ -278,10 +297,17 @@ export function GaleonImportDialog({ db, open, onClose, onImported }: GaleonImpo
                   Choose other files
                 </button>
               )}
+              {resultKeyless.length > 0 && (
+                <div className="flex">
+                  <AddKeysButton count={resultKeyless.length} onClick={() => onAddKeys(resultKeyless)} />
+                </div>
+              )}
               <button
                 type="button"
                 onClick={onClose}
-                className="w-full px-3 py-2 text-xs font-medium rounded-lg bg-teal-600 hover:bg-teal-700 text-white transition-colors"
+                className={resultKeyless.length > 0
+                  ? 'w-full px-3 py-2 text-xs font-medium rounded-lg border border-zinc-300 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800 transition-colors'
+                  : `${PRIMARY_CLASS} w-full`}
               >
                 Done
               </button>
@@ -339,36 +365,15 @@ function FilePreview({ fileName, preview }: { fileName: string; preview: GaleonI
         <span className="truncate" title={fileName}>{fileName}</span>
       </h3>
 
-      {preview.importable.length > 0 && (
-        <ul className="divide-y divide-zinc-100 dark:divide-zinc-800 rounded-xl border border-zinc-200 dark:border-zinc-800">
-          {preview.importable.map((entry, index) => (
-            <li key={index} className="px-3 py-2.5">
-              <div className="flex items-center justify-between gap-3">
-                <span className="text-sm font-medium text-zinc-900 dark:text-zinc-100 truncate">
-                  {entry.name}
-                </span>
-                <span className="text-[11px] px-2 py-0.5 rounded-full bg-zinc-100 dark:bg-zinc-800 text-zinc-500 dark:text-zinc-400 whitespace-nowrap">
-                  {entry.pathStyle ? 'path-style' : 'virtual-hosted'}
-                </span>
-              </div>
-              <p className="mt-0.5 text-xs font-mono text-zinc-500 dark:text-zinc-400 truncate">
-                {entry.endpoint} · {entry.bucket} · {entry.region}
-              </p>
-              {entry.notes.length > 0 && (
-                <ul className="mt-1 space-y-0.5">
-                  {entry.notes.map((note) => (
-                    <li
-                      key={note}
-                      className="text-[11px] text-amber-600 dark:text-amber-400"
-                    >
-                      {note}
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </li>
-          ))}
-        </ul>
+      <EntryList entries={preview.importable} />
+      {preview.needsKeys.length > 0 && (
+        <>
+          <p className="flex items-center gap-1.5 text-xs font-medium text-amber-700 dark:text-amber-400">
+            <KeyRound size={13} className="flex-none" />
+            {plural(preview.needsKeys.length, 'connection')} exported without keys. You type them in the next step.
+          </p>
+          <EntryList entries={preview.needsKeys} />
+        </>
       )}
       {preview.skipped.length > 0 && (
         <div className="rounded-xl border border-amber-200 dark:border-amber-900/50 bg-amber-50/60 dark:bg-amber-950/25 p-3">
@@ -392,13 +397,57 @@ function FilePreview({ fileName, preview }: { fileName: string; preview: GaleonI
           </ul>
         </div>
       )}
-      {preview.importable.length === 0 && (
+      {preview.importable.length === 0 && preview.needsKeys.length === 0 && (
         <p className="text-sm text-zinc-500 dark:text-zinc-400">
-          Nothing in this file can be imported. Re-export from Galeon with credentials
-          included, or add the connections manually.
+          Nothing in this file can be imported.
         </p>
       )}
     </section>
+  );
+}
+
+/** Secret-free details of connections: where each one points and what changed on import. */
+function EntryList({ entries }: { entries: readonly GaleonPreviewEntry[] }) {
+  if (entries.length === 0) return null;
+  return (
+    <ul className="divide-y divide-zinc-100 dark:divide-zinc-800 rounded-xl border border-zinc-200 dark:border-zinc-800">
+      {entries.map((entry, index) => (
+        <li key={index} className="px-3 py-2.5">
+          <div className="flex items-center justify-between gap-3">
+            <span className="text-sm font-medium text-zinc-900 dark:text-zinc-100 truncate">
+              {entry.name}
+            </span>
+            <span className="text-[11px] px-2 py-0.5 rounded-full bg-zinc-100 dark:bg-zinc-800 text-zinc-500 dark:text-zinc-400 whitespace-nowrap">
+              {entry.pathStyle ? 'path-style' : 'virtual-hosted'}
+            </span>
+          </div>
+          <p className="mt-0.5 text-xs font-mono text-zinc-500 dark:text-zinc-400 truncate">
+            {entry.endpoint} · {entry.bucket} · {entry.region}
+          </p>
+          {entry.notes.length > 0 && (
+            <ul className="mt-1 space-y-0.5">
+              {entry.notes.map((note) => (
+                <li
+                  key={note}
+                  className="text-[11px] text-amber-600 dark:text-amber-400"
+                >
+                  {note}
+                </li>
+              ))}
+            </ul>
+          )}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function AddKeysButton({ count, onClick }: { count: number; onClick: () => void }) {
+  return (
+    <button type="button" onClick={onClick} className={`${PRIMARY_CLASS} flex-1`}>
+      <KeyRound size={13} />
+      Enter keys for {plural(count, 'connection')}
+    </button>
   );
 }
 
@@ -413,6 +462,7 @@ function FileResult({ result }: { result: GaleonFileResult }) {
   return (
     <li className="text-xs text-zinc-600 dark:text-zinc-300 break-words">
       <span className="font-medium">{result.fileName}</span>: {result.imported} imported
+      {result.needsKeys.length > 0 && `, ${result.needsKeys.length} without keys`}
       {result.skipped.length > 0 && `, ${result.skipped.length} skipped`}
       <SkippedReasons entries={result.skipped} />
     </li>
