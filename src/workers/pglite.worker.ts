@@ -5,11 +5,11 @@ import { worker } from '@electric-sql/pglite/worker';
 import { pg_trgm } from '@electric-sql/pglite/contrib/pg_trgm';
 import { runMigrations } from '../db/migrations';
 import {
-  browserStorageEnv, chooseDataDir, OpfsAhpHangError, readStorageRecovery, recordStorageRecovery,
+  browserStorageEnv, chooseDataDir, deleteIdbDatabase, OpfsAhpHangError, readStorageRecovery, recordStorageRecovery,
 } from '../db/storage';
 import {
-  DATABASE_NAME, DB_UPGRADE_CHANNEL, DELETE_LEGACY_STORAGE, deleteLegacyStorage, findLegacyDatabase, isUpgradeRequest,
-  openLegacyDatabase, runLegacyUpgrade, type UpgradeChannel,
+  cleanUpLegacyStorage, DATABASE_NAME, DB_UPGRADE_CHANNEL, DELETE_LEGACY_STORAGE, findLegacyDatabase,
+  isUpgradeRequest, openLegacyDatabase, runLegacyUpgrade, type UpgradeChannel,
 } from '../db/legacyMigration';
 
 /** The worker's end of the upgrade channel every tab listens on. */
@@ -52,8 +52,9 @@ worker({
       env.syncAccessHandles = false;
     }
     let db: PGlite;
+    let dataDir: string;
     try {
-      ({ db } = await chooseDataDir(DATABASE_NAME, env));
+      ({ db, dataDir } = await chooseDataDir(DATABASE_NAME, env));
     } catch (err) {
       // A fresh-location OPFS-AHP attempt that never settled is abandoned, not
       // cancelled: PGlite still runs initdb on that directory and keeps its
@@ -87,14 +88,12 @@ worker({
     } finally {
       channel.close();
     }
-    if (outcome === 'not-needed' && DELETE_LEGACY_STORAGE && legacyDataDir) {
-      await deleteLegacyStorage(db, legacyDataDir, {
+    if (DELETE_LEGACY_STORAGE && outcome === 'not-needed') {
+      // Not awaited: startup does not depend on it, and it never rejects.
+      void cleanUpLegacyStorage(db, dataDir, {
         getOpfsRoot: env.getOpfsRoot,
-        deleteIdbDatabase: (name) => new Promise<void>((resolve, reject) => {
-          const request = indexedDB.deleteDatabase(name);
-          request.onsuccess = () => resolve();
-          request.onerror = () => reject(request.error ?? new Error(`Could not delete ${name}.`));
-        }),
+        deleteIdbDatabase: (name) => deleteIdbDatabase(indexedDB, name),
+        log: env.log,
       });
     }
 

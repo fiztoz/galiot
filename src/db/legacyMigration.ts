@@ -6,8 +6,8 @@
  * PGlite 0.6 cannot open a data directory written by 0.5, so the old database
  * is opened with the pinned 0.5.17 engine (`pglite-legacy`, dynamic import
  * only) and its rows are copied into the new one inside one verified
- * transaction. The old location is never written by Galiot's own code or
- * deleted here: it stays for one release as a rollback.
+ * transaction. Galiot's own code never writes to the old location. It stays as
+ * a rollback until `DELETE_LEGACY_STORAGE` is turned on.
  *
  * Keep this module free of browser globals and of any static import of
  * `pglite-legacy`; the main thread imports the error type from here.
@@ -15,7 +15,8 @@
 import type { PGlite } from '@electric-sql/pglite';
 import { runMigrations, SCHEMA_VERSION } from './migrations';
 import {
-  dataDirFor, existingDatabase, idbDatabaseName, opfsHasCompletedDatabase, type OpfsDirectoryLike, type StorageEnv,
+  dataDirFor, existingDatabase, idbDatabaseName, opfsHasCompletedDatabase, opfsHasUnfinishedDatabase,
+  type OpfsDirectoryLike, type StorageEnv,
 } from './storage';
 
 /** Where PGlite 0.5 builds kept the database (OPFS or IndexedDB). Only ever read. */
@@ -24,12 +25,13 @@ export const LEGACY_DATABASE_NAME = 'galiot';
 export const DATABASE_NAME = 'galiot-pg19';
 
 /**
- * Deletes the old database after a successful migration when true.
+ * When true, the worker runs `cleanUpLegacyStorage` on every load after the
+ * migration: it deletes the migrated old database, and OPFS directories whose
+ * setup never finished.
  *
- * False in this release: the old copy is kept for one release as a rollback.
- * The next release flips this to true. `deleteLegacyStorage` must only ever
- * delete `galiot` after `legacy_migrated_at` exists in the new database, so a
- * user who chose "Start fresh" keeps the old data.
+ * False until the owner decides to drop the rollback copy (issue #85). The
+ * deletion is permanent, so someone who goes back to a build before 0.7 finds
+ * no connections there.
  */
 export const DELETE_LEGACY_STORAGE = false;
 
@@ -37,6 +39,8 @@ export const DELETE_LEGACY_STORAGE = false;
 export const LEGACY_MIGRATED_AT = 'legacy_migrated_at';
 export const LEGACY_SOURCE = 'legacy_source';
 export const LEGACY_MIGRATION_SKIPPED = 'legacy_migration_skipped';
+/** `_meta` key written once the old database has been deleted. */
+export const LEGACY_DELETED_AT = 'legacy_deleted_at';
 
 /**
  * Copied in this order so every foreign key finds its parent. The caches
@@ -656,29 +660,81 @@ export async function runLegacyUpgrade(
 export interface LegacyStorageDeps {
   getOpfsRoot(): Promise<OpfsDirectoryLike | null>;
   deleteIdbDatabase(name: string): Promise<void>;
+  log?(message: string): void;
 }
 
 /**
- * Deletes the old database. Only runs when `DELETE_LEGACY_STORAGE` is true
- * (not in this release) and refuses unless the new database records
- * `legacy_migrated_at`.
+ * Deletes the old database that was copied into `newDb`, once. Returns whether
+ * it deleted anything.
+ *
+ * Only the location recorded as `legacy_source` is touched. When OPFS and
+ * IndexedDB both held an old database, only one of them was copied, and the
+ * other may hold the only copy of its data. Without `legacy_migrated_at` (the
+ * user chose "Start fresh", or nothing was migrated) nothing is deleted.
+ *
+ * `legacy_deleted_at` is written after the deletion, so a later load never
+ * deletes a database that an older build has created there since. Rejects when
+ * the browser refuses, for example while an old tab still holds the files.
  */
-export async function deleteLegacyStorage(
-  newDb: Pick<MigrationDb, 'query'>,
-  legacyDataDir: string,
-  deps: LegacyStorageDeps,
-): Promise<boolean> {
-  const { rows } = await newDb.query<{ key: string }>('SELECT key FROM _meta WHERE key = $1', [LEGACY_MIGRATED_AT]);
-  if (rows.length === 0) return false;
-  if (legacyDataDir === dataDirFor('opfs', LEGACY_DATABASE_NAME)) {
+export async function deleteLegacyStorage(newDb: Pick<MigrationDb, 'query'>, deps: LegacyStorageDeps): Promise<boolean> {
+  const { rows } = await newDb.query<{ key: string; value: string }>(
+    'SELECT key, value FROM _meta WHERE key IN ($1, $2, $3)',
+    [LEGACY_MIGRATED_AT, LEGACY_SOURCE, LEGACY_DELETED_AT],
+  );
+  const meta = new Map(rows.map((row) => [row.key, row.value]));
+  if (!meta.has(LEGACY_MIGRATED_AT) || meta.has(LEGACY_DELETED_AT)) return false;
+
+  const source = meta.get(LEGACY_SOURCE);
+  if (source === dataDirFor('opfs', LEGACY_DATABASE_NAME)) {
     const root = await deps.getOpfsRoot();
     if (!root) return false;
-    await root.removeEntry(LEGACY_DATABASE_NAME, { recursive: true });
-    return true;
-  }
-  if (legacyDataDir === dataDirFor('idb', LEGACY_DATABASE_NAME)) {
+    try {
+      await root.removeEntry(LEGACY_DATABASE_NAME, { recursive: true });
+    } catch (err) {
+      // Gone already: the browser cleared it, or an earlier load was cut off
+      // between the deletion and the record below.
+      if (!(err instanceof Error && err.name === 'NotFoundError')) throw err;
+    }
+  } else if (source === dataDirFor('idb', LEGACY_DATABASE_NAME)) {
     await deps.deleteIdbDatabase(idbDatabaseName(LEGACY_DATABASE_NAME));
-    return true;
+  } else {
+    return false;
   }
-  return false;
+  await newDb.query(
+    'INSERT INTO _meta (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING',
+    [LEGACY_DELETED_AT, new Date().toISOString()],
+  );
+  return true;
+}
+
+/**
+ * Frees the storage that the PostgreSQL 19 upgrade left behind: the migrated
+ * old database, and OPFS directories named `galiot` or `galiot-pg19` whose
+ * setup never finished (0.6.x builds left those in Safari). Such a directory
+ * holds no database. The one in use, `currentDataDir`, is never considered.
+ *
+ * Never rejects. Freeing storage must not stop Galiot from starting, so a
+ * refusal is logged and the next load tries again.
+ */
+export async function cleanUpLegacyStorage(
+  newDb: Pick<MigrationDb, 'query'>,
+  currentDataDir: string,
+  deps: LegacyStorageDeps,
+): Promise<void> {
+  try {
+    if (await deleteLegacyStorage(newDb, deps)) deps.log?.('Deleted the old local database; its data was migrated earlier.');
+  } catch (err) {
+    deps.log?.(`Could not delete the old local database (${describeError(err)}); the next load tries again.`);
+  }
+  for (const name of [LEGACY_DATABASE_NAME, DATABASE_NAME]) {
+    if (dataDirFor('opfs', name) === currentDataDir) continue;
+    try {
+      const root = await deps.getOpfsRoot();
+      if (!root || !(await opfsHasUnfinishedDatabase(root, name))) continue;
+      await root.removeEntry(name, { recursive: true });
+      deps.log?.(`Removed the OPFS directory "${name}", whose setup never finished.`);
+    } catch (err) {
+      deps.log?.(`Could not remove the unfinished OPFS directory "${name}" (${describeError(err)}); the next load tries again.`);
+    }
+  }
 }

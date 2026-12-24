@@ -11,8 +11,8 @@ import { PGlite } from '@electric-sql/pglite';
 import { pg_trgm } from '@electric-sql/pglite/contrib/pg_trgm';
 import { runMigrations, SCHEMA_VERSION } from './migrations';
 import {
-  COPIED_TABLES, DELETE_LEGACY_STORAGE, LEGACY_MIGRATED_AT, LEGACY_MIGRATION_SKIPPED, LEGACY_SOURCE,
-  LegacyMigrationError, VAULT_KEYS, deleteLegacyStorage, findLegacyDatabase, migrateLegacy, needsMigration,
+  COPIED_TABLES, DELETE_LEGACY_STORAGE, LEGACY_DELETED_AT, LEGACY_MIGRATED_AT, LEGACY_MIGRATION_SKIPPED, LEGACY_SOURCE,
+  LegacyMigrationError, VAULT_KEYS, cleanUpLegacyStorage, deleteLegacyStorage, findLegacyDatabase, migrateLegacy, needsMigration,
   isUpgradeEvent, isUpgradeRequest, openLegacyDatabase, runLegacyUpgrade, skipLegacyMigration, upgradeFromLegacy,
   type LegacyDb, type MigrationDb, type UpgradeChannel, type UpgradeEvent, type UpgradeRequest,
 } from './legacyMigration';
@@ -927,31 +927,139 @@ describe('finding the old database', () => {
 });
 
 describe('deleting the old database', () => {
-  test('stays off in this release', () => {
+  const FINISHED = '{"root":{"children":{"PG_VERSION":{}}},"pool":[]}';
+  const UNFINISHED = '{"root":{"type":"directory","children":{}},"pool":[]}\n{"opp":"createPoolFile","args":["a"]}';
+  const MIGRATED = { [LEGACY_MIGRATED_AT]: '2026-12-05T00:00:00.000Z' };
+
+  /** The `_meta` statements the deletion uses, on a plain map. */
+  function metaDb(entries: Record<string, string>): Pick<MigrationDb, 'query'> & { meta: Map<string, string> } {
+    const meta = new Map(Object.entries(entries));
+    return {
+      meta,
+      query: async <T>(sql: string, params: unknown[] = []) => {
+        const args = params.map(String);
+        if (sql.startsWith('SELECT')) {
+          return { rows: args.filter((key) => meta.has(key)).map((key) => ({ key, value: meta.get(key) })) as T[] };
+        }
+        const [key = '', value = ''] = args;
+        if (!meta.has(key)) meta.set(key, value);
+        return { rows: [] };
+      },
+    };
+  }
+
+  function storage(entries: Record<string, string | Error | null> = {}) {
+    const root = opfsRoot(entries);
+    const deletedIdb: string[] = [];
+    const logs: string[] = [];
+    return {
+      root, deletedIdb, logs,
+      deps: {
+        getOpfsRoot: async () => root,
+        deleteIdbDatabase: async (name: string) => { deletedIdb.push(name); },
+        log: (message: string) => { logs.push(message); },
+      },
+    };
+  }
+
+  test('stays off until the owner turns it on', () => {
     expect(DELETE_LEGACY_STORAGE).toBe(false);
   });
 
-  test('refuses without legacy_migrated_at, and removes only the old location after it', async () => {
+  test('refuses without legacy_migrated_at, then deletes once, in the real database', async () => {
     const newDb = await newDatabase();
     try {
-      const root = opfsRoot({ galiot: '{}', 'galiot-pg19': '{}' });
-      const deletedIdb: string[] = [];
-      const deps = { getOpfsRoot: async () => root, deleteIdbDatabase: async (name: string) => { deletedIdb.push(name); } };
-
-      expect(await deleteLegacyStorage(newDb, 'opfs-ahp://galiot', deps)).toBe(false);
+      const { root, deps } = storage({ galiot: FINISHED, 'galiot-pg19': FINISHED });
+      expect(await deleteLegacyStorage(newDb, deps)).toBe(false);
       await skipLegacyMigration(newDb);
-      expect(await deleteLegacyStorage(newDb, 'idb://galiot', deps)).toBe(false);
+      expect(await deleteLegacyStorage(newDb, deps)).toBe(false);
       expect(root.removed).toEqual([]);
-      expect(deletedIdb).toEqual([]);
 
-      await newDb.query(`INSERT INTO _meta (key, value) VALUES ('${LEGACY_MIGRATED_AT}', '2026-12-05T00:00:00.000Z')`);
-      expect(await deleteLegacyStorage(newDb, 'opfs-ahp://galiot', deps)).toBe(true);
-      expect(await deleteLegacyStorage(newDb, 'idb://galiot', deps)).toBe(true);
-      expect(await deleteLegacyStorage(newDb, 'opfs-ahp://galiot-pg19', deps)).toBe(false);
+      await newDb.query(`INSERT INTO _meta (key, value) VALUES ('${LEGACY_MIGRATED_AT}', '2026-12-05T00:00:00.000Z'),
+        ('${LEGACY_SOURCE}', 'opfs-ahp://galiot')`);
+      expect(await deleteLegacyStorage(newDb, deps)).toBe(true);
       expect(root.removed).toEqual(['galiot']);
-      expect(deletedIdb).toEqual(['/pglite/galiot']);
+      expect(await metaValue(newDb, LEGACY_DELETED_AT)).not.toBeNull();
+      expect(await deleteLegacyStorage(newDb, deps)).toBe(false);
+      expect(root.removed).toEqual(['galiot']);
     } finally {
       await newDb.close();
     }
   }, SLOW);
+
+  test('deletes only the copy that was migrated, never the other backend', async () => {
+    const opfs = storage({ galiot: FINISHED });
+    expect(await deleteLegacyStorage(metaDb({ ...MIGRATED, [LEGACY_SOURCE]: 'opfs-ahp://galiot' }), opfs.deps)).toBe(true);
+    expect(opfs.root.removed).toEqual(['galiot']);
+    expect(opfs.deletedIdb).toEqual([]);
+
+    const idb = storage({ galiot: FINISHED });
+    expect(await deleteLegacyStorage(metaDb({ ...MIGRATED, [LEGACY_SOURCE]: 'idb://galiot' }), idb.deps)).toBe(true);
+    expect(idb.root.removed).toEqual([]);
+    expect(idb.deletedIdb).toEqual(['/pglite/galiot']);
+  });
+
+  test('refuses a source that is missing or is not the old location', async () => {
+    for (const source of [null, 'opfs-ahp://galiot-pg19', 'idb://galiot-pg19', 'opfs-ahp://other']) {
+      const { root, deletedIdb, deps } = storage({ galiot: FINISHED, 'galiot-pg19': FINISHED });
+      const db = metaDb(source === null ? MIGRATED : { ...MIGRATED, [LEGACY_SOURCE]: source });
+      expect(await deleteLegacyStorage(db, deps)).toBe(false);
+      expect(root.removed).toEqual([]);
+      expect(deletedIdb).toEqual([]);
+      expect(db.meta.has(LEGACY_DELETED_AT)).toBe(false);
+    }
+  });
+
+  test('leaves alone a database that an older build creates after the deletion', async () => {
+    const db = metaDb({ ...MIGRATED, [LEGACY_SOURCE]: 'opfs-ahp://galiot', [LEGACY_DELETED_AT]: '2026-12-30T00:00:00.000Z' });
+    const { root, deps } = storage({ galiot: FINISHED });
+    await cleanUpLegacyStorage(db, 'opfs-ahp://galiot-pg19', deps);
+    expect(root.removed).toEqual([]);
+  });
+
+  test('a directory that is already gone counts as deleted', async () => {
+    const { root, deps } = storage();
+    root.removeEntry = async () => { throw new DOMException('Missing', 'NotFoundError'); };
+    const db = metaDb({ ...MIGRATED, [LEGACY_SOURCE]: 'opfs-ahp://galiot' });
+    expect(await deleteLegacyStorage(db, deps)).toBe(true);
+    expect(db.meta.has(LEGACY_DELETED_AT)).toBe(true);
+  });
+
+  test('a refused deletion is logged, never thrown, and tried again on the next load', async () => {
+    const { root, logs, deps } = storage({ galiot: FINISHED });
+    const removeEntry = root.removeEntry;
+    root.removeEntry = async () => { throw new DOMException('Held by another tab', 'NoModificationAllowedError'); };
+    const db = metaDb({ ...MIGRATED, [LEGACY_SOURCE]: 'opfs-ahp://galiot' });
+    await cleanUpLegacyStorage(db, 'opfs-ahp://galiot-pg19', deps);
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toMatch(/NoModificationAllowedError.*next load tries again/);
+    expect(db.meta.has(LEGACY_DELETED_AT)).toBe(false);
+
+    root.removeEntry = removeEntry;
+    await cleanUpLegacyStorage(db, 'opfs-ahp://galiot-pg19', deps);
+    expect(root.removed).toEqual(['galiot']);
+    expect(db.meta.has(LEGACY_DELETED_AT)).toBe(true);
+  });
+
+  test('removes directories whose setup never finished, but not the one in use', async () => {
+    // Safari after 0.6.x and a failed 0.7 candidate: nothing was migrated.
+    const safari = storage({ galiot: UNFINISHED, 'galiot-pg19': UNFINISHED });
+    await cleanUpLegacyStorage(metaDb({}), 'idb://galiot-pg19', safari.deps);
+    expect(safari.root.removed).toEqual(['galiot', 'galiot-pg19']);
+    expect(safari.deletedIdb).toEqual([]);
+
+    const inUse = storage({ 'galiot-pg19': UNFINISHED });
+    await cleanUpLegacyStorage(metaDb({}), 'opfs-ahp://galiot-pg19', inUse.deps);
+    expect(inUse.root.removed).toEqual([]);
+  });
+
+  test('keeps a directory that may hold data: finished, unreadable, empty or damaged', async () => {
+    const held = new DOMException('Held by another tab', 'NoModificationAllowedError');
+    for (const state of [FINISHED, held, '', '{"root":', 'null', '{}', null]) {
+      const { root, deps } = storage({ galiot: state });
+      // "Start fresh" keeps the old data, so only the sweep could touch it.
+      await cleanUpLegacyStorage(metaDb({ [LEGACY_MIGRATION_SKIPPED]: 'x' }), 'idb://galiot-pg19', deps);
+      expect(root.removed).toEqual([]);
+    }
+  });
 });

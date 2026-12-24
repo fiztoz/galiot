@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, test } from 'bun:test';
 import {
-  chooseDataDir, existingDatabase, idbDatabaseName, OPFS_AHP_ATTEMPT_DEADLINE_MS, OpfsAhpHangError,
+  chooseDataDir, deleteIdbDatabase, existingDatabase, idbDatabaseName, OPFS_AHP_ATTEMPT_DEADLINE_MS, OpfsAhpHangError,
   opfsAhpUnsupportedEngine, readStorageRecovery, recordStorageBackend, recordStorageRecovery,
   resetOpfsAhpHang, STORAGE_MARKER_FILE, STORAGE_RECOVERY_KEY,
   type MarkerStore, type OpfsDirectoryLike, type OpfsFileLike, type StorageEnv,
@@ -670,5 +670,35 @@ describe('opfsAhpUnsupportedEngine', () => {
     ]) {
       expect(opfsAhpUnsupportedEngine(ua)).toBe(false);
     }
+  });
+});
+
+describe('deleteIdbDatabase', () => {
+  /** An IndexedDB factory whose deletion ends with `event`. */
+  function factory(event: 'success' | 'error' | 'blocked', error: DOMException | null = null) {
+    const names: string[] = [];
+    return {
+      names,
+      deleteDatabase(name: string) {
+        names.push(name);
+        const request = { error, onsuccess: null, onerror: null, onblocked: null } as Record<string, unknown>;
+        queueMicrotask(() => (request[`on${event}`] as (() => void) | null)?.());
+        return request as unknown as IDBOpenDBRequest;
+      },
+    };
+  }
+
+  test('resolves once the database is gone', async () => {
+    const idb = factory('success');
+    await deleteIdbDatabase(idb, '/pglite/galiot');
+    expect(idb.names).toEqual(['/pglite/galiot']);
+  });
+
+  test('rejects instead of waiting while another tab keeps the database open', async () => {
+    await expect(deleteIdbDatabase(factory('blocked'), '/pglite/galiot')).rejects.toThrow(/still open in another tab/);
+  });
+
+  test('rejects with the browser error', async () => {
+    await expect(deleteIdbDatabase(factory('error', new DOMException('Refused', 'UnknownError')), 'x')).rejects.toThrow('Refused');
   });
 });
