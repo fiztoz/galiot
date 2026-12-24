@@ -227,6 +227,27 @@ export async function opfsHasCompletedDatabase(root: OpfsDirectoryLike, name: st
 }
 
 /**
+ * Whether the OPFS directory `<name>` was started by PGlite and never got a
+ * database: a state file that reads and parses, without `PG_VERSION`. This one
+ * decides a deletion, so anything unclear is false: no state file, one that
+ * cannot be read, or one that is empty or damaged.
+ */
+export async function opfsHasUnfinishedDatabase(root: OpfsDirectoryLike, name: string): Promise<boolean> {
+  const dir = await getDirectory(root, name);
+  const state = dir ? await getFile(dir, PGLITE_STATE_FILE) : null;
+  if (!state) return false;
+  try {
+    const text = await (await state.getFile()).text();
+    if (text.includes(COMPLETED_DATABASE_FILE)) return false;
+    // Line 1 is PGlite's state object; its log entries follow.
+    const parsed = JSON.parse(text.split('\n')[0] ?? '') as { root?: unknown } | null;
+    return typeof parsed?.root === 'object' && parsed.root !== null;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Whether IndexedDB holds the PGlite database `/pglite/<name>`. Returns null
  * ("unknown") where `indexedDB.databases()` is missing: opening the database to
  * find out would create it.
@@ -527,6 +548,20 @@ export async function chooseDataDir<DB>(name: string, env: StorageEnv<DB>): Prom
   db ??= await env.create(dataDirFor('idb', name));
   await recordChoice(root, env, marker, name, backend);
   return { backend, dataDir: dataDirFor(backend, name), db, source: 'fresh' };
+}
+
+/**
+ * Deletes the IndexedDB database `name`. A connection in another tab blocks the
+ * request, which then stays pending for as long as that tab is open, so a
+ * blocked deletion rejects instead of waiting for it.
+ */
+export function deleteIdbDatabase(factory: Pick<IDBFactory, 'deleteDatabase'>, name: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const request = factory.deleteDatabase(name);
+    request.onsuccess = () => resolve();
+    request.onerror = () => reject(request.error ?? new Error(`Could not delete ${name}.`));
+    request.onblocked = () => reject(new Error(`${name} is still open in another tab.`));
+  });
 }
 
 /** The marker store backed by Galiot's own small IndexedDB database. */
