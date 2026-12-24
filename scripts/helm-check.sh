@@ -104,6 +104,7 @@ assert_contains "$WORK/default.yaml" '^    type: Recreate$' "upgrade stops the p
 assert_absent  "$WORK/default.yaml" 'rollingUpdate:' "no surge settings on a Recreate Deployment"
 assert_absent  "$WORK/default.yaml" 'name: GALIOT_BRAND_NAME' "no branding env by default"
 assert_absent  "$WORK/default.yaml" 'name: GALIOT_PRESET_ENDPOINT' "no preset env by default"
+assert_absent  "$WORK/default.yaml" 'name: GALIOT_PRESET_PATH_STYLE' "path-style is left to the app by default"
 
 echo "== case 1b: session rate limit =="
 assert_contains "$WORK/default.yaml" 'name: GALIOT_SESSION_RATE_LIMIT$' "session rate limit renders by default"
@@ -326,6 +327,10 @@ assert_contains "$WORK/preset.yaml" 'name: GALIOT_PRESET_REGION' "preset region 
 assert_contains "$WORK/preset.yaml" 'value: "eu-central-1"' "preset region value renders"
 assert_contains "$WORK/preset.yaml" 'name: GALIOT_PRESET_PATH_STYLE' "preset path-style env renders"
 assert_contains "$WORK/preset.yaml" 'value: "1"' "path-style uses the 1 convention"
+tpl --set gate.value="$GATE" --set preset.pathStyle=false > "$WORK/preset-virtual.yaml"
+[[ "$(grep -A1 'name: GALIOT_PRESET_PATH_STYLE$' "$WORK/preset-virtual.yaml" | tail -1 | tr -d ' ')" == 'value:"0"' ]] \
+  || { echo "FAIL: preset.pathStyle=false must reach the server as 0"; exit 1; }
+ok "an explicit preset.pathStyle=false reaches the server"
 
 echo "== case 12: Gateway API (cross-namespace + ReferenceGrant) =="
 cat > "$WORK/gateway-values.yaml" <<EOF
@@ -579,7 +584,7 @@ assert_schema_rejects "wrong type: pdb.maxUnavailable as a boolean" --set gate.v
 KUBECONFORM="${KUBECONFORM:-$(command -v kubeconform || true)}"
 if [[ -n "$KUBECONFORM" ]]; then
   echo "== kubeconform schema validation =="
-  for f in default hook-mirror existing ingress netpol netpol-legacy netpol-empty netpol-scoped pdb pdb2 open origins origins-wildcard origins-override origins-from r0 r3 ingress-sticky redis redis-key link-key-existing valkey valkey-pvc valkey-existing valkey-netpol valkey-isolated valkey-open valkey-policy service-affinity service-default affinity-replicas pdb-auto pdb-off spread-auto spread-off spread-one spread-custom port digest branded branded-existing preset; do
+  for f in default hook-mirror existing ingress netpol netpol-legacy netpol-empty netpol-scoped pdb pdb2 open origins origins-wildcard origins-override origins-from r0 r3 ingress-sticky redis redis-key link-key-existing valkey valkey-pvc valkey-existing valkey-netpol valkey-isolated valkey-open valkey-policy service-affinity service-default affinity-replicas pdb-auto pdb-off spread-auto spread-off spread-one spread-custom port digest branded branded-existing preset preset-virtual; do
     "$KUBECONFORM" -strict -summary -kubernetes-version 1.31.0 "$WORK/$f.yaml"
   done
   # Gateway API and Envoy Gateway kinds are CRDs: validate against the

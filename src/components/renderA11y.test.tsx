@@ -85,14 +85,19 @@ const profile = {
   custom_headers: null,
 } as unknown as ConnectionRow;
 
+/** Lets file reads and hashing finish. Waits for the outcome, not a fixed time, so a busy machine is fine. */
+async function waitFor(done: () => boolean) {
+  for (let i = 0; i < 1000 && !done(); i++) {
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 5)); });
+  }
+  expect(done()).toBe(true);
+}
+
 /** Selects files the way the picker does: sets the list, then fires change. */
-async function chooseFiles(input: HTMLInputElement, files: File[]) {
+async function chooseFiles(input: HTMLInputElement, files: File[], done: () => boolean) {
   Object.defineProperty(input, 'files', { value: files, configurable: true });
-  await act(async () => {
-    input.dispatchEvent(new window.Event('change', { bubbles: true }) as unknown as Event);
-    // File reads and hashing settle on later macrotasks.
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  });
+  act(() => { input.dispatchEvent(new window.Event('change', { bubbles: true }) as unknown as Event); });
+  await waitFor(done);
 }
 
 const jsonFile = (name: string, content: unknown) => new File([JSON.stringify(content)], name, { type: 'application/json' });
@@ -350,6 +355,9 @@ describe('rendered dialog accessibility', () => {
     expect(pathStyle?.type).toBe('checkbox');
     expect(pathStyle?.className).toContain('h-full w-full');
     expect(pathStyle?.labels?.[0]?.textContent).toContain('Path-style addressing');
+    expect(pathStyle?.checked).toBe(true);
+    // The default needs no attention, so the advanced section stays closed.
+    expect(pathStyle?.closest('details')?.open).toBe(false);
 
     const verifyEditor = el.querySelector<HTMLInputElement>('#conn-verify-editor-writes');
     expect(verifyEditor?.type).toBe('checkbox');
@@ -524,7 +532,7 @@ describe('rendered dialog accessibility', () => {
       expect(input.multiple).toBe(true);
 
       // Nothing readable: stay on the chooser and say why.
-      await chooseFiles(input, [new File(['nope'], 'broken.json')]);
+      await chooseFiles(input, [new File(['nope'], 'broken.json')], () => el.querySelector('[role="alert"]') !== null);
       expect(el.querySelector('[role="alert"]')?.textContent).toContain('broken.json: That file is not valid JSON.');
       expect(el.textContent).toContain('Choose Galeon exports');
 
@@ -533,7 +541,7 @@ describe('rendered dialog accessibility', () => {
         new File(['nope'], 'broken.json'),
         galeon('locked.json', { name: 'Unsaveable' }),
         galeon('b.json', { name: 'Three' }, { name: 'Keyless', accessKey: undefined, secretKey: undefined }),
-      ]);
+      ], () => el.querySelectorAll('section').length === 3);
       expect(el.textContent).toContain('4 of 6 connections from 3 files ready to import');
       expect(el.querySelector('[role="alert"]')?.textContent).toContain('1 file cannot be imported');
       expect([...el.querySelectorAll('section')].map((section) => section.getAttribute('aria-label'))).toEqual(['a.json', 'locked.json', 'b.json']);
@@ -541,10 +549,8 @@ describe('rendered dialog accessibility', () => {
       expect(el.innerHTML).not.toContain('super-secret');
 
       const importButton = [...el.querySelectorAll('button')].find((b) => b.textContent?.includes('Import 4 connections'))!;
-      await act(async () => {
-        importButton.click();
-        await new Promise((resolve) => setTimeout(resolve, 20));
-      });
+      act(() => importButton.click());
+      await waitFor(() => el.querySelector('[role="status"]') !== null);
       expect(saved).toEqual(['One', 'Two', 'Three']);
       expect(counts).toEqual([3]);
       expect(el.querySelector('[role="status"]')?.textContent).toContain('Imported 3 connections from 2 of 4 files');
@@ -562,7 +568,8 @@ describe('rendered dialog accessibility', () => {
 
       // With nothing to import directly, the preview goes straight to the keys.
       handedOver.length = 0;
-      await chooseFiles(input, [galeon('bare.json', { name: 'Bare', accessKey: undefined, secretKey: undefined })]);
+      await chooseFiles(input, [galeon('bare.json', { name: 'Bare', accessKey: undefined, secretKey: undefined })],
+        () => el.querySelector('section[aria-label="bare.json"]') !== null);
       expect(button('Import 0')).toBeUndefined();
       act(() => button('Enter keys for 1 connection')!.click());
       expect(handedOver).toEqual(['bare.json: Bare']);
@@ -584,7 +591,8 @@ describe('rendered dialog accessibility', () => {
     });
     const input = el.querySelector<HTMLInputElement>('input[type="file"]')!;
     expect(input.multiple).toBe(true);
-    await chooseFiles(input, [shared('first'), new File(['nope'], 'broken.json'), shared('second')]);
+    const dialogOpen = () => el.querySelector('[role="dialog"]') !== null;
+    await chooseFiles(input, [shared('first'), new File(['nope'], 'broken.json'), shared('second')], dialogOpen);
 
     const name = () => el.querySelector<HTMLInputElement>('#conn-name')?.value;
     const close = () => act(() => el.querySelector<HTMLButtonElement>('button[aria-label="Close dialog"]')!.click());
@@ -598,7 +606,7 @@ describe('rendered dialog accessibility', () => {
     expect(el.querySelector('[role="dialog"]')).toBeNull();
 
     // One file alone behaves as before: a prefilled form and no file counter.
-    await chooseFiles(input, [shared('only')]);
+    await chooseFiles(input, [shared('only')], dialogOpen);
     expect(name()).toBe('only');
     expect(el.textContent).not.toContain('File 1 of 1');
     expect(el.querySelector('ul[aria-label="Files that were not imported"]')).toBeNull();
@@ -623,7 +631,7 @@ describe('rendered dialog accessibility', () => {
       const bare = (name: string) => ({ name, protocol: 's3', endpoint: 'https://s3.example.com', region: 'us-east-1', bucket: `${name}-bucket`, storageClass: 'GLACIER' });
       await chooseFiles(el.querySelector<HTMLInputElement>('input[aria-label="Select Galeon profile exports"]')!, [
         jsonFile('galeon.json', { format: 'galeon.profiles', version: 1, includesSecrets: false, profiles: [bare('first'), bare('second')] }),
-      ]);
+      ], () => el.querySelector('section') !== null);
       act(() => [...el.querySelectorAll('button')].find((b) => b.textContent?.includes('Enter keys for 2 connections'))!.click());
 
       const field = (id: string) => el.querySelector<HTMLInputElement>(`#${id}`)!;
@@ -635,10 +643,8 @@ describe('rendered dialog accessibility', () => {
       expect(el.textContent).toContain('Connection 1 of 2, from galeon.json.');
       type(field('conn-access-key'), 'AKIATYPED');
       type(field('conn-secret-key'), 'typed-secret');
-      await act(async () => {
-        el.querySelector('form')!.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }) as unknown as Event);
-        await new Promise((resolve) => setTimeout(resolve, 20));
-      });
+      act(() => { el.querySelector('form')!.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }) as unknown as Event); });
+      await waitFor(() => field('conn-name').value === 'second');
       expect(create.mock.calls.map(([, input]) => [input.name, input.bucket, input.pathStyle, input.accessKeyId, input.storageClass]))
         .toEqual([['first', 'first-bucket', true, 'AKIATYPED', 'GLACIER']]);
 

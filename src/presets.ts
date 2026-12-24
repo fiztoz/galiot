@@ -25,7 +25,8 @@ export interface Presets {
   pathStyle: boolean;
 }
 
-const NO_PRESETS: Presets = { endpoint: '', region: '', pathStyle: false };
+/** Path-style is the default: it works on every endpoint that has no wildcard DNS for buckets. */
+const NO_PRESETS: Presets = { endpoint: '', region: '', pathStyle: true };
 
 function safeEndpoint(value: unknown): string {
   if (typeof value !== 'string') return '';
@@ -58,7 +59,8 @@ export function presetsFromMetaContent(content: string | null): Presets {
   return {
     endpoint: safeEndpoint(row['endpoint']),
     region,
-    pathStyle: row['pathStyle'] === true,
+    // Only an explicit off turns it off.
+    pathStyle: row['pathStyle'] !== false,
   };
 }
 

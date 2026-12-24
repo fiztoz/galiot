@@ -477,8 +477,8 @@ branch supplies its own leading newline. */}}
 - name: GALIOT_PRESET_REGION
   value: {{ .Values.preset.region | quote }}
 {{- end }}
-{{- if .Values.preset.pathStyle }}
+{{- if not (kindIs "invalid" .Values.preset.pathStyle) }}
 - name: GALIOT_PRESET_PATH_STYLE
-  value: "1"
+  value: {{ ternary "1" "0" .Values.preset.pathStyle | quote }}
 {{- end }}
 {{- end }}

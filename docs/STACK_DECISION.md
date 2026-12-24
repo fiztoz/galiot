@@ -2022,13 +2022,19 @@ Galeon has one export, `galeon.profiles` version 1
 (`src-tauri/src/profile_io/`), with two choices in the dialog
 (`src/components/ProfileImportExport.tsx`): all profiles or the selected one, and
 "Include secrets", off by default. The format name and version are the same in
-every tag from alpha.3 on. Three things were wrong here:
+every tag from alpha.3 on. What was wrong or changed here:
 
 - **Addressing.** An unset `useVirtualHostStyle` was read as "infer from the
   endpoint". Galeon saves "off" as null and connects path-style unless the flag
   is true (`connect_config.rs`, `s3_connect.rs`), so DNS-named gateways were
   imported as virtual-hosted. They are now path-style. Connections imported
   before this keep the old setting; edit them or import again.
+- **Default addressing.** At the owner's request, path-style is now the default
+  wherever nothing is specified: the new-connection form, the server presets
+  (`GALIOT_PRESET_PATH_STYLE` unset, chart `preset.pathStyle: null`), shared
+  connection files, backups and session requests. An explicit value is kept, and
+  so are saved connections. The SQL column default is unchanged, because every
+  insert names the column.
 - **Exports without secrets.** The default export was refused profile by profile.
   Its connections now open as prefilled forms for the user to type the keys.
 - **Silent losses.** SSH tunnels and bandwidth limits were dropped without a word.

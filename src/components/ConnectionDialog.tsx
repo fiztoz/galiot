@@ -147,11 +147,10 @@ export function ConnectionDialog({ db, open, onClose, editing, draft, draftNote,
     setBuckets(null);
     setBucketsError(null);
     setAdvancedOpen(
-      Boolean(editing?.path_style) ||
+      // Open on anything that differs from a plain new connection, so it is not missed.
+      (editing ? !editing.path_style : draft ? !draft.pathStyle : !PRESETS.pathStyle) ||
         Object.keys(parseStoredHeaders(editing?.custom_headers)).length > 0 ||
-        Boolean(draft?.pathStyle) ||
-        Object.keys(draft?.headers ?? {}).length > 0 ||
-        (!editing && PRESETS.pathStyle),
+        Object.keys(draft?.headers ?? {}).length > 0,
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, editingId]);
@@ -628,7 +627,7 @@ export function ConnectionDialog({ db, open, onClose, editing, draft, draftNote,
               >
                 Path-style addressing
                 <span className="block text-zinc-500 dark:text-zinc-400">
-                  Required for most MinIO and on-premises endpoints.
+                  Puts the bucket in the path. Turn it off only if your provider needs the bucket in the hostname.
                 </span>
               </Checkbox>
               {droppedHeaders.length > 0 && (

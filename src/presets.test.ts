@@ -3,7 +3,7 @@ import { PRESETS, presetsFromMetaContent } from './presets';
 
 describe('presetsFromMetaContent', () => {
   test('no meta tag means no presets', () => {
-    expect(presetsFromMetaContent(null)).toEqual({ endpoint: '', region: '', pathStyle: false });
+    expect(presetsFromMetaContent(null)).toEqual({ endpoint: '', region: '', pathStyle: true });
   });
 
   test('a deployed preset applies', () => {
@@ -15,7 +15,7 @@ describe('presetsFromMetaContent', () => {
 
   test('malformed JSON, arrays, and junk fall back safely', () => {
     for (const junk of ['{oops', '[]', '"str"', '42', 'null', '']) {
-      expect(presetsFromMetaContent(junk)).toEqual({ endpoint: '', region: '', pathStyle: false });
+      expect(presetsFromMetaContent(junk)).toEqual({ endpoint: '', region: '', pathStyle: true });
     }
   });
 
@@ -38,21 +38,21 @@ describe('presetsFromMetaContent', () => {
     }
   });
 
-  test('region is capped and control-free; pathStyle must be boolean true', () => {
+  test('region is capped and control-free; only a boolean false turns path-style off', () => {
     expect(presetsFromMetaContent(JSON.stringify({ region: 'x'.repeat(65) })).region).toBe('');
     expect(presetsFromMetaContent(JSON.stringify({ region: 'eu\u0000' })).region).toBe('');
-    expect(presetsFromMetaContent(JSON.stringify({ pathStyle: 'true' })).pathStyle).toBe(false);
-    expect(presetsFromMetaContent(JSON.stringify({ pathStyle: 1 })).pathStyle).toBe(false);
+    expect(presetsFromMetaContent(JSON.stringify({ pathStyle: false })).pathStyle).toBe(false);
+    expect(presetsFromMetaContent(JSON.stringify({ pathStyle: 0 })).pathStyle).toBe(true);
   });
 
   test('fields fall back individually', () => {
     const presets = presetsFromMetaContent(JSON.stringify({ endpoint: 'https://s3.example.com', region: 7 }));
     expect(presets.endpoint).toBe('https://s3.example.com');
     expect(presets.region).toBe('');
-    expect(presets.pathStyle).toBe(false);
+    expect(presets.pathStyle).toBe(true);
   });
 });
 
 test('the module-level PRESETS is usable in DOM-free environments', () => {
-  expect(PRESETS).toEqual({ endpoint: '', region: '', pathStyle: false });
+  expect(PRESETS).toEqual({ endpoint: '', region: '', pathStyle: true });
 });

@@ -85,7 +85,8 @@ export function parseConnectionShare(text: string): ConnectionShare {
     endpoint,
     region: str(row.region, 'region', 64),
     bucket: str(row.bucket, 'bucket', 255),
-    pathStyle: row.pathStyle === true,
+    // Path-style unless the file says otherwise, like a new connection.
+    pathStyle: row.pathStyle !== false,
     headers: parseStoredHeaders(row.headers),
   };
 }

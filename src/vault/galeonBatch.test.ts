@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { importGaleonFiles, previewGaleonFiles, type GaleonFilePreview } from './galeonBatch';
+import { importGaleonFiles, previewGaleonFiles, type GaleonFilePreview, type GaleonFileResult } from './galeonBatch';
 import {
   MAX_IMPORT_FILE_BYTES,
   buildGaleonPreview,
@@ -47,8 +47,8 @@ function store() {
   return { saved, insert };
 }
 
-const failure = (entry: { status: string } | undefined) =>
-  entry?.status === 'failed' ? (entry as { error: string }).error : null;
+const failure = (entry: GaleonFilePreview | GaleonFileResult | undefined) =>
+  entry?.status === 'failed' ? entry.error : null;
 
 describe('previewGaleonFiles', () => {
   test('previews every file in the order chosen, without key material', async () => {

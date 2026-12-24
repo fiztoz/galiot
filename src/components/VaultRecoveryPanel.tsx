@@ -91,7 +91,7 @@ export function VaultRecoveryPanel({ db, onBack, onRestored }: { db: AppDB; onBa
                     {pending.backup.profiles.map((profile, index) => <li key={index} className="rounded border border-zinc-300 p-2 dark:border-zinc-700">
                       <p className="font-medium">{String(profile.name)}</p>
                       <p>{String(profile.endpoint)} · {String(profile.bucket)} · {String(profile.region)}</p>
-                      <p>{profile.path_style ? 'Path-style' : 'Virtual-hosted'} · {String(profile.storage_class ?? 'Default storage class')}</p>
+                      <p>{profile.path_style === false ? 'Virtual-hosted' : 'Path-style'} · {String(profile.storage_class ?? 'Default storage class')}</p>
                       {Boolean(profile.custom_headers) && <p>Headers: {JSON.stringify(profile.custom_headers)}</p>}
                     </li>)}
                   </ul>

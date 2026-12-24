@@ -101,9 +101,9 @@ preset:
   endpoint: ""
   # -- Default region (GALIOT_PRESET_REGION). Empty keeps us-east-1.
   region: ""
-  # -- Start new connections with path-style addressing
-  # (GALIOT_PRESET_PATH_STYLE=1). Most on-premises gateways need this.
-  pathStyle: false
+  # -- Addressing for new connections (GALIOT_PRESET_PATH_STYLE). null keeps the
+  # app's default, which is path-style. Set false to start them virtual-hosted.
+  pathStyle: null
 
 # Share and upload links that stream through the server. By default they live
 # in the pod that issued them, which allows only one replica. With a link store,

@@ -33,6 +33,7 @@ export interface ConnectionPresets {
   endpoint: string;
   /** '' keeps the app's built-in default (us-east-1). */
   region: string;
+  /** On unless the operator sets it to something other than 1 or true. */
   pathStyle: boolean;
 }
 
@@ -68,7 +69,7 @@ export function presetsFromEnv(
   }
   const region = cleanRegion(env[PRESET_REGION_ENV] ?? '');
   const rawPathStyle = (env[PRESET_PATH_STYLE_ENV] ?? '').trim().toLowerCase();
-  return { endpoint, region, pathStyle: rawPathStyle === '1' || rawPathStyle === 'true' };
+  return { endpoint, region, pathStyle: ['', '1', 'true'].includes(rawPathStyle) };
 }
 
 /**

@@ -160,7 +160,7 @@ export function VaultSettings({ db, onLocked, onDeleted }: VaultSettingsProps) {
               <pre key={String(profile.id)} className="whitespace-pre-wrap break-all">{JSON.stringify({
                 id: profile.id, name: profile.name, protocol: profile.protocol ?? 's3',
                 endpoint: profile.endpoint, bucket: profile.bucket, region: profile.region,
-                pathStyle: profile.path_style ?? false, headers: profile.custom_headers ?? {},
+                pathStyle: profile.path_style ?? true, headers: profile.custom_headers ?? {},
                 storageClass: profile.storage_class ?? null,
               }, null, 2)}</pre>
             ))}

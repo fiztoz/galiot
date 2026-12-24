@@ -316,7 +316,7 @@ them; chart-managed logos roll automatically via checksum). See
 preset:
   endpoint: https://s3.example.com   # your company S3 gateway
   region: eu-central-1
-  pathStyle: true                    # most on-premises gateways need this
+  pathStyle: true                    # the default; false starts virtual-hosted
 ```
 
 New "Add connection" forms start pre-filled; fields stay editable and no
@@ -587,7 +587,7 @@ if the mirror requires credentials. [Bun Docker images](https://bun.com/docs/ins
 | `gate.open` | `false` | DANGER: unauthenticated bind |
 | `branding.name` / `branding.tagline` | `""` | White-label name and tagline for the app header and browser title |
 | `branding.logo.svg` / `branding.logo.existingConfigMap` / `branding.logo.key` | `""` / `""` / `logo.svg` | Custom logo: inline SVG or mounted ConfigMap |
-| `preset.endpoint` / `preset.region` / `preset.pathStyle` | `""` / `""` / `false` | Pre-fill new connection forms |
+| `preset.endpoint` / `preset.region` / `preset.pathStyle` | `""` / `""` / `null` | Pre-fill new connection forms. `null` keeps path-style, `false` starts virtual-hosted |
 | `service.port` | `8788` | Service + container listen port (≥1024) |
 | `service.sessionAffinity` / `service.sessionAffinityTimeoutSeconds` | `""` / `10800` | `ClientIP` pins each client address to one pod at the Service; for 2+ replicas with no ingress or gateway |
 | `externalPinning` | `false` | Set `true` when your own load balancer or route pins browsers; lifts the 2+ replica check when no ingress or gateway is enabled |

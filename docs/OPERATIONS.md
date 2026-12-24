@@ -107,7 +107,7 @@ browser vault; server sessions are memory-only.
 | `GALIOT_BRAND_LOGO` | Path to a logo image file (svg, png, jpg, jpeg, webp, gif, ico; ≤1 MiB), served same-origin at `/branding/logo`. |
 | `GALIOT_PRESET_ENDPOINT` | Pre-fills the endpoint field for new connections, e.g. `https://s3.example.com`. Screened at startup like a live target. |
 | `GALIOT_PRESET_REGION` | Pre-fills the region field. Empty keeps `us-east-1`. |
-| `GALIOT_PRESET_PATH_STYLE` | `1` starts new connections with path-style addressing (most on-premises gateways). |
+| `GALIOT_PRESET_PATH_STYLE` | New connections use path-style addressing. `0` starts them virtual-hosted instead. |
 | `GALIOT_S3_CONDITIONS` | JSON map of private gateway bucket URLs to verified conditional operations. See below. |
 | `GALIOT_REDIS_URL` | Optional `redis://`, `rediss://`, `valkey://` or `valkeys://` URL (Redis or Valkey 6.2+, one instance). Stores through-server share and upload links so every replica serves them and they survive restarts. Redis holds sealed records only, never S3 credentials. Unset keeps links in this process's memory. Needs `GALIOT_LINK_KEY`. A malformed value refuses startup; an unreachable Redis does not, and only links answer 503. |
 | `GALIOT_LINK_KEY` | Required with `GALIOT_REDIS_URL`: a secret of at least 32 characters (`openssl rand -base64 32`), the same on every replica, never stored in Redis. It is mixed into every link record, so the Redis contents alone neither open a link nor create one that Galiot serves. Changing it ends every live link. Without Redis, each process makes its own. |
@@ -193,6 +193,9 @@ bun run server
 With Helm: `--set preset.endpoint=https://s3.example.com`
 `--set preset.region=eu-central-1` `--set preset.pathStyle=true`.
 
+- Path-style is already the default for new connections, so `GALIOT_PRESET_PATH_STYLE=1`
+  and `preset.pathStyle=true` are optional. Set `0` or `false` for a provider that
+  accepts the bucket only in the hostname.
 - Presets are a convenience, not a policy: every field stays editable, and
   presets never contain credentials. Users still bring their own keys.
 - The endpoint is screened at startup with the same rules as a live

@@ -48,7 +48,7 @@ function profileValues(profile: Record<string, unknown>): unknown[] {
         case 'protocol':
           return 's3';
         case 'path_style':
-          return false;
+          return true;
         case 'created_at':
         case 'updated_at':
           return new Date().toISOString();
