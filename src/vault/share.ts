@@ -24,6 +24,9 @@ export interface ConnectionShare {
   headers: Record<string, string>;
 }
 
+/** What the connection form can be prefilled with: a share, or a Galeon profile exported without keys. */
+export type ConnectionDraft = Omit<ConnectionShare, 'kind' | 'version'> & { storageClass?: string | null };
+
 export function buildConnectionShare(profile: ConnectionRow, includeHeaders = false): ConnectionShare {
   assertConnectionEndpoint(profile.endpoint);
   return {
@@ -82,7 +85,8 @@ export function parseConnectionShare(text: string): ConnectionShare {
     endpoint,
     region: str(row.region, 'region', 64),
     bucket: str(row.bucket, 'bucket', 255),
-    pathStyle: row.pathStyle === true,
+    // Path-style unless the file says otherwise, like a new connection.
+    pathStyle: row.pathStyle !== false,
     headers: parseStoredHeaders(row.headers),
   };
 }

@@ -92,6 +92,8 @@ describe('buildS3Url (general behaviour)', () => {
   });
 
   test('path style puts the bucket in the path', () => {
+    expect(buildS3Url({ endpoint: 'https://s3.eu-west-1.amazonaws.com', bucket: 'my-bucket', pathStyle: true }, 'a.txt').toString())
+      .toBe('https://s3.eu-west-1.amazonaws.com/my-bucket/a.txt');
     expect(buildS3Url(MINIO).toString()).toBe('http://localhost:9000/assets/');
     expect(buildS3Url(MINIO, 'a/b.txt').toString()).toBe('http://localhost:9000/assets/a/b.txt');
   });

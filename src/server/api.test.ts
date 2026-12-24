@@ -1737,6 +1737,8 @@ describe('input validation', () => {
     const response = await open(options, sessionBody({ bucket: unaddressable, pathStyle: false }));
     expect(response.status).toBe(400);
     expect(await response.json()).toMatchObject({ ok: false, reason: 'bad-target' });
+    // The same name fits in a path, which is what a request that does not say gets.
+    expect((await open(options, sessionBody({ bucket: unaddressable, pathStyle: undefined }))).status).toBe(200);
   });
 
   test('an over-long session token is refused, not dropped', async () => {

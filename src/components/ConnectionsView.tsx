@@ -14,7 +14,8 @@ import {
   Share2,
 } from 'lucide-react';
 import { ShareConnectionDialog } from './ShareConnectionDialog';
-import { parseConnectionShare, type ConnectionShare } from '../vault/share';
+import { parseConnectionShare, type ConnectionDraft } from '../vault/share';
+import type { GaleonKeylessConnection } from '../vault/galeonBatch';
 import { useFocusTrap } from '../lib/useFocusTrap';
 import { PROFILE_SELECT_COLUMNS, type AppDB, type ConnectionRow } from '../db/client';
 import { deleteConnection } from '../vault/repository';
@@ -29,6 +30,12 @@ import { useFolderNavigation } from '../lib/useFolderNavigation';
 
 interface ConnectionsViewProps {
   db: AppDB;
+}
+
+/** Imported connections that came without keys. The user types them, so the forms open one after another. */
+interface DraftQueue {
+  items: { draft: ConnectionDraft; note?: string }[];
+  position: number;
 }
 
 function hostOf(endpoint: string): string {
@@ -111,8 +118,8 @@ function ConnectionsHome({ db, rows, unavailable, onOpen, onDismiss }: Connectio
   const [importOpen, setImportOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [sharingId, setSharingId] = useState<string | null>(null);
-  const [draft, setDraft] = useState<ConnectionShare | null>(null);
-  const [importError, setImportError] = useState<string | null>(null);
+  const [draftQueue, setDraftQueue] = useState<DraftQueue | null>(null);
+  const [importErrors, setImportErrors] = useState<{ fileName: string; error: string }[]>([]);
   const connectionFileRef = useRef<HTMLInputElement>(null);
   const settingsTrapRef = useFocusTrap<HTMLDivElement>(settingsOpen);
   useEffect(() => {
@@ -127,16 +134,49 @@ function ConnectionsHome({ db, rows, unavailable, onOpen, onDismiss }: Connectio
   const editing = editingId ? rows.find((r) => r.id === editingId) ?? null : null;
   const sharing = sharingId ? rows.find((r) => r.id === sharingId) ?? null : null;
 
-  const handleConnectionFile = useCallback(async (file: File) => {
-    setImportError(null);
-    try {
-      const parsed = parseConnectionShare(await file.text());
-      setDraft(parsed);
-      setDialogOpen(true);
-    } catch (err) {
-      setImportError(err instanceof Error ? err.message : String(err));
-    }
+  const queued = draftQueue?.items[draftQueue.position] ?? null;
+  const hasNextDraft = draftQueue !== null && draftQueue.position + 1 < draftQueue.items.length;
+
+  const openDrafts = useCallback((items: DraftQueue['items']) => {
+    if (items.length === 0) return;
+    setDraftQueue({ items, position: 0 });
+    setDialogOpen(true);
   }, []);
+
+  const handleConnectionFiles = useCallback(async (files: File[]) => {
+    const shares: { fileName: string; draft: ConnectionDraft }[] = [];
+    const errors: typeof importErrors = [];
+    for (const file of files) {
+      try {
+        shares.push({ fileName: file.name, draft: parseConnectionShare(await file.text()) });
+      } catch (err) {
+        errors.push({ fileName: file.name, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+    setImportErrors(errors);
+    openDrafts(shares.map(({ fileName, draft }, index) => ({
+      draft,
+      note: shares.length > 1 ? `File ${index + 1} of ${shares.length}: ${fileName}.` : undefined,
+    })));
+  }, [openDrafts]);
+
+  const handleGaleonKeyless = useCallback((connections: GaleonKeylessConnection[]) => {
+    setImportOpen(false);
+    openDrafts(connections.map(({ fileName, entry }, index) => ({
+      draft: { ...entry, headers: {} },
+      note: `Connection ${index + 1} of ${connections.length}, from ${fileName}. Galeon exported it without keys, so enter them here.`,
+    })));
+  }, [openDrafts]);
+
+  const closeConnectionDialog = useCallback(() => {
+    if (draftQueue && hasNextDraft) {
+      setDraftQueue({ ...draftQueue, position: draftQueue.position + 1 });
+      return;
+    }
+    setDialogOpen(false);
+    setEditingId(null);
+    setDraftQueue(null);
+  }, [draftQueue, hasNextDraft]);
 
   const handleDelete = useCallback(
     async (id: string) => {
@@ -182,13 +222,15 @@ function ConnectionsHome({ db, rows, unavailable, onOpen, onDismiss }: Connectio
             <input
               ref={connectionFileRef}
               type="file"
+              multiple
               accept=".json,application/json"
               className="hidden"
-              aria-label={`Choose a ${BRAND.name} connection file`}
+              aria-label={`Choose ${BRAND.name} connection files`}
               onChange={(event) => {
-                const file = event.target.files?.[0];
-                if (file) void handleConnectionFile(file);
+                // Copied before the reset below, which empties the live FileList.
+                const files = Array.from(event.target.files ?? []);
                 event.target.value = '';
+                if (files.length > 0) void handleConnectionFiles(files);
               }}
             />
             {rows.length > 0 && (
@@ -211,10 +253,15 @@ function ConnectionsHome({ db, rows, unavailable, onOpen, onDismiss }: Connectio
           </div>
         )}
 
-        {(deleteError || importError) && (
-          <div className="mb-4 p-3 bg-red-50 dark:bg-red-900/20 text-red-600 dark:text-red-400 text-sm rounded-lg border border-red-100 dark:border-red-900/30">
-            {deleteError ?? importError}
-          </div>
+        {deleteError && <div className={ERROR_CLASS}>{deleteError}</div>}
+        {importErrors.length > 0 && (
+          <ul role="alert" aria-label="Files that were not imported" className={`${ERROR_CLASS} space-y-1`}>
+            {importErrors.map((entry, index) => (
+              <li key={index} className="break-words">
+                <span className="font-medium">{entry.fileName}</span>: {entry.error}
+              </li>
+            ))}
+          </ul>
         )}
 
         <ProxyAccessPanel />
@@ -337,26 +384,22 @@ function ConnectionsHome({ db, rows, unavailable, onOpen, onDismiss }: Connectio
       </div>
 
       {(dialogOpen || editing !== null) && <ConnectionDialog
+        // A new key per queued draft gives each one a fresh form, so keys typed for one never carry over.
+        key={draftQueue ? `draft-${draftQueue.position}` : 'connection'}
         db={db}
         open
-        onClose={() => {
-          setDialogOpen(false);
-          setEditingId(null);
-          setDraft(null);
-        }}
+        onClose={closeConnectionDialog}
         editing={editing}
-        draft={draft}
-        onSaved={() => {
-          setEditingId(null);
-          setDraft(null);
-        }}
+        draft={queued?.draft ?? null}
+        draftNote={queued?.note && (hasNextDraft ? `${queued.note} Close this form to skip to the next one.` : queued.note)}
+        onSaved={() => setEditingId(null)}
       />}
 
       {sharing && (
         <ShareConnectionDialog profile={sharing} onClose={() => setSharingId(null)} />
       )}
 
-      <GaleonImportDialog db={db} open={importOpen} onClose={() => setImportOpen(false)} />
+      <GaleonImportDialog db={db} open={importOpen} onClose={() => setImportOpen(false)} onAddKeys={handleGaleonKeyless} />
 
       {settingsOpen && (
         <div
@@ -407,3 +450,5 @@ function ConnectionsHome({ db, rows, unavailable, onOpen, onDismiss }: Connectio
     </div>
   );
 }
+
+const ERROR_CLASS = 'mb-4 p-3 bg-red-50 dark:bg-red-900/20 text-red-600 dark:text-red-400 text-sm rounded-lg border border-red-100 dark:border-red-900/30';

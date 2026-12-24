@@ -20,8 +20,12 @@ import { sha256Hex } from '../lib/hash.ts';
  * array and a `config.json` snapshot (`{ "profiles": [...] }`), so this
  * reader accepts those two shapes too rather than making the user re-export.
  *
- * Secrets only ever appear in a Galeon export when the user asked for them
- * ("include secrets" / keyring export). Everything here is pure and I/O-free
+ * That is Galeon's only export. Its dialog varies two things: all profiles or
+ * the selected one, and whether to "Include secrets", which is off by default.
+ * A `config.json` never holds secrets. So a profile without keys is the normal
+ * case, not an error: it is reported as `needsKeys` and the user types the keys.
+ *
+ * Everything here is pure and I/O-free
  * so it can be unit-tested; the calling worker is responsible for encrypting
  * the credentials and never returns them to the main thread.
  */
@@ -47,6 +51,12 @@ export interface GaleonProfile {
   storageClass?: string | null;
   dangerDisableSslVerification?: boolean | null;
   useVirtualHostStyle?: boolean | null;
+  maxBandwidth?: number | null;
+  bandwidthRules?: unknown[] | null;
+  /** Embedded in an export; its `password` is a secret. */
+  sshTunnel?: { password?: string | null } | null;
+  /** What `config.json` stores instead of the embedded tunnel. */
+  sshTunnelProfileId?: string | null;
   hasSavedCredentials?: boolean | null;
 }
 
@@ -80,6 +90,8 @@ export interface GaleonImportPreview {
   contentHash: string;
   total: number;
   importable: GaleonPreviewEntry[];
+  /** Complete S3 profiles whose keys Galeon left out. The user has to type them. */
+  needsKeys: GaleonPreviewEntry[];
   skipped: GaleonSkippedEntry[];
   includesSecrets: boolean;
 }
@@ -92,6 +104,7 @@ export type GaleonMapped =
       secretAccessKey: string;
       sessionToken?: string;
     }
+  | { status: 'needs-keys'; entry: GaleonPreviewEntry }
   | { status: 'skipped'; skipped: GaleonSkippedEntry };
 
 export interface PreparedConnectionRow {
@@ -114,10 +127,37 @@ export interface GaleonImportPrepareResult {
 
 const DEFAULT_REGION = 'us-east-1';
 
-function trimmedOrNull(value: string | null | undefined): string | null {
+/** How Galeon's own protocol picker names what Galiot cannot connect to. */
+const PROTOCOL_NAMES: Record<string, string> = {
+  sftp: 'SFTP',
+  ftp: 'FTP',
+  ftps: 'FTPS',
+  webdav: 'WebDAV',
+  azure: 'Azure Blob Storage',
+  gcs: 'Google Cloud Storage',
+};
+
+const INVISIBLE_EDGES = /^[\u200b-\u200d\u2060]+|[\u200b-\u200d\u2060]+$/g;
+const QUOTE_EDGES = /^["'`“”‘’«»]+|["'`“”‘’«»]+$/g;
+
+/**
+ * Cleans a field the way Galeon does when it connects (`clean_connection_field`):
+ * whitespace, zero-width characters and wrapping quotes left by copy and paste.
+ * Galeon can export the value uncleaned, so without this a connection that works
+ * there would fail here.
+ */
+function cleanOrNull(value: string | null | undefined): string | null {
   if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : null;
+  const cleaned = value.trim().replace(INVISIBLE_EDGES, '').trim().replace(QUOTE_EDGES, '').trim();
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+/** Galeon drops a bucket pasted onto the end of the endpoint as well as in its own field. */
+function withoutBucketSuffix(endpoint: string, bucket: string): string {
+  const trimmed = endpoint.replace(/\/+$/, '');
+  const suffix = `/${bucket}`;
+  // `//bucket` is a scheme followed by a host of the same name, not a path.
+  return trimmed.endsWith(suffix) && !trimmed.endsWith(`/${suffix}`) ? trimmed.slice(0, -suffix.length) : endpoint;
 }
 
 function byteLength(text: string): number {
@@ -208,33 +248,33 @@ function finish(file: GaleonExportFile, shape: string): GaleonExportFile {
  * them without ever building a preview that contains them.
  */
 export function mapGaleonProfile(raw: GaleonProfile): GaleonMapped {
-  const name = trimmedOrNull(raw.name) ?? 'Unnamed profile';
+  const name = cleanOrNull(raw.name) ?? 'Unnamed profile';
   const notes: string[] = [];
   const skip = (reason: string): GaleonMapped => ({ status: 'skipped', skipped: { name, reason } });
 
-  const protocol = (trimmedOrNull(raw.protocol) ?? 's3').toLowerCase();
+  const protocol = protocolOf(raw);
   if (protocol !== 's3') {
-    return skip(`Galiot is S3-only, and this profile uses ${protocol.toUpperCase()}.`);
+    return skip(`Galiot is S3-only, and this profile uses ${PROTOCOL_NAMES[protocol] ?? protocol.toUpperCase()}.`);
   }
 
-  const bucket = trimmedOrNull(raw.bucket);
+  const bucket = cleanOrNull(raw.bucket);
   if (!bucket) {
     return skip('No bucket is set on this profile.');
   }
 
-  let region = trimmedOrNull(raw.region);
+  let region = cleanOrNull(raw.region);
   if (!region) {
     region = DEFAULT_REGION;
     notes.push(`No region in the export; using ${DEFAULT_REGION}.`);
   }
 
-  const rawEndpoint = trimmedOrNull(raw.endpoint);
+  const rawEndpoint = cleanOrNull(raw.endpoint);
   let endpoint: string;
   if (rawEndpoint) {
     if (/\s/.test(rawEndpoint)) {
       return skip('The endpoint contains whitespace.');
     }
-    endpoint = normalizeEndpoint(rawEndpoint);
+    endpoint = normalizeEndpoint(withoutBucketSuffix(rawEndpoint, bucket));
     try {
       assertConnectionEndpoint(endpoint);
     } catch {
@@ -246,22 +286,24 @@ export function mapGaleonProfile(raw: GaleonProfile): GaleonMapped {
     notes.push('No endpoint in the export; using the AWS endpoint for this region.');
   }
 
-  // Galeon's `useVirtualHostStyle: true/false` forces the addressing; absent
-  // means "SDK default", which is virtual-hosted on AWS and path-style on
-  // self-hosted servers — so infer it from the endpoint instead of guessing.
-  const virtualHostable = canUseVirtualHosting(endpoint);
-  let pathStyle: boolean;
-  if (raw.useVirtualHostStyle === true) {
-    pathStyle = !virtualHostable;
-    if (!virtualHostable) {
-      notes.push(
-        'Galeon used virtual-hosted addressing, but this endpoint is an IP or local host, so Galiot uses path-style.',
-      );
-    }
-  } else if (raw.useVirtualHostStyle === false) {
-    pathStyle = true;
-  } else {
-    pathStyle = !virtualHostable;
+  // Galeon saves "virtual host style: off" as null, never false, and connects
+  // path-style unless the flag is true (`force_path_style` in its connect_config).
+  // Guessing virtual-hosted here broke every DNS-named gateway it exported.
+  const pathStyle = raw.useVirtualHostStyle !== true || !canUseVirtualHosting(endpoint);
+  if (raw.useVirtualHostStyle === true && pathStyle) {
+    notes.push(
+      'Galeon used virtual-hosted addressing, but this endpoint is an IP or local host, so Galiot uses path-style.',
+    );
+  }
+
+  if (raw.sshTunnel || cleanOrNull(raw.sshTunnelProfileId)) {
+    notes.push(
+      'Galeon reaches this endpoint through an SSH tunnel. Galiot has no tunnels, so the machine running Galiot must reach the endpoint directly.',
+    );
+  }
+
+  if ((raw.maxBandwidth ?? 0) > 0 || (raw.bandwidthRules?.length ?? 0) > 0) {
+    notes.push('The bandwidth limits set in Galeon are not imported; Galiot has no per-connection limit.');
   }
 
   if (raw.dangerDisableSslVerification === true) {
@@ -270,49 +312,55 @@ export function mapGaleonProfile(raw: GaleonProfile): GaleonMapped {
     notes.push('This profile disabled TLS verification in Galeon. Galiot does not import that setting; only the server operator can configure TLS exceptions.');
   }
 
-  const accessKeyId = trimmedOrNull(raw.accessKey);
-  const secretAccessKey = trimmedOrNull(raw.secretKey);
-  const sessionToken = trimmedOrNull(raw.sessionToken) ?? undefined;
-  if (!accessKeyId || !secretAccessKey) {
-    return skip(
-      'No credentials in this export. In Galeon, re-export with "include credentials" checked, then import again.',
-    );
-  }
+  const storageClass = cleanOrNull(raw.storageClass);
+  const entry: GaleonPreviewEntry = { name, endpoint, region, bucket, pathStyle, storageClass, notes };
 
-  const storageClass = trimmedOrNull(raw.storageClass);
+  const accessKeyId = cleanOrNull(raw.accessKey);
+  const secretAccessKey = cleanOrNull(raw.secretKey);
+  const sessionToken = cleanOrNull(raw.sessionToken) ?? undefined;
+  // Like Galeon, half a pair counts as none.
+  if (!accessKeyId || !secretAccessKey) return { status: 'needs-keys', entry };
 
   return {
     status: 'ready',
     accessKeyId,
     secretAccessKey,
     ...(sessionToken ? { sessionToken } : {}),
-    entry: { name, endpoint, region, bucket, pathStyle, storageClass, notes },
+    entry,
   };
 }
 
-/** Splits a parsed export into what can be imported and what cannot. */
-export function partitionGaleonProfiles(
-  file: GaleonExportFile,
-): { ready: GaleonMapped[]; skipped: GaleonSkippedEntry[] } {
-  const ready: GaleonMapped[] = [];
+function protocolOf(profile: GaleonProfile): string {
+  return (cleanOrNull(profile.protocol) ?? 's3').toLowerCase();
+}
+
+/** Splits a parsed export into what can be imported, what still needs keys and what cannot come across. */
+export function partitionGaleonProfiles(file: GaleonExportFile): {
+  ready: Extract<GaleonMapped, { status: 'ready' }>[];
+  needsKeys: GaleonPreviewEntry[];
+  skipped: GaleonSkippedEntry[];
+} {
+  const ready: Extract<GaleonMapped, { status: 'ready' }>[] = [];
+  const needsKeys: GaleonPreviewEntry[] = [];
   const skipped: GaleonSkippedEntry[] = [];
   for (const profile of file.profiles) {
     const mapped = mapGaleonProfile(profile);
     if (mapped.status === 'ready') ready.push(mapped);
+    else if (mapped.status === 'needs-keys') needsKeys.push(mapped.entry);
     else skipped.push(mapped.skipped);
   }
-  return { ready, skipped };
+  return { ready, needsKeys, skipped };
 }
 
-/** True when any profile in the file carries credentials. */
+/** True when the file holds a secret of any protocol, so the dialog can warn about the file itself. */
 export function galeonExportIncludesSecrets(file: GaleonExportFile): boolean {
   if (file.includesSecrets) return true;
   return file.profiles.some((profile) => {
-    const protocol = (trimmedOrNull(profile.protocol) ?? 's3').toLowerCase();
+    // Outside S3, Galeon keeps the password or account key in `secretKey`.
+    const hasSecret = cleanOrNull(profile.secretKey) !== null;
     return (
-      protocol === 's3' &&
-      trimmedOrNull(profile.accessKey) !== null &&
-      trimmedOrNull(profile.secretKey) !== null
+      (protocolOf(profile) === 's3' ? hasSecret && cleanOrNull(profile.accessKey) !== null : hasSecret) ||
+      cleanOrNull(profile.sshTunnel?.password) !== null
     );
   });
 }
@@ -324,19 +372,13 @@ export function galeonExportIncludesSecrets(file: GaleonExportFile): boolean {
  */
 export async function buildGaleonPreview(text: string): Promise<GaleonImportPreview> {
   const file = parseGaleonExportFile(text);
-  const importable: GaleonPreviewEntry[] = [];
-  const skipped: GaleonSkippedEntry[] = [];
-
-  for (const profile of file.profiles) {
-    const mapped = mapGaleonProfile(profile);
-    if (mapped.status === 'ready') importable.push(mapped.entry);
-    else skipped.push(mapped.skipped);
-  }
+  const { ready, needsKeys, skipped } = partitionGaleonProfiles(file);
 
   return {
     contentHash: await sha256Hex(text),
     total: file.profiles.length,
-    importable,
+    importable: ready.map((mapped) => mapped.entry),
+    needsKeys,
     skipped,
     includesSecrets: galeonExportIncludesSecrets(file),
   };
@@ -365,15 +407,9 @@ export async function prepareGaleonImport(
   }
 
   const rows: PreparedConnectionRow[] = [];
-  const skipped: GaleonSkippedEntry[] = [];
+  const { ready, skipped } = partitionGaleonProfiles(file);
 
-  for (const profile of file.profiles) {
-    const mapped = mapGaleonProfile(profile);
-    if (mapped.status !== 'ready') {
-      skipped.push(mapped.skipped);
-      continue;
-    }
-
+  for (const mapped of ready) {
     const encryptedCredentials = await encrypt({
       accessKeyId: mapped.accessKeyId,
       secretAccessKey: mapped.secretAccessKey,

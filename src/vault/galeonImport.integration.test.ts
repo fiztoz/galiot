@@ -5,6 +5,7 @@ import { runMigrations } from '../db/migrations';
 import { insertSealedConnections } from './repository';
 import { VaultManager } from './vault';
 import { buildGaleonPreview, prepareGaleonImport } from './galeonImport';
+import { importGaleonFiles, previewGaleonFiles } from './galeonBatch';
 import { S3Client } from '../s3/client';
 import type { AppDB } from '../db/client';
 
@@ -130,8 +131,7 @@ describe('Galeon import end to end', () => {
     expect(row.name).toBe('Imported MinIO');
     expect(row.bucket).toBe(BUCKET);
     expect(row.endpoint).toBe(`http://127.0.0.1:${port}`);
-    // An IP endpoint cannot use virtual-hosted addressing, so the mapper must
-    // have chosen path-style even though Galeon left the flag unset.
+    // Galeon left the flag unset, which there means path-style.
     expect(row.path_style).toBe(true);
 
     // 4. The sealed blob decrypts back to exactly the exported keys.
@@ -194,7 +194,7 @@ describe('Galeon import end to end', () => {
     await db.close();
   });
 
-  test('profiles without credentials are reported, not imported', async () => {
+  test('profiles without credentials ask for keys and are not saved without them', async () => {
     const db = await PGlite.create(undefined, { extensions: { pg_trgm } });
     await runMigrations(db);
     // The app talks to PGlite through a worker; in-process PGlite satisfies the
@@ -202,7 +202,7 @@ describe('Galeon import end to end', () => {
     const appDb = db as unknown as AppDB;
     const { vault } = await VaultManager.create('third passphrase');
 
-    // Exactly what Galeon writes when the user does not tick "include secrets".
+    // Exactly what Galeon writes when the user does not tick "Include secrets".
     const text = JSON.stringify({
       format: 'galeon.profiles',
       version: 1,
@@ -223,7 +223,8 @@ describe('Galeon import end to end', () => {
     const preview = await buildGaleonPreview(text);
     expect(preview.includesSecrets).toBe(false);
     expect(preview.importable).toHaveLength(0);
-    expect(preview.skipped[0]?.reason).toMatch(/include credentials/);
+    expect(preview.skipped).toEqual([]);
+    expect(preview.needsKeys.map((entry) => entry.name)).toEqual(['No keys']);
 
     const prepared = await prepareGaleonImport(
       text,
@@ -235,6 +236,44 @@ describe('Galeon import end to end', () => {
 
     const rows = await db.query('SELECT * FROM profiles');
     expect(rows.rows).toHaveLength(0);
+
+    vault.lock();
+    await db.close();
+  });
+
+  test('several files import together, and a failing file leaves none of its rows behind', async () => {
+    const db = await PGlite.create(undefined, { extensions: { pg_trgm } });
+    await runMigrations(db);
+    const appDb = db as unknown as AppDB;
+    const { vault } = await VaultManager.create('fourth passphrase');
+
+    const file = (fileName: string, ...names: string[]) => {
+      const doc = JSON.parse(galeonExport(`127.0.0.1:${port}`)) as { profiles: Record<string, unknown>[] };
+      doc.profiles = names.map((name) => ({ ...doc.profiles[0], name }));
+      return new File([JSON.stringify(doc)], fileName);
+    };
+
+    const previews = await previewGaleonFiles(
+      [file('a.json', 'A1', 'A2'), new File(['{'], 'broken.json'), file('clash.json', 'C1', 'C2'), file('b.json', 'B1')],
+      async (f) => buildGaleonPreview(await f.text()),
+    );
+    const results = await importGaleonFiles(previews, {
+      prepare: async (f, hash) => {
+        // Both rows of clash.json get one id, so its second insert hits the primary key.
+        const newId = f.name === 'clash.json' ? () => 'same-id' : undefined;
+        return prepareGaleonImport(await f.text(), hash, (credentials) => vault.encryptCredentials(credentials), newId);
+      },
+      insert: (prepared) => insertSealedConnections(appDb, prepared.rows),
+    });
+
+    expect(results.map((entry) => [entry.fileName, entry.status])).toEqual([
+      ['a.json', 'done'],
+      ['broken.json', 'failed'],
+      ['clash.json', 'failed'],
+      ['b.json', 'done'],
+    ]);
+    const rows = await db.query<{ name: string }>('SELECT name FROM profiles ORDER BY name');
+    expect(rows.rows.map((row) => row.name)).toEqual(['A1', 'A2', 'B1']);
 
     vault.lock();
     await db.close();

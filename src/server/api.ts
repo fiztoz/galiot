@@ -182,7 +182,7 @@ function sessionMaterial(
     return { ok: false, detail: 'Too many or too large custom headers.' };
   }
   try {
-    buildS3Url({ endpoint, bucket, pathStyle: body.pathStyle === true });
+    buildS3Url({ endpoint, bucket, pathStyle: body.pathStyle !== false });
   } catch {
     return { ok: false, detail: 'Invalid bucket name for this addressing style.' };
   }
@@ -192,7 +192,7 @@ function sessionMaterial(
       endpoint: endpoint.replace(/\/+$/, ''),
       region,
       bucket,
-      pathStyle: body.pathStyle === true,
+      pathStyle: body.pathStyle !== false,
       verifyEditorWrites: body.verifyEditorWrites === true,
       headers: parseStoredHeaders(body.headers),
       accessKeyId,

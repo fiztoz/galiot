@@ -7,7 +7,7 @@
  * the accessibility contract: dialog role, modality, labelled heading, associated
  * input labels, and named actions. No credentials, no network, no browser.
  */
-import { afterAll, describe, expect, test } from 'bun:test';
+import { afterAll, describe, expect, spyOn, test } from 'bun:test';
 import { PGliteProvider } from '@electric-sql/pglite-react';
 import { Window } from 'happy-dom';
 import { act, type ReactElement } from 'react';
@@ -30,6 +30,9 @@ import { BuildMismatchScreen } from './BuildMismatchScreen';
 import { DatabaseUpgradeFailedScreen, DatabaseUpgradeScreen } from './DatabaseUpgradeScreen';
 import type { AppDB } from '../db/client';
 import type { TransferTaskRow } from '../transfer/manager';
+import * as repository from '../vault/repository';
+import { vaultService } from '../vault/vaultService';
+import { buildGaleonPreview, prepareGaleonImport } from '../vault/galeonImport';
 
 const window = new Window();
 // Minimal DOM globals for react-dom/client and the focus trap.
@@ -81,6 +84,23 @@ const profile = {
   path_style: true,
   custom_headers: null,
 } as unknown as ConnectionRow;
+
+/** Lets file reads and hashing finish. Waits for the outcome, not a fixed time, so a busy machine is fine. */
+async function waitFor(done: () => boolean) {
+  for (let i = 0; i < 1000 && !done(); i++) {
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 5)); });
+  }
+  expect(done()).toBe(true);
+}
+
+/** Selects files the way the picker does: sets the list, then fires change. */
+async function chooseFiles(input: HTMLInputElement, files: File[], done: () => boolean) {
+  Object.defineProperty(input, 'files', { value: files, configurable: true });
+  act(() => { input.dispatchEvent(new window.Event('change', { bubbles: true }) as unknown as Event); });
+  await waitFor(done);
+}
+
+const jsonFile = (name: string, content: unknown) => new File([JSON.stringify(content)], name, { type: 'application/json' });
 
 describe('delete confirmation', () => {
   const setInputValue = (input: HTMLInputElement, value: string) => {
@@ -335,6 +355,9 @@ describe('rendered dialog accessibility', () => {
     expect(pathStyle?.type).toBe('checkbox');
     expect(pathStyle?.className).toContain('h-full w-full');
     expect(pathStyle?.labels?.[0]?.textContent).toContain('Path-style addressing');
+    expect(pathStyle?.checked).toBe(true);
+    // The default needs no attention, so the advanced section stays closed.
+    expect(pathStyle?.closest('details')?.open).toBe(false);
 
     const verifyEditor = el.querySelector<HTMLInputElement>('#conn-verify-editor-writes');
     expect(verifyEditor?.type).toBe('checkbox');
@@ -464,7 +487,7 @@ describe('rendered dialog accessibility', () => {
 
   test('GaleonImportDialog is a labelled modal only rendered when open', () => {
     const el = render(
-      <GaleonImportDialog db={{} as AppDB} open={true} onClose={() => {}} />,
+      <GaleonImportDialog db={{} as AppDB} open={true} onClose={() => {}} onAddKeys={() => {}} />,
     );
     const dialog = el.querySelector('[role="dialog"]');
     expect(dialog).not.toBeNull();
@@ -473,6 +496,165 @@ describe('rendered dialog accessibility', () => {
     expect(labelledby).toBe('galeon-import-title');
     expect(el.querySelector(`#${labelledby}`)?.textContent).toBe('Import from Galeon');
     expect(el.querySelector('button[aria-label="Close import dialog"]')).not.toBeNull();
+  });
+
+  test('GaleonImportDialog imports several files and reports each one by name', async () => {
+    const galeon = (name: string, ...profiles: Record<string, unknown>[]) => jsonFile(name, {
+      format: 'galeon.profiles', version: 1, includesSecrets: true,
+      profiles: profiles.map((extra) => ({
+        protocol: 's3', endpoint: 'https://s3.example.com', region: 'us-east-1',
+        bucket: 'b', accessKey: 'AKIAEXAMPLE', secretKey: 'super-secret', ...extra,
+      })),
+    });
+    const call = spyOn(vaultService, 'call').mockImplementation((async (method: string, params: { file: File; expectedHash: string }) => {
+      const text = await params.file.text();
+      return method === 'galeon.preview'
+        ? buildGaleonPreview(text)
+        : { ...(await prepareGaleonImport(text, params.expectedHash, async () => ({ iv: 'iv', ciphertext: 'sealed' }))), generation: 'g1' };
+    }) as never);
+    const saved: unknown[] = [];
+    const db = { transaction: async (run: (tx: unknown) => Promise<void>) => run({
+      query: async (sql: string, params: unknown[]) => {
+        if (sql.includes('FROM _meta')) {
+          return { rows: [['salt', 's'], ['wrapped_dek', 'w'], ['vault_generation', 'g1']].map(([key, value]) => ({ key, value })) };
+        }
+        if (params[1] === 'Unsaveable') throw new Error('disk full');
+        saved.push(params[1]);
+        return { rows: [] };
+      },
+    }) } as unknown as AppDB;
+    try {
+      const counts: number[] = [];
+      const handedOver: string[] = [];
+      const el = render(<GaleonImportDialog db={db} open onClose={() => {}} onImported={(count) => counts.push(count)}
+        onAddKeys={(connections) => handedOver.push(...connections.map(({ fileName, entry }) => `${fileName}: ${entry.name}`))} />);
+      const input = el.querySelector<HTMLInputElement>('input[type="file"]')!;
+      expect(input.multiple).toBe(true);
+
+      // Nothing readable: stay on the chooser and say why.
+      await chooseFiles(input, [new File(['nope'], 'broken.json')], () => el.querySelector('[role="alert"]') !== null);
+      expect(el.querySelector('[role="alert"]')?.textContent).toContain('broken.json: That file is not valid JSON.');
+      expect(el.textContent).toContain('Choose Galeon exports');
+
+      await chooseFiles(input, [
+        galeon('a.json', { name: 'One' }, { name: 'Two' }, { name: 'Tunnel', protocol: 'sftp' }),
+        new File(['nope'], 'broken.json'),
+        galeon('locked.json', { name: 'Unsaveable' }),
+        galeon('b.json', { name: 'Three' }, { name: 'Keyless', accessKey: undefined, secretKey: undefined }),
+      ], () => el.querySelectorAll('section').length === 3);
+      expect(el.textContent).toContain('4 of 6 connections from 3 files ready to import');
+      expect(el.querySelector('[role="alert"]')?.textContent).toContain('1 file cannot be imported');
+      expect([...el.querySelectorAll('section')].map((section) => section.getAttribute('aria-label'))).toEqual(['a.json', 'locked.json', 'b.json']);
+      expect(el.textContent).toContain('1 connection exported without keys');
+      expect(el.innerHTML).not.toContain('super-secret');
+
+      const importButton = [...el.querySelectorAll('button')].find((b) => b.textContent?.includes('Import 4 connections'))!;
+      act(() => importButton.click());
+      await waitFor(() => el.querySelector('[role="status"]') !== null);
+      expect(saved).toEqual(['One', 'Two', 'Three']);
+      expect(counts).toEqual([3]);
+      expect(el.querySelector('[role="status"]')?.textContent).toContain('Imported 3 connections from 2 of 4 files');
+      const lines = [...el.querySelector('ul[aria-label="Result for each file"]')!.children].map((li) => li.textContent);
+      expect(lines).toHaveLength(4);
+      expect(lines[0]).toContain('a.json: 2 imported, 1 skipped');
+      expect(lines[0]).toContain('SFTP');
+      expect(lines[1]).toBe('broken.json: not imported. That file is not valid JSON.');
+      expect(lines[2]).toBe('locked.json: not imported. disk full');
+      expect(lines[3]).toBe('b.json: 1 imported, 1 without keys');
+
+      const button = (label: string) => [...el.querySelectorAll('button')].find((b) => b.textContent?.includes(label));
+      act(() => button('Enter keys for 1 connection')!.click());
+      expect(handedOver).toEqual(['b.json: Keyless']);
+
+      // With nothing to import directly, the preview goes straight to the keys.
+      handedOver.length = 0;
+      await chooseFiles(input, [galeon('bare.json', { name: 'Bare', accessKey: undefined, secretKey: undefined })],
+        () => el.querySelector('section[aria-label="bare.json"]') !== null);
+      expect(button('Import 0')).toBeUndefined();
+      act(() => button('Enter keys for 1 connection')!.click());
+      expect(handedOver).toEqual(['bare.json: Bare']);
+    } finally {
+      call.mockRestore();
+    }
+  });
+
+  test('several shared connection files open one form each and bad ones are named', async () => {
+    const rows = { rows: [], fields: [], totalCount: 0 };
+    const db = { live: { query: async (_sql: string, _params: unknown, notify: (value: typeof rows) => void) => {
+      notify(rows);
+      return { unsubscribe() {} };
+    } } } as unknown as AppDB;
+    const el = render(<PGliteProvider db={db}><ConnectionsView db={db} /></PGliteProvider>);
+    await act(async () => {});
+    const shared = (name: string) => jsonFile(`${name}.json`, {
+      kind: 'galiot.connection', version: 1, name, endpoint: 'https://s3.example.com', region: 'us-east-1', bucket: `${name}-bucket`, pathStyle: true, headers: {},
+    });
+    const input = el.querySelector<HTMLInputElement>('input[type="file"]')!;
+    expect(input.multiple).toBe(true);
+    const dialogOpen = () => el.querySelector('[role="dialog"]') !== null;
+    await chooseFiles(input, [shared('first'), new File(['nope'], 'broken.json'), shared('second')], dialogOpen);
+
+    const name = () => el.querySelector<HTMLInputElement>('#conn-name')?.value;
+    const close = () => act(() => el.querySelector<HTMLButtonElement>('button[aria-label="Close dialog"]')!.click());
+    expect(name()).toBe('first');
+    expect(el.textContent).toContain('File 1 of 2: first.json.');
+    expect(el.querySelector('ul[aria-label="Files that were not imported"]')?.textContent).toContain('broken.json: This is not JSON');
+    close();
+    expect(name()).toBe('second');
+    expect(el.textContent).toContain('File 2 of 2: second.json.');
+    close();
+    expect(el.querySelector('[role="dialog"]')).toBeNull();
+
+    // One file alone behaves as before: a prefilled form and no file counter.
+    await chooseFiles(input, [shared('only')], dialogOpen);
+    expect(name()).toBe('only');
+    expect(el.textContent).not.toContain('File 1 of 1');
+    expect(el.querySelector('ul[aria-label="Files that were not imported"]')).toBeNull();
+    close();
+    expect(el.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  test('Galeon connections without keys open prefilled forms and keep their storage class', async () => {
+    const rows = { rows: [], fields: [], totalCount: 0 };
+    const db = { live: { query: async (_sql: string, _params: unknown, notify: (value: typeof rows) => void) => {
+      notify(rows);
+      return { unsubscribe() {} };
+    } } } as unknown as AppDB;
+    const call = spyOn(vaultService, 'call').mockImplementation((async (_method: string, params: { file: File }) =>
+      buildGaleonPreview(await params.file.text())) as never);
+    const create = spyOn(repository, 'createConnection').mockResolvedValue('id');
+    try {
+      const el = render(<PGliteProvider db={db}><ConnectionsView db={db} /></PGliteProvider>);
+      await act(async () => {});
+      act(() => el.querySelector<HTMLButtonElement>('button[aria-label="Import connection"]')!.click());
+      act(() => [...el.querySelectorAll('button')].find((b) => b.textContent === 'Galeon export')!.click());
+      const bare = (name: string) => ({ name, protocol: 's3', endpoint: 'https://s3.example.com', region: 'us-east-1', bucket: `${name}-bucket`, storageClass: 'GLACIER' });
+      await chooseFiles(el.querySelector<HTMLInputElement>('input[aria-label="Select Galeon profile exports"]')!, [
+        jsonFile('galeon.json', { format: 'galeon.profiles', version: 1, includesSecrets: false, profiles: [bare('first'), bare('second')] }),
+      ], () => el.querySelector('section') !== null);
+      act(() => [...el.querySelectorAll('button')].find((b) => b.textContent?.includes('Enter keys for 2 connections'))!.click());
+
+      const field = (id: string) => el.querySelector<HTMLInputElement>(`#${id}`)!;
+      const type = (input: HTMLInputElement, value: string) => act(() => {
+        Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value')?.set?.call(input, value);
+        input.dispatchEvent(new window.Event('input', { bubbles: true }) as unknown as Event);
+      });
+      expect(field('conn-name').value).toBe('first');
+      expect(el.textContent).toContain('Connection 1 of 2, from galeon.json.');
+      type(field('conn-access-key'), 'AKIATYPED');
+      type(field('conn-secret-key'), 'typed-secret');
+      act(() => { el.querySelector('form')!.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }) as unknown as Event); });
+      await waitFor(() => field('conn-name').value === 'second');
+      expect(create.mock.calls.map(([, input]) => [input.name, input.bucket, input.pathStyle, input.accessKeyId, input.storageClass]))
+        .toEqual([['first', 'first-bucket', true, 'AKIATYPED', 'GLACIER']]);
+
+      // The next form is prefilled, and the keys typed for the first are gone.
+      expect(field('conn-name').value).toBe('second');
+      expect(field('conn-secret-key').value).toBe('');
+    } finally {
+      call.mockRestore();
+      create.mockRestore();
+    }
   });
 
   test('BuildMismatchScreen names the other-tab problem and offers a focusable Reload button', () => {

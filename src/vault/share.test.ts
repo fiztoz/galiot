@@ -73,6 +73,12 @@ describe('connection share', () => {
     expect(() => parseConnectionShare(JSON.stringify({ ...base, bucket: '' }))).toThrow(/bucket/);
   });
 
+  test('a file that does not say is path-style; an explicit false is kept', () => {
+    const { pathStyle: _omitted, ...unspecified } = JSON.parse(connectionShareText(row)) as Record<string, unknown>;
+    expect(parseConnectionShare(JSON.stringify(unspecified)).pathStyle).toBe(true);
+    expect(parseConnectionShare(JSON.stringify({ ...unspecified, pathStyle: false })).pathStyle).toBe(false);
+  });
+
   test('re-screens headers from a hand-edited file', () => {
     const base = JSON.parse(connectionShareText(row)) as Record<string, unknown>;
     const parsed = parseConnectionShare(JSON.stringify({

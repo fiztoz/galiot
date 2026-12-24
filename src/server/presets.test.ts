@@ -29,7 +29,7 @@ function metaPayload(html: string): { endpoint: string; region: string; pathStyl
 
 describe('presetsFromEnv', () => {
   test('nothing set means no presets', () => {
-    expect(presetsFromEnv({})).toEqual({ endpoint: '', region: '', pathStyle: false });
+    expect(presetsFromEnv({})).toEqual({ endpoint: '', region: '', pathStyle: true });
   });
 
   test('a company preset round-trips', () => {
@@ -41,7 +41,8 @@ describe('presetsFromEnv', () => {
     expect(presets).toEqual({ endpoint: 'https://s3.example.com', region: 'eu-central-1', pathStyle: true });
   });
 
-  test('path-style accepts 1/true only', () => {
+  test('path-style is on unless it is set to something other than 1/true', () => {
+    expect(presetsFromEnv({ [PRESET_PATH_STYLE_ENV]: ' ' }).pathStyle).toBe(true);
     expect(presetsFromEnv({ [PRESET_PATH_STYLE_ENV]: 'true' }).pathStyle).toBe(true);
     expect(presetsFromEnv({ [PRESET_PATH_STYLE_ENV]: '0' }).pathStyle).toBe(false);
     expect(presetsFromEnv({ [PRESET_PATH_STYLE_ENV]: 'yes' }).pathStyle).toBe(false);
@@ -95,7 +96,7 @@ describe('injectPresets', () => {
     expect(metaPayload(injectPresets(SHELL, presetsFromEnv({})))).toEqual({
       endpoint: '',
       region: '',
-      pathStyle: false,
+      pathStyle: true,
     });
   });
 

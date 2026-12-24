@@ -18,7 +18,7 @@ import { diagnoseConnection } from '../s3/connectionDiagnosis';
 import { normalizeEndpoint } from '../s3/url';
 import { assertConnectionEndpoint } from '../s3/endpoint';
 import { getProxyToken } from '../server/session';
-import type { ConnectionShare } from '../vault/share';
+import type { ConnectionDraft } from '../vault/share';
 import { useFocusTrap } from '../lib/useFocusTrap';
 import { Checkbox } from './Checkbox';
 
@@ -28,8 +28,10 @@ interface ConnectionDialogProps {
   onClose: () => void;
   /** When set, the dialog edits this connection instead of creating one. */
   editing?: ConnectionRow | null;
-  /** Prefill for an imported secret-free connection share. Keys stay blank. */
-  draft?: ConnectionShare | null;
+  /** Prefill for an imported connection that came without keys. Keys stay blank. */
+  draft?: ConnectionDraft | null;
+  /** Says where the draft came from and how many are left to fill in. */
+  draftNote?: string;
   /** Called after an edit is saved. */
   onSaved?: () => void;
 }
@@ -78,7 +80,7 @@ const EMPTY_FORM: FormState = {
   headers: [],
 };
 
-export function ConnectionDialog({ db, open, onClose, editing, draft, onSaved }: ConnectionDialogProps) {
+export function ConnectionDialog({ db, open, onClose, editing, draft, draftNote, onSaved }: ConnectionDialogProps) {
   const [form, setForm] = useState<FormState>(EMPTY_FORM);
   const [error, setError] = useState<string | null>(null);
   const [test, setTest] = useState<TestState>({ status: 'idle' });
@@ -145,11 +147,10 @@ export function ConnectionDialog({ db, open, onClose, editing, draft, onSaved }:
     setBuckets(null);
     setBucketsError(null);
     setAdvancedOpen(
-      Boolean(editing?.path_style) ||
+      // Open on anything that differs from a plain new connection, so it is not missed.
+      (editing ? !editing.path_style : draft ? !draft.pathStyle : !PRESETS.pathStyle) ||
         Object.keys(parseStoredHeaders(editing?.custom_headers)).length > 0 ||
-        Boolean(draft?.pathStyle) ||
-        Object.keys(draft?.headers ?? {}).length > 0 ||
-        (!editing && PRESETS.pathStyle),
+        Object.keys(draft?.headers ?? {}).length > 0,
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, editingId]);
@@ -414,6 +415,7 @@ export function ConnectionDialog({ db, open, onClose, editing, draft, onSaved }:
             accessKeyId: form.accessKeyId.trim(),
             secretAccessKey: form.secretAccessKey.trim(),
             sessionToken: form.sessionToken.trim() || undefined,
+            ...(draft?.storageClass ? { storageClass: draft.storageClass } : {}),
           });
         }
 
@@ -426,7 +428,7 @@ export function ConnectionDialog({ db, open, onClose, editing, draft, onSaved }:
         setSaving(false);
       }
     },
-    [buildPayload, db, editing, form, isEdit, onClose, onSaved],
+    [buildPayload, db, draft, editing, form, isEdit, onClose, onSaved],
   );
 
   if (!open) return null;
@@ -455,6 +457,9 @@ export function ConnectionDialog({ db, open, onClose, editing, draft, onSaved }:
                 ? 'Stored keys stay unless you replace both of them.'
                 : 'The server running Galiot connects to this bucket. Your browser does not.'}
             </p>
+            {!isEdit && draftNote && (
+              <p className="mt-1 text-xs text-teal-700 dark:text-teal-400 break-words">{draftNote}</p>
+            )}
           </div>
           <button
             type="button"
@@ -622,7 +627,7 @@ export function ConnectionDialog({ db, open, onClose, editing, draft, onSaved }:
               >
                 Path-style addressing
                 <span className="block text-zinc-500 dark:text-zinc-400">
-                  Required for most MinIO and on-premises endpoints.
+                  Puts the bucket in the path. Turn it off only if your provider needs the bucket in the hostname.
                 </span>
               </Checkbox>
               {droppedHeaders.length > 0 && (

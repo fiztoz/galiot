@@ -1,8 +1,12 @@
 import { afterEach, describe, expect, spyOn, test } from 'bun:test';
+import { PGlite } from '@electric-sql/pglite';
+import { pg_trgm } from '@electric-sql/pglite/contrib/pg_trgm';
 import { Window } from 'happy-dom';
 import { act } from 'react';
 import type { Root } from 'react-dom/client';
-import type { AppDB, ConnectionRow } from '../db/client';
+import { PROFILE_SELECT_COLUMNS, type AppDB, type ConnectionRow } from '../db/client';
+import { runMigrations } from '../db/migrations';
+import { buildGaleonPreview, prepareGaleonImport } from '../vault/galeonImport';
 import * as repository from '../vault/repository';
 import type { ConnectionShare } from '../vault/share';
 import { ConnectionDialog } from './ConnectionDialog';
@@ -127,4 +131,35 @@ describe('custom headers in the connection dialog', () => {
     expect(container.textContent).toContain('x-amz-acl');
     expect(container.textContent).not.toContain('x-tenant-id (');
   });
+});
+
+describe('path-style after a Galeon import', () => {
+  // Galeon writes null when its "Virtual host style" switch is off, and true when it is on.
+  for (const [useVirtualHostStyle, pathStyle] of [[null, true], [true, false]] as const) {
+    test(`virtual host style ${useVirtualHostStyle ? 'on' : 'off'} in Galeon opens with path-style ${pathStyle ? 'ticked' : 'unticked'}`, async () => {
+      const store = await PGlite.create(undefined, { extensions: { pg_trgm } });
+      try {
+        await runMigrations(store);
+        const text = JSON.stringify({
+          format: 'galeon.profiles', version: 1, includesSecrets: true,
+          profiles: [{
+            id: 'p1', name: 'Gateway', protocol: 's3', endpoint: 'https://s3.example.com', region: 'us-east-1',
+            bucket: 'archive', accessKey: 'AKIAEXAMPLE', secretKey: 'example-secret', useVirtualHostStyle,
+          }],
+        });
+        const { contentHash } = await buildGaleonPreview(text);
+        const prepared = await prepareGaleonImport(text, contentHash, async () => ({ iv: 'iv', ciphertext: 'sealed' }));
+        await repository.insertSealedConnections(store as unknown as AppDB, prepared.rows);
+        const saved = await store.query<ConnectionRow>(`SELECT ${PROFILE_SELECT_COLUMNS} FROM profiles`);
+
+        const container = await mount({ editing: saved.rows[0]! });
+        const checkbox = container.querySelector<HTMLInputElement>('#conn-path-style')!;
+        expect(checkbox.checked).toBe(pathStyle);
+        // The setting that differs from the default is the one shown without a click.
+        expect(checkbox.closest('details')!.open).toBe(!pathStyle);
+      } finally {
+        await store.close();
+      }
+    }, 30_000); // starting PGlite is slow on a busy machine
+  }
 });

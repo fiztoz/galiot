@@ -148,11 +148,15 @@ describe('mapGaleonProfile', () => {
   });
 
   test('skips non-S3 protocols with a clear reason', () => {
-    for (const protocol of ['sftp', 'ftp', 'ftps']) {
+    // Every other protocol in Galeon's list.
+    const names = {
+      sftp: 'SFTP', ftp: 'FTP', ftps: 'FTPS', webdav: 'WebDAV', azure: 'Azure Blob Storage', gcs: 'Google Cloud Storage',
+    };
+    for (const [protocol, label] of Object.entries(names)) {
       const mapped = mapGaleonProfile(s3Profile({ protocol, name: 'Tunneled' }));
       expect(mapped.status).toBe('skipped');
       if (mapped.status === 'skipped') {
-        expect(mapped.skipped.reason).toContain(protocol.toUpperCase());
+        expect(mapped.skipped.reason).toContain(`uses ${label}.`);
         expect(mapped.skipped.name).toBe('Tunneled');
       }
     }
@@ -163,26 +167,51 @@ describe('mapGaleonProfile', () => {
     expect(mapped.status === 'skipped' && mapped.skipped.reason).toMatch(/bucket/i);
   });
 
-  test('skips profiles whose credentials were not exported', () => {
-    const withoutSecrets = mapGaleonProfile(
-      s3Profile({ accessKey: undefined, secretKey: undefined, hasSavedCredentials: true }),
-    );
-    expect(withoutSecrets.status).toBe('skipped');
-    if (withoutSecrets.status === 'skipped') {
-      expect(withoutSecrets.skipped.reason).toMatch(/include credentials/i);
+  test('a profile exported without its keys asks for them instead of being skipped', () => {
+    const cases: Partial<GaleonProfile>[] = [
+      { accessKey: undefined, secretKey: undefined }, // "Include secrets" off: the keys are absent
+      { secretKey: undefined }, // half a pair counts as none, as in Galeon
+      { accessKey: undefined },
+      { accessKey: '', secretKey: '   ' },
+    ];
+    for (const overrides of cases) {
+      const mapped = mapGaleonProfile(s3Profile({ storageClass: 'GLACIER', ...overrides }));
+      expect(mapped.status).toBe('needs-keys');
+      if (mapped.status !== 'needs-keys') continue;
+      expect(mapped.entry).toMatchObject({ name: 'Prod', bucket: 'my-bucket', storageClass: 'GLACIER' });
+      expect(JSON.stringify(mapped)).not.toMatch(/AKIAEXAMPLE|super-secret/);
     }
   });
 
-  test('skips a half-present credential pair', () => {
-    const onlyKey = mapGaleonProfile(s3Profile({ secretKey: undefined }));
-    expect(onlyKey.status).toBe('skipped');
-    const onlySecret = mapGaleonProfile(s3Profile({ accessKey: undefined }));
-    expect(onlySecret.status).toBe('skipped');
+  test('cleans copy-paste leftovers the way Galeon does when it connects', () => {
+    const mapped = mapGaleonProfile(
+      s3Profile({
+        accessKey: '\u200b"AKIAEXAMPLE" ',
+        secretKey: '\u2060super-secret\u200d',
+        bucket: `'${'my-bucket'}'`,
+        endpoint: 'https://s3.example.com/my-bucket/',
+      }),
+    );
+    expect(mapped.status).toBe('ready');
+    if (mapped.status !== 'ready') return;
+    expect(mapped.accessKeyId).toBe('AKIAEXAMPLE');
+    expect(mapped.secretAccessKey).toBe('super-secret');
+    expect(mapped.entry.bucket).toBe('my-bucket');
+    expect(mapped.entry.endpoint).toBe('https://s3.example.com');
   });
 
-  test('treats empty-string credentials as absent', () => {
-    const mapped = mapGaleonProfile(s3Profile({ accessKey: '', secretKey: '   ' }));
-    expect(mapped.status).toBe('skipped');
+  test('keeps an endpoint whose host happens to equal the bucket name', () => {
+    const bucket = 'localhost';
+    const mapped = mapGaleonProfile(s3Profile({ endpoint: `http://${bucket}`, bucket }));
+    expect(mapped.status === 'ready' && mapped.entry.endpoint).toBe('http://localhost');
+  });
+
+  test('says what an SSH tunnel or a bandwidth limit means here, without leaking the tunnel password', () => {
+    const embedded = mapGaleonProfile(s3Profile({ sshTunnel: { password: 'tunnel-pass' }, maxBandwidth: 1000 }));
+    expect(embedded.status === 'ready' && embedded.entry.notes.join(' ')).toMatch(/SSH tunnel.*bandwidth/);
+    expect(JSON.stringify(embedded)).not.toContain('tunnel-pass');
+    const referenced = mapGaleonProfile(s3Profile({ sshTunnelProfileId: 't1', bandwidthRules: [{}] }));
+    expect(referenced.status === 'ready' && referenced.entry.notes).toHaveLength(2);
   });
 
   test('infers the AWS endpoint when the export has none, and says so', () => {
@@ -240,11 +269,14 @@ describe('mapGaleonProfile', () => {
     expect(mapped.status === 'ready' && mapped.entry.notes.join(' ')).toMatch(/path-style/);
   });
 
-  test('infers path-style for an IP endpoint when Galeon left it unset', () => {
-    const mapped = mapGaleonProfile(
-      s3Profile({ endpoint: 'http://192.168.1.10:9000', useVirtualHostStyle: null }),
-    );
-    expect(mapped.status === 'ready' && mapped.entry.pathStyle).toBe(true);
+  test('uses path-style when Galeon left the flag unset, whatever the endpoint', () => {
+    // Galeon writes null when the switch is off, and connects path-style.
+    for (const endpoint of ['http://192.168.1.10:9000', 'https://s3.example.com', null]) {
+      for (const useVirtualHostStyle of [null, undefined]) {
+        const mapped = mapGaleonProfile(s3Profile({ endpoint, useVirtualHostStyle }));
+        expect(mapped.status === 'ready' && mapped.entry.pathStyle).toBe(true);
+      }
+    }
   });
 
   test('flags — but does not import — Galeon TLS verification bypass', () => {
@@ -291,12 +323,10 @@ describe('partitionGaleonProfiles', () => {
         s3Profile({ name: 'No creds', accessKey: undefined, secretKey: undefined }),
       ]),
     );
-    const { ready, skipped } = partitionGaleonProfiles(file);
-    expect(ready.map((r) => (r.status === 'ready' ? r.entry.name : '?'))).toEqual([
-      'Prod',
-      'Staging',
-    ]);
-    expect(skipped.map((s) => s.name)).toEqual(['SFTP box', 'No creds']);
+    const { ready, needsKeys, skipped } = partitionGaleonProfiles(file);
+    expect(ready.map((r) => r.entry.name)).toEqual(['Prod', 'Staging']);
+    expect(needsKeys.map((entry) => entry.name)).toEqual(['No creds']);
+    expect(skipped.map((s) => s.name)).toEqual(['SFTP box']);
   });
 
   test('an empty profiles array is valid and yields nothing', () => {
@@ -317,6 +347,16 @@ describe('galeonExportIncludesSecrets', () => {
     expect(galeonExportIncludesSecrets(file)).toBe(true);
   });
 
+  test('detects a password or tunnel password that is not an S3 key pair', () => {
+    for (const profile of [
+      s3Profile({ protocol: 'sftp', accessKey: undefined, secretKey: 'pw' }),
+      s3Profile({ accessKey: undefined, secretKey: undefined, sshTunnel: { password: 'pw' } }),
+    ]) {
+      const file = parseGaleonExportFile(envelope([profile], { includesSecrets: false }));
+      expect(galeonExportIncludesSecrets(file)).toBe(true);
+    }
+  });
+
   test('reports false when a credential-free export has no secrets', () => {
     const file = parseGaleonExportFile(
       envelope([s3Profile({ accessKey: undefined, secretKey: undefined })], {
@@ -324,5 +364,63 @@ describe('galeonExportIncludesSecrets', () => {
       }),
     );
     expect(galeonExportIncludesSecrets(file)).toBe(false);
+  });
+});
+
+/**
+ * The files Galeon 1.0.0-alpha.10 can produce, field for field: its Export
+ * dialog offers all or one profile, with or without "Include secrets", and
+ * `config.json` is the snapshot its own importer also reads. The envelope and
+ * version are the same in every tag from alpha.3 on.
+ */
+describe('each kind of file Galeon produces', () => {
+  const s3 = {
+    id: '6f0f', name: 'Gateway', protocol: 's3', endpoint: 'https://s3.example.com', region: null,
+    bucket: 'my-bucket', dangerDisableSslVerification: false, useVirtualHostStyle: null, storageClass: null, maxBandwidth: null,
+  };
+  const keys = { accessKey: 'AKIAEXAMPLE', secretKey: 'super-secret' };
+  const remote = { endpoint: null, region: null, dangerDisableSslVerification: null, useVirtualHostStyle: null, storageClass: null, maxBandwidth: null };
+  const others = [
+    { ...remote, id: 'a', name: 'Files', protocol: 'sftp', host: 'files.example.com', port: 22, username: 'deploy' },
+    { ...remote, id: 'b', name: 'Dav', protocol: 'webdav', endpoint: 'https://dav.example.com', username: 'deploy' },
+    { ...remote, id: 'c', name: 'Blobs', protocol: 'azure', bucket: 'my-bucket', username: 'account' },
+    { ...remote, id: 'd', name: 'Google', protocol: 'gcs', bucket: 'my-bucket', credentialPath: '/home/deploy/key.json' },
+  ];
+  const doc = (includesSecrets: boolean, profiles: object[]) => JSON.stringify(
+    { format: 'galeon.profiles', version: 1, exportedAt: '2026-12-20T05:48:31.120+00:00', includesSecrets, profiles }, null, 2);
+  const summary = async (text: string) => {
+    const preview = await buildGaleonPreview(text);
+    return {
+      importable: preview.importable.map((entry) => entry.name),
+      needsKeys: preview.needsKeys.map((entry) => entry.name),
+      skipped: preview.skipped.map((entry) => entry.name),
+      secrets: preview.includesSecrets,
+    };
+  };
+
+  test('selected profile, with secrets', async () => {
+    expect(await summary(doc(true, [{ ...s3, ...keys }])))
+      .toEqual({ importable: ['Gateway'], needsKeys: [], skipped: [], secrets: true });
+  });
+
+  test('selected profile, without secrets (the default)', async () => {
+    expect(await summary(doc(false, [s3])))
+      .toEqual({ importable: [], needsKeys: ['Gateway'], skipped: [], secrets: false });
+  });
+
+  test('all profiles, with secrets', async () => {
+    const text = doc(true, [{ ...s3, ...keys }, ...others.map((profile) => ({ ...profile, secretKey: 'pw' }))]);
+    expect(await summary(text))
+      .toEqual({ importable: ['Gateway'], needsKeys: [], skipped: ['Files', 'Dav', 'Blobs', 'Google'], secrets: true });
+  });
+
+  test('all profiles, without secrets', async () => {
+    expect(await summary(doc(false, [s3, ...others])))
+      .toEqual({ importable: [], needsKeys: ['Gateway'], skipped: ['Files', 'Dav', 'Blobs', 'Google'], secrets: false });
+  });
+
+  test('a config.json, which never holds keys', async () => {
+    const text = JSON.stringify({ profiles: [{ ...s3, sshTunnelProfileId: 't1', hasSavedCredentials: true }], presignHistory: [] });
+    expect(await summary(text)).toEqual({ importable: [], needsKeys: ['Gateway'], skipped: [], secrets: false });
   });
 });
