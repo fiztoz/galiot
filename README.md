@@ -135,7 +135,7 @@ The complete research and technical specification suite for Galiot:
 | **Local File Access** | Unrestricted `std::fs` | HTML5 File System Access API |
 | **File Editing** | Spawns external VS Code binary | Built-in CodeMirror 6 with side-by-side diff |
 | **S3 Protocol** | Direct TCP via OpenDAL | Signed HTTPS via the app server |
-| **Telemetry / Tracking**| Zero (Privacy first) | Zero (no analytics; traffic goes only to your own server and S3) |
+| **Telemetry / Tracking**| Zero (Privacy first) | Zero (traffic goes only to your own server and S3). Optional metrics, off by default, let your own Prometheus read this server's totals |
 
 ---
 

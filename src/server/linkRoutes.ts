@@ -106,7 +106,12 @@ export function linkUpstreamFailure(upstream: Response, kind: 'read' | 'write', 
 }
 
 /** Wraps a relayed body so the transfer is registered until it ends, is cancelled or is aborted. */
-function trackedBody(body: ReadableStream<Uint8Array>, signal: AbortSignal, release: () => void): ReadableStream<Uint8Array> {
+function trackedBody(
+  body: ReadableStream<Uint8Array>,
+  signal: AbortSignal,
+  release: () => void,
+  onBytes?: (count: number) => void,
+): ReadableStream<Uint8Array> {
   const reader = body.getReader();
   let finished = false;
   const finish = () => {
@@ -136,6 +141,7 @@ function trackedBody(body: ReadableStream<Uint8Array>, signal: AbortSignal, rele
           finish();
           controller.close();
         } else {
+          onBytes?.(value.byteLength);
           controller.enqueue(value);
         }
       } catch (err) {
@@ -174,7 +180,9 @@ export async function streamLink(request: Request, record: LinkRecord, token: st
     release();
     return response;
   }
-  return new Response(trackedBody(response.body, signal, release), { status: response.status, headers: response.headers });
+  const metrics = options.metrics;
+  const onBytes = metrics && ((count: number) => metrics.addBytes('download', 'link', count));
+  return new Response(trackedBody(response.body, signal, release, onBytes), { status: response.status, headers: response.headers });
 }
 
 export interface LinkRouteContext {
@@ -283,6 +291,7 @@ export async function handleLinkRoute(request: Request, url: URL, ctx: LinkRoute
     try {
       const upstream = await sendLink(claimed, 'PUT', claimed.put, headers, options, request.signal, counted?.body);
       if (!upstream.ok) return linkUpstreamFailure(upstream, 'write');
+      options.metrics?.addBytes('upload', 'link', Number(length.length));
       return relay(upstream, 'PUT');
     } catch (err) {
       if (counted?.exceeded()) return json({ ok: false, error: `This link accepts at most ${cap} bytes.` }, 413);

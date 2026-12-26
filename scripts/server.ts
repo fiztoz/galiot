@@ -9,6 +9,9 @@
  *
  * Deployment branding (optional): GALIOT_BRAND_NAME, GALIOT_BRAND_TAGLINE,
  * GALIOT_BRAND_LOGO — see src/server/branding.ts and docs/OPERATIONS.md.
+ *
+ * Metrics (optional, off by default): GALIOT_METRICS_PORT — see
+ * src/server/metrics.ts and docs/OPERATIONS.md.
  */
 
 import { resolve } from 'node:path';
@@ -20,16 +23,22 @@ import {
   logoResponseHeaders,
 } from '../src/server/branding';
 import { linkStoreFromEnv } from '../src/server/links';
+import { injectMetricsNotice, METRICS_PATH, metricsPortFromEnv, metricsResponse, ServerMetrics } from '../src/server/metrics';
 import { BRANDING_LOGO_PATH, isAppApiPath, SERVER_MAX_REQUEST_BODY_BYTES } from '../src/server/protocol';
 import { injectPresets, presetsFromEnv } from '../src/server/presets';
 import { proxyListenConfig } from '../src/server/proxy';
 import { SessionRateLimiter, sessionRateLimitFromEnv } from '../src/server/rateLimit';
 import { headersForPath } from '../src/server/securityHeaders';
+import { SessionStore } from '../src/server/sessions';
 import { CompressedAssets, contentTypeFor, isCompressible, pickEncoding, resolveStaticPath } from '../src/server/static';
 import { proxyTargetPolicyFromEnv } from '../src/server/target';
 import { s3UpstreamFromEnv } from '../src/server/upstream';
 
 const { hostname, port, gate, open, origins } = proxyListenConfig();
+const metricsPort = metricsPortFromEnv(process.env, port);
+// Undefined when metrics are off: then nothing is counted.
+const metrics = metricsPort === null ? undefined : new ServerMetrics();
+const sessions = new SessionStore();
 const sessionRateLimit = sessionRateLimitFromEnv();
 const sessionRateLimiter = sessionRateLimit > 0 ? new SessionRateLimiter(sessionRateLimit) : undefined;
 const targetPolicy = proxyTargetPolicyFromEnv();
@@ -45,9 +54,10 @@ const root = resolve(import.meta.dir, '../dist');
 const branding = brandingFromEnv();
 const presets = presetsFromEnv(process.env, targetPolicy);
 const indexFile = Bun.file(resolve(root, 'index.html'));
-const shellHtml = (await indexFile.exists())
+const deployedShell = (await indexFile.exists())
   ? injectPresets(injectBranding(await indexFile.text(), branding), presets)
   : null;
+const shellHtml = deployedShell !== null && metrics ? injectMetricsNotice(deployedShell) : deployedShell;
 const manifestFile = Bun.file(resolve(root, 'manifest.webmanifest'));
 const manifestJson = (await manifestFile.exists())
   ? brandedManifest(await manifestFile.text(), branding)
@@ -81,7 +91,7 @@ const server = Bun.serve({
     const url = new URL(request.url);
     if (isAppApiPath(url.pathname)) {
       return handleAppRequest(request, {
-        expectedToken: gate, open, listenerPort: port, listenerHost: hostname, publicOrigins: origins, targetPolicy, forward, links, sessionRateLimiter,
+        expectedToken: gate, open, listenerPort: port, listenerHost: hostname, publicOrigins: origins, targetPolicy, forward, links, sessions, sessionRateLimiter, metrics,
       });
     }
 
@@ -140,6 +150,17 @@ const server = Bun.serve({
   },
 });
 
+// The totals have their own port, so an ingress or a user of the app cannot
+// reach them. It has no gate: keep it private.
+const metricsServer = metrics && metricsPort !== null
+  ? Bun.serve({
+      hostname,
+      port: metricsPort,
+      development: false,
+      fetch: request => metricsResponse(request, metrics, sessions),
+    })
+  : undefined;
+
 const gateLabel = gate ? 'required' : open ? 'open bind' : 'not required on loopback';
 const brandLabel = branding.name === 'Galiot' && !branding.logo
   ? 'default (Galiot)'
@@ -154,6 +175,7 @@ Galiot server listening on http://${server.hostname}:${server.port}
   Branding:     ${brandLabel}
   Preset endpoint: ${presets.endpoint || 'none'}
   Share links:  ${linkStore.label}
+  Metrics:      ${metricsServer ? `http://${metricsServer.hostname}:${metricsServer.port}${METRICS_PATH} (no password; keep this port private)` : 'off'}
 
 This process signs S3 requests and opens the connection. The machine running
 it must be able to reach the bucket. Credentials stay in memory for the session.
@@ -171,6 +193,7 @@ let stopping = false;
 function gracefulStop(): void {
   if (stopping) return;
   stopping = true;
+  void metricsServer?.stop(true);
   server.stop(false); // finish in-flight requests, refuse new ones
   setTimeout(() => process.exit(0), 5_000).unref();
 }

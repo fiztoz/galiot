@@ -2100,6 +2100,52 @@ migration were never copied, and go with it. The release notes must say so.
 Not verified: the deletion has only run against fakes and, for its queries, a
 real PGlite database. It has not run in a browser.
 
+## 49. Opt-in metrics for the operator's own Prometheus (2026-12-26)
+
+Whoever deploys Galiot can now see the usage of their own server in Prometheus
+and Grafana. It is off unless `GALIOT_METRICS_PORT` is set. This refines the
+"Zero Telemetry" line in `ARCHITECTURE.md`, which stays true as written: nothing
+is transmitted to a third party.
+
+**No ping, and no `DO_NOT_TRACK`.** Galiot reports to nobody, its maintainers
+included. A daily opt-in ping was considered and dropped by the owner, so there
+is nothing for `DO_NOT_TRACK` to turn off.
+
+**Prometheus reads, Galiot does not push.** Pushing would make the server open
+connections to something other than S3 and its optional Redis, with an address
+and a password to manage. Galiot keeps no history: Prometheus does.
+
+**A port of its own.** The app's port never serves the totals, so neither the
+access gate nor open mode matters, and an ingress cannot route to them. The port
+has no password: it holds totals only, and a password would be one more secret
+to share with Prometheus. It can be added later.
+
+**Totals only.** Seven series per server process, however many people or files
+there are. Every label value is a fixed word (`src/server/metrics.ts`), so none
+can name a person, connection, bucket, key or address. With a very small team a
+chart can still show when one person was working, so the app shows its users a
+line in the vault settings while metrics are on.
+
+**Counted in the object and link routes**, not in `src/server/upstream.ts`. That
+file also carries listings, connection checks and the editor's write test, and
+cannot tell a share link from someone using the app.
+
+**"Active sessions", not "active users".** Galiot has no accounts. A session is
+one connection from one browser tab, so the number shows load, not headcount.
+
+The text format is Prometheus's exposition format 0.0.4
+(<https://prometheus.io/docs/instrumenting/exposition_formats/>), written without
+a client library.
+
+**Tried** with Prometheus 2.45.3 reading two server processes in front of a
+stand-in for S3, with one server restarted partway. `promtool check metrics`
+accepted the output. Every byte sent was in the counters. Every query of
+`deploy/grafana/galiot.json` ran, and `increase()` counted across the restart
+(111 MB reported for 105 MB sent, over 25 seconds: its estimate is coarse on so
+short a run), while the raw counters had lost what the restarted server served
+before. Not tried: Prometheus 3, the dashboard in a running Grafana, and the
+PodMonitor in a cluster.
+
 ---
 
 ---

@@ -128,11 +128,22 @@ export class SessionStore {
   private nextExpiry = Infinity;
   private activeEditorWriteProbes = 0;
 
+  /** Sessions this process holds before it refuses new ones. */
+  readonly limit = MAX_SESSIONS;
+
   constructor(private readonly now: () => number = Date.now) {}
+
+  /** Sessions that are still usable. Reads only: it extends and removes nothing. */
+  activeCount(): number {
+    const now = this.now();
+    let active = 0;
+    for (const record of this.sessions.values()) if (record.expiresAt > now) active++;
+    return active;
+  }
 
   create(material: SessionMaterial, ttlMs = SESSION_TTL_MS): string {
     this.sweep();
-    if (this.sessions.size >= MAX_SESSIONS) throw new SessionStoreCapacityError('sessions');
+    if (this.sessions.size >= this.limit) throw new SessionStoreCapacityError('sessions');
     const id = newCapabilityId();
     const expiresAt = this.now() + ttlMs;
     this.sessions.set(id, {

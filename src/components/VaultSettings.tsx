@@ -7,11 +7,13 @@ import {
   ShieldCheck,
   AlertTriangle,
   CheckCircle2,
+  ChartColumn,
   Trash2,
 } from 'lucide-react';
 import type { AppDB } from '../db/client';
 import { downloadVaultBackup, exportVault, prepareVaultRestore, restoreVerifiedBackup, type PendingRestore } from '../vault/export';
 import { deleteVault, lockVault } from '../vault/repository';
+import { SERVER_METRICS_ON } from '../metrics';
 import { VaultPasskeySettings } from './VaultPasskeySettings';
 
 interface VaultSettingsProps {
@@ -19,13 +21,15 @@ interface VaultSettingsProps {
   onLocked: () => void;
   /** Called after the vault has been erased, so the shell can reset itself. */
   onDeleted?: () => void;
+  /** Whether this server counts usage totals for its operator. */
+  serverMetricsOn?: boolean;
 }
 
 /**
  * Vault backup/restore. The export is ciphertext-only; the import passphrase is
  * verified inside the vault worker (never on the main thread).
  */
-export function VaultSettings({ db, onLocked, onDeleted }: VaultSettingsProps) {
+export function VaultSettings({ db, onLocked, onDeleted, serverMetricsOn = SERVER_METRICS_ON }: VaultSettingsProps) {
   const [busy, setBusy] = useState<'export' | 'import' | 'lock' | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
@@ -239,6 +243,13 @@ export function VaultSettings({ db, onLocked, onDeleted }: VaultSettingsProps) {
       </p>
 
       <VaultPasskeySettings db={db} />
+
+      {serverMetricsOn && (
+        <p className="flex items-start gap-2 text-[11px] text-zinc-500 dark:text-zinc-400 leading-relaxed">
+          <ChartColumn size={13} className="flex-none mt-0.5" />
+          This server counts total traffic and active sessions. The totals do not show who you are or which files you open.
+        </p>
+      )}
 
       <div className="pt-3 border-t border-red-100 dark:border-red-900/40">
         {!confirmDelete ? (
