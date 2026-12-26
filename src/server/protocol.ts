@@ -22,6 +22,9 @@ export const PRESETS_META_NAME = 'galiot-presets';
 export const MAX_PRESET_ENDPOINT_LENGTH = 2048;
 export const MAX_PRESET_REGION_LENGTH = 64;
 
+/** Present in the shell only when the operator turned metrics on. */
+export const METRICS_META_NAME = 'galiot-metrics';
+
 export function isAppApiPath(pathname: string): boolean {
   return pathname === S3_HEALTH_PATH || pathname === S3_API_PREFIX || pathname.startsWith(`${S3_API_PREFIX}/`);
 }

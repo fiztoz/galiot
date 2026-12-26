@@ -3,6 +3,7 @@ import { S3RequestError, type ProbeResult } from '../s3/client.ts';
 import { buildS3Url } from '../s3/url.ts';
 import { clientForSession } from './engine.ts';
 import { LinkStore, MemoryLinkBackend } from './links.ts';
+import type { ServerMetrics } from './metrics.ts';
 import { SessionRateLimiter } from './rateLimit.ts';
 import { SessionStore, type SessionView } from './sessions.ts';
 import {
@@ -32,6 +33,8 @@ export interface AppApiOptions {
   sessionRateLimiter?: SessionRateLimiter;
   /** Share and upload links. Memory by default; Redis to share them across replicas. */
   links?: LinkStore;
+  /** Usage totals for the operator's Prometheus. Unset means nothing is counted. */
+  metrics?: ServerMetrics;
   /** Time limit for one reachability attempt in a probe. Defaults to 15 seconds. */
   reachTimeoutMs?: number;
 }

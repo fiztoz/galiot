@@ -112,6 +112,7 @@ browser vault; server sessions are memory-only.
 | `GALIOT_REDIS_URL` | Optional `redis://`, `rediss://`, `valkey://` or `valkeys://` URL (Redis or Valkey 6.2+, one instance). Stores through-server share and upload links so every replica serves them and they survive restarts. Redis holds sealed records only, never S3 credentials. Unset keeps links in this process's memory. Needs `GALIOT_LINK_KEY`. A malformed value refuses startup; an unreachable Redis does not, and only links answer 503. |
 | `GALIOT_LINK_KEY` | Required with `GALIOT_REDIS_URL`: a secret of at least 32 characters (`openssl rand -base64 32`), the same on every replica, never stored in Redis. It is mixed into every link record, so the Redis contents alone neither open a link nor create one that Galiot serves. Changing it ends every live link. Without Redis, each process makes its own. |
 | `GALIOT_SESSION_RATE_LIMIT` | New S3 sessions this server process opens per minute, as a token bucket (a burst of this many, then a steady refill). Default `50`. `0` turns the limit off. Over the limit, opening a session answers 429 with `Retry-After`. Any other value refuses startup. The count is per process, so with N replicas the cluster-wide ceiling is N times this. The chart sets it from `rateLimit.sessionsPerMinute`. |
+| `GALIOT_METRICS_PORT` | Off by default. A port, e.g. `9464`, on which this server answers `/metrics` with usage totals for your own Prometheus. It has no password, so keep it private. An invalid port, or the app's own port, refuses startup. See [Metrics (opt-in)](#metrics-opt-in). The chart sets it from `metrics.enabled` and `metrics.port`. |
 
 A non-loopback bind refuses to start without a gate. On loopback no gate is
 needed for direct local connections. A request that carries `Forwarded`,
@@ -206,10 +207,89 @@ With Helm: `--set preset.endpoint=https://s3.example.com`
 - Existing connections and user drafts are never overwritten; presets apply
   to new connection forms only.
 
+### Metrics (opt-in)
+
+Galiot can count its own usage for a Prometheus and Grafana that you run. It is
+off by default, reports to nobody else, and never opens a connection for it:
+your Prometheus reads the totals from a separate port.
+
+```bash
+GALIOT_METRICS_PORT=9464 bun run server
+curl http://127.0.0.1:9464/metrics
+```
+
+The startup log shows the address, or `Metrics: off`. While it is off, nothing
+is counted and no extra port opens. The dev server (`bun run dev`) has no metrics.
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `galiot_active_sessions` | gauge | none | S3 sessions open now, meaning used in the last 15 minutes |
+| `galiot_active_sessions_limit` | gauge | none | Sessions one server process holds before it refuses new ones (200) |
+| `galiot_sessions_opened_total` | counter | none | Sessions opened since the process started |
+| `galiot_object_bytes_total` | counter | `direction`, `via` | File bytes that passed through the server |
+
+- `direction` is `download` or `upload`. Downloads include previews and files
+  opened in the editor. A cancelled one counts what the server had sent by then,
+  which can be a few MB more than arrived. Uploads count once S3 accepts them.
+- `via` is `app` for people using Galiot, or `link` for share and upload links,
+  whose visitors open no session.
+- **An active session is not a person.** It is one connection from one browser
+  tab. One tab opens a session for each connection it uses, and transfers open
+  another. Locking the vault ends a tab's sessions; closing the tab does not, so
+  they expire after 15 minutes. Someone who makes no request for 15 minutes is
+  not counted. Read it as load.
+- **Not counted:** "Direct S3" links, which never touch the server; copies,
+  renames and version restores, which happen inside S3; folder listings,
+  searches and Galiot's own app files. The totals do not match an S3 bill or a
+  network bill.
+
+**Keep the port private.** It answers `/metrics` and nothing else, without a
+password, on the same address as the app (`GALIOT_HOST`). The app's own port
+never serves the metrics. On a machine whose `GALIOT_HOST` is open to the
+network, limit the port with a firewall. With Docker Compose, do not publish it.
+
+**Prometheus.** Read every server process itself, not a load balancer in front
+of them: each one holds its own totals.
+
+```yaml
+scrape_configs:
+  - job_name: galiot
+    static_configs:
+      - targets: ["galiot:9464"]
+```
+
+On Kubernetes the chart does this with `metrics.enabled` and
+`metrics.podMonitor.enabled`: see the
+[chart README](../deploy/helm/galiot/README.md#metrics-for-your-own-prometheus).
+
+**Grafana.** Import [`deploy/grafana/galiot.json`](../deploy/grafana/galiot.json)
+and pick your Prometheus as its data source. The daily charts are rolling: each
+point is the total of the 24 hours before it, so they fill in from the first
+reading. The dashboard adds up everything Prometheus reads from Galiot, so add a `job` filter to the queries if you run more than one
+deployment. Counters return to zero when a server restarts, so use `increase()`
+or `rate()`, as the dashboard does, not the raw counter. The increases are
+estimates between readings: close, not exact.
+
+A server that reaches its session limit refuses new sessions. An alert for it:
+
+```yaml
+groups:
+  - name: galiot
+    rules:
+      - alert: GaliotSessionsNearLimit
+        expr: max(galiot_active_sessions / galiot_active_sessions_limit) > 0.8
+        for: 5m
+```
+
+**Tell the people who use it.** The totals name nobody, but with two or three
+users a chart can show when one of them was working. While metrics are on, the
+vault settings show a line that says so. Visitors of share and upload links do
+not see it.
+
 ### Kubernetes (Helm)
 
 A chart lives at `deploy/helm/galiot`: one Deployment + Service, optional
-Ingress, NetworkPolicy and PodDisruptionBudget. Install with a gate — the
+Ingress, NetworkPolicy, PodDisruptionBudget and PodMonitor. Install with a gate — the
 server refuses a non-loopback bind without one, and the chart fails the render
 the same way:
 

@@ -38,6 +38,12 @@ Galiot server is trusted with the S3 credentials of anyone using it.
   the server, which can read, log or alter it. Rename, move and copy run inside
   S3, but the server still issues those requests.
 - Because it signs on demand, it can act with those keys while it holds them.
+- **Metrics are off by default.** With `GALIOT_METRICS_PORT` set, the server
+  counts file bytes and sessions as totals in memory and offers them on that
+  port, without a password. It records no person, file, bucket, connection or IP
+  address there, and sends nothing out. Keep the port private. With only a few
+  users, a chart of the totals can still show when one of them was working. The
+  app tells its users that metrics are on, in the vault settings.
 
 **What stays client-side**
 

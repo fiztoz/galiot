@@ -77,6 +77,10 @@ spec:
             {{- with include "galiot.sessionRateLimitEnv" . }}
             {{- . | nindent 12 }}
             {{- end }}
+            {{- if (.Values.metrics | default dict).enabled }}
+            - name: GALIOT_METRICS_PORT
+              value: {{ .Values.metrics.port | quote }}
+            {{- end }}
             {{- include "galiot.brandingEnv" . | nindent 12 }}
             {{- include "galiot.presetEnv" . | nindent 12 }}
             {{- with include "galiot.linkStoreEnv" . }}
@@ -89,6 +93,12 @@ spec:
             - name: http
               containerPort: {{ .Values.service.port }}
               protocol: TCP
+            {{- if (.Values.metrics | default dict).enabled }}
+            # Not on the Service: Prometheus reads each pod directly.
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
+              protocol: TCP
+            {{- end }}
           # /api/health answers without the gate and without touching S3.
           startupProbe:
             httpGet:

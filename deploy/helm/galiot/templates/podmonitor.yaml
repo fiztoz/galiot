@@ -1,0 +1,21 @@
+{{- $metrics := .Values.metrics | default dict }}
+{{- if and $metrics.enabled ($metrics.podMonitor | default dict).enabled }}
+# Prometheus reads every pod itself: each one holds its own totals.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: {{ include "galiot.fullname" . }}
+  labels:
+    {{- include "galiot.labels" . | nindent 4 }}
+    {{- with .Values.metrics.podMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "galiot.selectorLabels" . | nindent 6 }}
+  podMetricsEndpoints:
+    - port: metrics
+      path: /metrics
+      interval: {{ .Values.metrics.podMonitor.interval | quote }}
+{{- end }}

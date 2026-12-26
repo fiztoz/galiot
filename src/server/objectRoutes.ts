@@ -2,6 +2,7 @@ import { relayObjectResponse as relay } from './objectResponse.ts';
 import { assertSafeObjectKey } from '../s3/url.ts';
 import { isStrongETag } from '../s3/clientHeaders.ts';
 import { client, type AppApiOptions } from './apiContext.ts';
+import { countedDownload } from './metrics.ts';
 import { contentMd5Header, json, uploadLength } from './requestBody.ts';
 import type { SessionStore, SessionView } from './sessions.ts';
 
@@ -19,7 +20,12 @@ export async function streamObject(
   if (range && /^bytes=\d+-\d*$/.test(range)) headers.range = range;
   const url = s3.objectUrl(key, versionId ? { versionId } : undefined);
   const upstream = await s3.send(url, { method: request.method, headers, signal: request.signal });
-  return relay(upstream, request.method, key, request.headers.get('sec-fetch-dest'), raw);
+  const response = relay(upstream, request.method, key, request.headers.get('sec-fetch-dest'), raw);
+  const metrics = options.metrics;
+  // An S3 error body is not file content.
+  if (!metrics || !upstream.ok || !response.body) return response;
+  const body = countedDownload(response.body, count => metrics.addBytes('download', 'app', count));
+  return new Response(body, { status: response.status, headers: response.headers });
 }
 
 /** A 400 response when a query-string key cannot be addressed exactly, else null. */
@@ -79,6 +85,7 @@ export async function handleObjectRoute(
         signal: request.signal,
         duplex: 'half',
       } as RequestInit);
+      if (upstream.ok) options.metrics?.addBytes('upload', 'app', Number(length.length));
       return relay(upstream, 'PUT');
     }
     const versionId = url.searchParams.get('versionId') ?? undefined;
@@ -106,6 +113,7 @@ export async function handleObjectRoute(
       signal: request.signal,
       duplex: 'half',
     } as RequestInit);
+    if (upstream.ok) options.metrics?.addBytes('upload', 'app', Number(length.length));
     return relay(upstream, 'PUT');
   }
   return null;

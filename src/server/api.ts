@@ -300,6 +300,7 @@ export async function handleAppRequest(request: Request, options: AppApiOptions)
         return refused;
       }
       const id = sessions.create(built.material);
+      options.metrics?.sessionOpened();
       return json({ ok: true, result: { sessionId: id } }, 200);
     }
 
