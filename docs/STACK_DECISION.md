@@ -2143,8 +2143,10 @@ accepted the output. Every byte sent was in the counters. Every query of
 `deploy/grafana/galiot.json` ran, and `increase()` counted across the restart
 (111 MB reported for 105 MB sent, over 25 seconds: its estimate is coarse on so
 short a run), while the raw counters had lost what the restarted server served
-before. Not tried: Prometheus 3, the dashboard in a running Grafana, and the
-PodMonitor in a cluster.
+before. With three days of made-up readings and a restart in the middle, the
+range queries that Grafana sends gave the exact daily totals. The dashboard file
+matches the types of `@grafana/schema` 13.4.1. Not tried: Prometheus 3, the
+dashboard in a running Grafana, and the PodMonitor in a cluster.
 
 ---
 

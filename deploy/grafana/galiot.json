@@ -26,8 +26,7 @@
         "hide": 0,
         "includeAll": false,
         "multi": false,
-        "options": [],
-        "current": {}
+        "options": []
       }
     ]
   },
@@ -79,7 +78,7 @@
           "values": false
         },
         "colorMode": "value",
-        "graphMode": "area",
+        "graphMode": "none",
         "textMode": "auto",
         "justifyMode": "auto",
         "orientation": "auto"
@@ -94,8 +93,8 @@
           "editorMode": "code",
           "expr": "sum(galiot_active_sessions)",
           "legendFormat": "__auto",
-          "instant": false,
-          "range": true
+          "instant": true,
+          "range": false
         }
       ]
     },
@@ -226,8 +225,8 @@
           "editorMode": "code",
           "expr": "max(galiot_active_sessions / galiot_active_sessions_limit)",
           "legendFormat": "__auto",
-          "instant": false,
-          "range": true
+          "instant": true,
+          "range": false
         }
       ]
     },
@@ -266,7 +265,8 @@
         "legend": {
           "displayMode": "list",
           "placement": "bottom",
-          "showLegend": true
+          "showLegend": true,
+          "calcs": []
         },
         "tooltip": {
           "mode": "multi",
@@ -281,17 +281,18 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (direction) (rate(galiot_object_bytes_total[5m]))",
+          "expr": "sum by (direction) (rate(galiot_object_bytes_total[$__rate_interval]))",
           "legendFormat": "{{direction}}",
           "instant": false,
           "range": true
         }
-      ]
+      ],
+      "interval": "2m"
     },
     {
       "id": 5,
-      "title": "Sessions opened per day",
-      "description": "Each bar covers the 24 hours before its time. An estimate between readings, close and not exact.",
+      "title": "Sessions opened per day (rolling 24 hours)",
+      "description": "Each point is the total of the 24 hours before it. An estimate between readings, close and not exact.",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
@@ -311,14 +312,10 @@
             "mode": "palette-classic"
           },
           "custom": {
-            "drawStyle": "bars",
-            "lineWidth": 1,
-            "fillOpacity": 80,
-            "showPoints": "never",
-            "stacking": {
-              "mode": "normal",
-              "group": "A"
-            }
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "showPoints": "auto"
           }
         },
         "overrides": []
@@ -327,7 +324,8 @@
         "legend": {
           "displayMode": "list",
           "placement": "bottom",
-          "showLegend": true
+          "showLegend": true,
+          "calcs": []
         },
         "tooltip": {
           "mode": "multi",
@@ -348,14 +346,12 @@
           "range": true
         }
       ],
-      "interval": "1d",
-      "maxDataPoints": 60,
-      "timeFrom": "30d"
+      "interval": "5m"
     },
     {
       "id": 6,
-      "title": "Traffic per day",
-      "description": "Each bar covers the 24 hours before its time. An estimate between readings, close and not exact.",
+      "title": "Traffic per day (rolling 24 hours)",
+      "description": "Each point is the total of the 24 hours before it. An estimate between readings, close and not exact.",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
@@ -375,14 +371,10 @@
             "mode": "palette-classic"
           },
           "custom": {
-            "drawStyle": "bars",
-            "lineWidth": 1,
-            "fillOpacity": 80,
-            "showPoints": "never",
-            "stacking": {
-              "mode": "normal",
-              "group": "A"
-            }
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "showPoints": "auto"
           }
         },
         "overrides": []
@@ -391,7 +383,8 @@
         "legend": {
           "displayMode": "list",
           "placement": "bottom",
-          "showLegend": true
+          "showLegend": true,
+          "calcs": []
         },
         "tooltip": {
           "mode": "multi",
@@ -412,14 +405,12 @@
           "range": true
         }
       ],
-      "interval": "1d",
-      "maxDataPoints": 60,
-      "timeFrom": "30d"
+      "interval": "5m"
     },
     {
       "id": 7,
-      "title": "Traffic through links per day",
-      "description": "The part of the daily traffic that used share and upload links through this server. Each bar covers the 24 hours before its time.",
+      "title": "Traffic through links per day (rolling 24 hours)",
+      "description": "The part of the daily traffic that used share and upload links through this server. Each point is the total of the 24 hours before it.",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
@@ -439,14 +430,10 @@
             "mode": "palette-classic"
           },
           "custom": {
-            "drawStyle": "bars",
-            "lineWidth": 1,
-            "fillOpacity": 80,
-            "showPoints": "never",
-            "stacking": {
-              "mode": "normal",
-              "group": "A"
-            }
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "showPoints": "auto"
           }
         },
         "overrides": []
@@ -455,7 +442,8 @@
         "legend": {
           "displayMode": "list",
           "placement": "bottom",
-          "showLegend": true
+          "showLegend": true,
+          "calcs": []
         },
         "tooltip": {
           "mode": "multi",
@@ -476,9 +464,7 @@
           "range": true
         }
       ],
-      "interval": "1d",
-      "maxDataPoints": 60,
-      "timeFrom": "30d"
+      "interval": "5m"
     }
   ]
 }

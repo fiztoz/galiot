@@ -230,3 +230,13 @@ test('the notice tag goes into the real shell without a script', () => {
   const html = injectMetricsNotice(shell);
   expect(html.replace(`  <meta name="${METRICS_META_NAME}" content="on" />\n  `, '')).toBe(shell);
 });
+
+test('the shipped Grafana dashboard asks only for metrics this server offers', () => {
+  const dashboard = JSON.parse(readFileSync(join(import.meta.dir, '../../deploy/grafana/galiot.json'), 'utf8')) as {
+    panels: { title: string; targets: { expr: string }[] }[];
+  };
+  const offered = new Set([...new ServerMetrics().render(new SessionStore()).matchAll(/^galiot_\w+/gm)].map(([name]) => name));
+  const asked = new Set(dashboard.panels.flatMap(panel => panel.targets.flatMap(target => target.expr.match(/galiot_\w+/g) ?? [])));
+  expect(dashboard.panels).toHaveLength(7);
+  expect([...asked].sort()).toEqual([...offered].sort());
+});

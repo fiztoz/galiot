@@ -413,7 +413,7 @@ function ConnectionsHome({ db, rows, unavailable, onOpen, onDismiss }: Connectio
             role="dialog"
             aria-modal="true"
             aria-labelledby="vault-settings-title"
-            className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-2xl shadow-2xl w-full max-w-md p-6"
+            className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-2xl shadow-2xl w-full max-w-md max-h-[90vh] overflow-y-auto p-6"
           >
             <div className="flex items-start justify-between gap-3 mb-4">
               <div>

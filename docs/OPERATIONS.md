@@ -263,8 +263,9 @@ On Kubernetes the chart does this with `metrics.enabled` and
 [chart README](../deploy/helm/galiot/README.md#metrics-for-your-own-prometheus).
 
 **Grafana.** Import [`deploy/grafana/galiot.json`](../deploy/grafana/galiot.json)
-and pick your Prometheus as its data source. It adds up everything Prometheus
-reads from Galiot, so add a `job` filter to the queries if you run more than one
+and pick your Prometheus as its data source. The daily charts are rolling: each
+point is the total of the 24 hours before it, so they fill in from the first
+reading. The dashboard adds up everything Prometheus reads from Galiot, so add a `job` filter to the queries if you run more than one
 deployment. Counters return to zero when a server restarts, so use `increase()`
 or `rate()`, as the dashboard does, not the raw counter. The increases are
 estimates between readings: close, not exact.
