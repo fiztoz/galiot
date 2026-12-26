@@ -36,10 +36,10 @@
     "@codemirror/search": "^6",
     "@codemirror/state": "^6.7.6",
     "@codemirror/view": "^6",
-    "@electric-sql/pglite": "^0.6.3",
-    "@electric-sql/pglite-react": "^0.5.3",
-    "@tanstack/react-virtual": "^3.15.0",
-    "lucide-react": "^1.92.0",
+    "@electric-sql/pglite": "^0.6.4",
+    "@electric-sql/pglite-react": "^0.5.4",
+    "@tanstack/react-virtual": "^3.15.4",
+    "lucide-react": "^1.95.0",
     "mdast-util-find-and-replace": "^3.0.5",
     "pdfjs-dist": "^6.5.438",
     "pglite-legacy": "npm:@electric-sql/pglite@0.5.17",
@@ -53,14 +53,14 @@
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.5",
-    "@types/bun": "^1.4.5",
+    "@types/bun": "^1.5.0",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.0.0",
-    "@vitejs/plugin-react": "^6.3.1",
+    "@vitejs/plugin-react": "^6.4.0",
     "happy-dom": "^21.0.4",
-    "oxlint": "1.98.0",
+    "oxlint": "1.99.0",
     "tailwindcss": "^4.3.5",
-    "typescript": "^7.0.2",
-    "vite": "^8.4.4"
+    "typescript": "^7.1.2",
+    "vite": "^8.4.5"
   }
 }
