@@ -425,6 +425,43 @@ assert_absent  "$WORK/link-key-existing.yaml" 'name: galiot-link-key$' "existing
 assert_contains "$WORK/link-key-existing.yaml" 'name: my-link-key$' "Galiot reads the operator's link key Secret"
 assert_contains "$WORK/link-key-existing.yaml" 'key: secret$' "custom link key Secret key renders"
 
+echo "== case 13b: metrics for the operator's Prometheus =="
+assert_absent  "$WORK/default.yaml" 'GALIOT_METRICS_PORT' "metrics are off by default"
+assert_absent  "$WORK/default.yaml" 'name: metrics$' "no metrics port by default"
+assert_absent  "$WORK/default.yaml" '^kind: PodMonitor' "no PodMonitor by default"
+tpl --set gate.value="$GATE" --set metrics.enabled=true > "$WORK/metrics.yaml"
+[[ "$(grep -A1 'name: GALIOT_METRICS_PORT$' "$WORK/metrics.yaml" | tail -1 | tr -d ' ')" == 'value:"9464"' ]] \
+  || { echo "FAIL: metrics.enabled does not set GALIOT_METRICS_PORT to 9464"; exit 1; }
+ok "metrics.enabled sets the metrics port"
+assert_contains "$WORK/metrics.yaml" 'containerPort: 9464$' "the pod names the metrics port"
+assert_absent  "$WORK/metrics.yaml" '^kind: PodMonitor' "metrics alone need no Prometheus Operator"
+tpl --set gate.value="$GATE" --set metrics.enabled=true --show-only templates/service.yaml > "$WORK/metrics-service.yaml"
+assert_absent  "$WORK/metrics-service.yaml" 'metrics\|9464' "the Service never exposes the metrics port"
+tpl --set gate.value="$GATE" --set metrics.enabled=true --set metrics.port=9100 --set metrics.podMonitor.enabled=true \
+  --set metrics.podMonitor.interval=15s --set metrics.podMonitor.labels.release=prom > "$WORK/metrics-podmonitor.yaml"
+assert_contains "$WORK/metrics-podmonitor.yaml" '^kind: PodMonitor' "PodMonitor renders when enabled"
+assert_contains "$WORK/metrics-podmonitor.yaml" '^    - port: metrics$' "PodMonitor reads the named pod port"
+assert_contains "$WORK/metrics-podmonitor.yaml" 'interval: "15s"' "PodMonitor interval renders"
+assert_contains "$WORK/metrics-podmonitor.yaml" '^    release: prom$' "PodMonitor carries the operator's labels"
+assert_contains "$WORK/metrics-podmonitor.yaml" 'containerPort: 9100$' "custom metrics port renders"
+tpl --show-only templates/networkpolicy.yaml --set gate.value="$GATE" --set metrics.enabled=true --set networkPolicy.enabled=true \
+  --set-json 'networkPolicy.metricsFrom=[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"monitoring"}}}]' > "$WORK/metrics-netpol.yaml"
+assert_contains "$WORK/metrics-netpol.yaml" 'port: 9464$' "the policy admits the metrics port"
+assert_contains "$WORK/metrics-netpol.yaml" 'kubernetes.io/metadata.name: monitoring$' "only from metricsFrom"
+[[ "$(grep -c '^      from:$' "$WORK/metrics-netpol.yaml")" == 1 ]] || { echo "FAIL: metricsFrom must limit the metrics port only"; exit 1; }
+ok "metricsFrom leaves the HTTP port rule alone"
+assert_absent  "$WORK/netpol.yaml" '9464' "no metrics rule while metrics are off"
+assert_render_fails "network policy that would block Prometheus" --set gate.value="$GATE" --set metrics.enabled=true --set networkPolicy.enabled=true
+assert_render_fails "empty metricsFrom peer" --set gate.value="$GATE" --set metrics.enabled=true --set networkPolicy.enabled=true \
+  --set-json 'networkPolicy.metricsFrom=[{}]'
+assert_render_fails "PodMonitor without metrics" --set gate.value="$GATE" --set metrics.podMonitor.enabled=true
+assert_render_fails "metrics on the app's port" --set gate.value="$GATE" --set metrics.enabled=true --set metrics.port=8788
+assert_render_fails "privileged metrics port" --set gate.value="$GATE" --set metrics.enabled=true --set metrics.port=90
+assert_render_fails "metrics port set twice" --set gate.value="$GATE" --set metrics.enabled=true \
+  --set-json 'extraEnv=[{"name":"GALIOT_METRICS_PORT","value":"9100"}]'
+assert_schema_rejects "misspelled metrics key" --set gate.value="$GATE" --set metrics.enable=true
+assert_schema_rejects "string metrics.enabled" --set gate.value="$GATE" --set-string metrics.enabled=true
+
 echo "== case 14: Valkey run by the chart =="
 assert_absent  "$WORK/default.yaml" 'valkey' "no Valkey by default"
 tpl --set gate.value="$GATE" --set replicaCount=2 --set linkStore.valkey.enabled=true --set externalPinning=true > "$WORK/valkey.yaml"
@@ -584,12 +621,12 @@ assert_schema_rejects "wrong type: pdb.maxUnavailable as a boolean" --set gate.v
 KUBECONFORM="${KUBECONFORM:-$(command -v kubeconform || true)}"
 if [[ -n "$KUBECONFORM" ]]; then
   echo "== kubeconform schema validation =="
-  for f in default hook-mirror existing ingress netpol netpol-legacy netpol-empty netpol-scoped pdb pdb2 open origins origins-wildcard origins-override origins-from r0 r3 ingress-sticky redis redis-key link-key-existing valkey valkey-pvc valkey-existing valkey-netpol valkey-isolated valkey-open valkey-policy service-affinity service-default affinity-replicas pdb-auto pdb-off spread-auto spread-off spread-one spread-custom port digest branded branded-existing preset preset-virtual; do
+  for f in default hook-mirror existing ingress netpol netpol-legacy netpol-empty netpol-scoped pdb pdb2 open origins origins-wildcard origins-override origins-from r0 r3 ingress-sticky redis redis-key link-key-existing valkey valkey-pvc valkey-existing valkey-netpol valkey-isolated valkey-open valkey-policy service-affinity service-default affinity-replicas pdb-auto pdb-off spread-auto spread-off spread-one spread-custom port digest branded branded-existing preset preset-virtual metrics metrics-service metrics-netpol; do
     "$KUBECONFORM" -strict -summary -kubernetes-version 1.31.0 "$WORK/$f.yaml"
   done
-  # Gateway API and Envoy Gateway kinds are CRDs: validate against the
-  # community CRD schema catalog.
-  for f in gateway gateway-local gateway-sticky gateway-envoy; do
+  # Gateway API, Envoy Gateway and Prometheus Operator kinds are CRDs: validate
+  # against the community CRD schema catalog.
+  for f in gateway gateway-local gateway-sticky gateway-envoy metrics-podmonitor; do
     "$KUBECONFORM" -strict -summary -kubernetes-version 1.31.0 \
       -schema-location default \
       -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/784ec895547a36e548e6810b41f27baade3a0890/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \

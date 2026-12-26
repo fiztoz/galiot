@@ -120,6 +120,16 @@ every render. See the chart README, "GitOps (Argo CD)".
 3. The nodes running these pods must be able to reach your S3 endpoint
    (DNS, port, TLS). The browser never calls S3 — this server does.
 
+{{- if (.Values.metrics | default dict).enabled }}
+
+   Metrics: each pod answers /metrics on port {{ .Values.metrics.port }}, without a password.
+   The port is not on the Service.{{ if not .Values.networkPolicy.enabled }} Any pod in the cluster can read it; set
+   networkPolicy.enabled and networkPolicy.metricsFrom to limit that.{{ end }}
+{{- if not (.Values.metrics.podMonitor | default dict).enabled }}
+   Point your Prometheus at the pods, not at the Service.
+{{- end }}
+{{- end }}
+
 4. Verify the release end to end:
 
    helm test {{ .Release.Name }} --namespace {{ .Release.Namespace }}

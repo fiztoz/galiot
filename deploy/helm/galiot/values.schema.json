@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "Galiot chart values",
-  "description": "Catches a misspelled key under linkStore, gateway, pdb or networkPolicy (those objects reject unknown keys) and wrong types. The top level stays open so an umbrella chart can pass `global`. templates/_helpers.tpl (galiot.validateConfig) holds the rules that depend on several values together; this schema is never stricter than it, except that it rejects a value of the wrong type.",
+  "description": "Catches a misspelled key under linkStore, gateway, metrics, pdb or networkPolicy (those objects reject unknown keys) and wrong types. The top level stays open so an umbrella chart can pass `global`. templates/_helpers.tpl (galiot.validateConfig) holds the rules that depend on several values together; this schema is never stricter than it, except that it rejects a value of the wrong type.",
   "type": "object",
   "additionalProperties": true,
   "definitions": {
@@ -191,6 +191,23 @@
         "sessionsPerMinute": { "type": ["integer", "null"], "minimum": 0 }
       }
     },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "$ref": "#/definitions/boolean" },
+        "port": { "type": "integer" },
+        "podMonitor": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "$ref": "#/definitions/boolean" },
+            "interval": { "type": "string" },
+            "labels": { "type": "object", "additionalProperties": { "type": "string" } }
+          }
+        }
+      }
+    },
     "extraEnv": { "type": "array", "items": { "type": "object" } },
     "extraVolumes": { "type": "array" },
     "extraVolumeMounts": { "type": "array" },
@@ -218,6 +235,7 @@
       "properties": {
         "enabled": { "$ref": "#/definitions/boolean" },
         "ingressFrom": { "type": "array" },
+        "metricsFrom": { "type": "array" },
         "egress": { "type": ["array", "null"] }
       }
     }

@@ -406,6 +406,43 @@ gateway:
   Uploads stream through the server — give the route/Gateway generous request
   timeouts if your implementation's defaults are short.
 
+## Metrics for your own Prometheus
+
+Off by default. When it is on, each pod counts active sessions, sessions opened
+and file bytes, and answers `/metrics` on a port of its own. Galiot sends
+nothing out. What is counted, and the Grafana dashboard:
+[`docs/OPERATIONS.md`](../../../docs/OPERATIONS.md#metrics-opt-in).
+
+```yaml
+metrics:
+  enabled: true
+  podMonitor:
+    enabled: true                       # needs the Prometheus Operator
+    labels:
+      release: kube-prometheus-stack    # the label your Prometheus selects on
+```
+
+- **Needs a Galiot image newer than 0.8.0.** An older image ignores the setting,
+  and Prometheus finds nothing on the port.
+- **The port is on the pod, not on the Service,** so an ingress or gateway cannot
+  route to it. It has no password: other pods in the cluster can read it unless
+  a NetworkPolicy stops them.
+- **Without the Prometheus Operator,** use Prometheus's own pod discovery and
+  keep the container port named `metrics`. `podAnnotations` can carry the
+  annotations that some setups look for. Read the pods, not the Service: each
+  pod holds its own totals.
+- **With `networkPolicy.enabled`,** list who may read the port. The render fails
+  while the list is empty, because the policy would block Prometheus:
+
+  ```yaml
+  networkPolicy:
+    enabled: true
+    metricsFrom:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: monitoring
+  ```
+
 ## Private network S3 origins
 
 When an S3 endpoint resolves to loopback, RFC1918, carrier-grade NAT, or IPv6
@@ -553,7 +590,7 @@ Read the digest yourself with
 ## Values schema
 
 `values.schema.json` makes Helm reject a misspelled key under `linkStore`,
-`gateway`, `pdb` and `networkPolicy` (for example `pdb.maxUnavaliable`) and a
+`gateway`, `metrics`, `pdb` and `networkPolicy` (for example `pdb.maxUnavaliable`) and a
 value of the wrong type, instead of rendering and silently ignoring it. The top
 level stays open so an umbrella chart can pass `global`. Rules that depend on
 several values together (gate mode, replicas and pinning) stay in the templates.
@@ -607,6 +644,9 @@ if the mirror requires credentials. [Bun Docker images](https://bun.com/docs/ins
 | `linkStore.key.existingSecret` / `.existingSecretKey` | `""` / `key` | Your link key Secret (needed for Argo CD); generated when empty |
 | `networkPolicy.enabled` | `false` | Enable the ingress policy |
 | `networkPolicy.egress` | `null` | Optional list of outbound rules |
+| `networkPolicy.metricsFrom` | `[]` | Who may read the metrics port; required when this policy and metrics are both on |
+| `metrics.enabled` / `metrics.port` | `false` / `9464` | Usage totals for your own Prometheus, on a pod port of their own (`GALIOT_METRICS_PORT`) |
+| `metrics.podMonitor.enabled` / `.interval` / `.labels` | `false` / `30s` / `{}` | PodMonitor for the Prometheus Operator |
 | `topologySpreadConstraints` | `null` | `null`: soft spread across nodes when `replicaCount` > 1; `[]`: none; a list is used as given |
 | `pdb.create` | `null` | `null`: PDB with `maxUnavailable: 1` when `replicaCount` > 1; `true`: always; `false`: never |
 | `resources` | 100m/128Mi req, 512Mi limit | No CPU limit by design |

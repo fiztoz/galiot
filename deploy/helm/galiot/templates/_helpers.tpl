@@ -216,6 +216,35 @@ server's own refusal to start. Called from deployment.yaml and the test pod. */}
 {{- if or (lt $port 1024) (gt $port 65535) -}}
 {{- fail (printf "service.port must be 1024-65535: the container runs as non-root uid 1000 and cannot bind privileged ports (got %v)." .Values.service.port) -}}
 {{- end -}}
+{{- $metrics := .Values.metrics | default dict -}}
+{{- if and ($metrics.podMonitor | default dict).enabled (not $metrics.enabled) -}}
+{{- fail "metrics.podMonitor.enabled needs metrics.enabled=true: without it the pods have no metrics port." -}}
+{{- end -}}
+{{- if $metrics.enabled -}}
+{{- $metricsPort := int $metrics.port -}}
+{{- if or (lt $metricsPort 1024) (gt $metricsPort 65535) -}}
+{{- fail (printf "metrics.port must be 1024-65535: the container runs as non-root uid 1000 and cannot bind privileged ports (got %v)." $metrics.port) -}}
+{{- end -}}
+{{- if eq $metricsPort $port -}}
+{{- fail "metrics.port must differ from service.port, so users of the app cannot read the metrics." -}}
+{{- end -}}
+{{- range .Values.extraEnv -}}
+{{- if eq .name "GALIOT_METRICS_PORT" -}}
+{{- fail "Set metrics.port instead of GALIOT_METRICS_PORT in extraEnv: the chart sets that variable when metrics.enabled is true." -}}
+{{- end -}}
+{{- end -}}
+{{- $policy := .Values.networkPolicy | default dict -}}
+{{- if $policy.enabled -}}
+{{- if not $policy.metricsFrom -}}
+{{- fail "networkPolicy.metricsFrom is required when networkPolicy.enabled and metrics.enabled are both true: without it the policy blocks Prometheus. List the sources that may read the metrics port." -}}
+{{- end -}}
+{{- range $policy.metricsFrom -}}
+{{- if or (not (kindIs "map" .)) (not .) -}}
+{{- fail "Each networkPolicy.metricsFrom entry must be a Kubernetes NetworkPolicy peer. To allow every pod in the cluster, use namespaceSelector: {}." -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- $b := .Values.branding -}}
 {{- if and $b.logo.svg $b.logo.existingConfigMap -}}
 {{- fail "Set only one of branding.logo.svg or branding.logo.existingConfigMap." -}}
