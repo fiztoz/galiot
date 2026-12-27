@@ -42,7 +42,9 @@ CI (`.github/workflows/deploy.yml`) runs more than those four, in three jobs:
 - `image`: a container build and smoke test (non-root user, health check).
 - `helm`: `bash scripts/helm-check.sh` (Helm lint, a render matrix and
   kubeconform). Run it locally when you change `deploy/helm/`; it needs `helm`
-  and, optionally, `kubeconform`. Chart changes must pass it.
+  and, optionally, `kubeconform`. Chart changes must pass it. A chart that
+  renders a new kind needs its schema: add the kind to
+  `scripts/update-helm-schemas.sh` and run that.
 
 ## Live verification
 
@@ -87,7 +89,9 @@ deliberately as the comment in `.github/workflows/deploy.yml` describes:
 - the chart test pod image (`deploy/helm/galiot/templates/tests/test-connection.yaml`)
 - the helm and kubeconform versions and sha256 checksums (`deploy.yml` and
   `chart-release.yml`; keep the two in step)
-- the CRD catalog commit (`scripts/helm-check.sh`)
+- the Kubernetes version and the two schema commits
+  (`scripts/update-helm-schemas.sh`): run it after a bump, commit the files it
+  writes, and keep `-kubernetes-version` in `scripts/helm-check.sh` in step
 - the Zenko CloudServer digest (`scripts/live-s3-test.sh`): no versioned tag
   points to it, so there is nothing for a bot to update
 

@@ -8,8 +8,9 @@
 #                                       # HTTP, run helm test, tear down.
 #
 # Offline mode needs only helm. If kubeconform is on PATH (or $KUBECONFORM),
-# rendered manifests are also schema-validated. The scratch gate value is
-# random and never printed.
+# rendered manifests are also schema-validated, against the schemas in
+# tests/helm/schemas, so nothing is downloaded. The scratch gate value is random
+# and never printed.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -621,15 +622,21 @@ assert_schema_rejects "wrong type: pdb.maxUnavailable as a boolean" --set gate.v
 KUBECONFORM="${KUBECONFORM:-$(command -v kubeconform || true)}"
 if [[ -n "$KUBECONFORM" ]]; then
   echo "== kubeconform schema validation =="
+  # Schemas come from the repo: fetching about 250 per run made the check fail
+  # whenever one download did. A kind or Kubernetes version without a schema
+  # here fails; add it with scripts/update-helm-schemas.sh.
+  SCHEMAS="$ROOT/tests/helm/schemas"
+  KUBE_SCHEMAS="$SCHEMAS/kubernetes/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json"
   for f in default hook-mirror existing ingress netpol netpol-legacy netpol-empty netpol-scoped pdb pdb2 open origins origins-wildcard origins-override origins-from r0 r3 ingress-sticky redis redis-key link-key-existing valkey valkey-pvc valkey-existing valkey-netpol valkey-isolated valkey-open valkey-policy service-affinity service-default affinity-replicas pdb-auto pdb-off spread-auto spread-off spread-one spread-custom port digest branded branded-existing preset preset-virtual metrics metrics-service metrics-netpol; do
-    "$KUBECONFORM" -strict -summary -kubernetes-version 1.31.0 "$WORK/$f.yaml"
+    "$KUBECONFORM" -strict -summary -kubernetes-version 1.31.0 \
+      -schema-location "$KUBE_SCHEMAS" "$WORK/$f.yaml"
   done
   # Gateway API, Envoy Gateway and Prometheus Operator kinds are CRDs: validate
-  # against the community CRD schema catalog.
+  # against copies from the community CRD schema catalog.
   for f in gateway gateway-local gateway-sticky gateway-envoy metrics-podmonitor; do
     "$KUBECONFORM" -strict -summary -kubernetes-version 1.31.0 \
-      -schema-location default \
-      -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/784ec895547a36e548e6810b41f27baade3a0890/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
+      -schema-location "$KUBE_SCHEMAS" \
+      -schema-location "$SCHEMAS/crds/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json" \
       "$WORK/$f.yaml"
   done
   ok "schema validation"

@@ -2173,6 +2173,22 @@ Windows, a real Mac, a phone and a screen reader.
 Left out on purpose: long-press on touch (rows can be dragged), a menu in the
 download folder panel, and key hints beside the entries.
 
+## 51. Helm check without schema downloads (2026-12-27)
+
+The `helm` job failed twice on `main` on 2026-12-27 with nothing wrong in the
+chart: kubeconform could not download a schema from raw.githubusercontent.com.
+It fetched about 250 per run and gave each one three quick attempts (`RetryMax =
+2` in kubeconform 0.8.0, `pkg/loader/http.go`).
+
+The 14 schemas the chart needs now live in `tests/helm/schemas`, byte for byte as
+published upstream. This supersedes the catalog URL of section 38. The checks are
+the same: strict, Kubernetes 1.31.0, the same rendered files, no kind skipped.
+The Kubernetes schemas used to follow that repository's `master` branch and are
+now pinned to a commit.
+
+CI still downloads Helm and kubeconform themselves, checksum-verified. Those two
+now retry five times over about 30 seconds, on any error.
+
 ---
 
 ---
