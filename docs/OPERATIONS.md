@@ -7,6 +7,21 @@
 
 For the browser’s **Refresh to update** prompt, first-rollout limitations, and cache policy, see [Application updates](./APP_UPDATES.md).
 
+## Before upgrading: deletion of the old local database
+
+After a successful migration, Galiot deletes the pre-0.6 local database (the
+PostgreSQL 18 database used by Galiot before 0.7) on the next load. It deletes
+only the copy that was migrated, and only once. If the user chose "Start fresh",
+the unmigrated database stays. The same cleanup removes unfinished OPFS
+directories left by Safari 0.6.x builds, which hold no data.
+
+Close every other Galiot tab before updating. Changes made in an old tab after
+the migration are not copied and are deleted with the old database.
+
+**Warning:** this deletion is permanent. Users who downgrade to a build before
+0.7 after this cleanup will lose their old local data. See
+[stack decision §52](./STACK_DECISION.md).
+
 ## Before upgrading: private S3 origins
 
 Private S3 endpoints now require explicit operator approval. Before upgrading,

@@ -2189,6 +2189,29 @@ now pinned to a commit.
 CI still downloads Helm and kubeconform themselves, checksum-verified. Those two
 now retry five times over about 30 seconds, on any error.
 
+## 52. Deletion of the old local database is on (2026-12-27)
+
+At the owner's request, `DELETE_LEGACY_STORAGE` is now true (issue #85). This
+supersedes the retention statements in §46 and the "still off" decision in §48;
+the cleanup guards described in §48 are unchanged
+(`src/db/legacyMigration.ts`, `src/workers/pglite.worker.ts`).
+
+On a load that neither migrates nor skips the migration, the worker deletes the
+old database recorded as `legacy_source`, once, and only if
+`legacy_migrated_at` is recorded. It also removes unfinished OPFS directories
+left by Safari 0.6.x builds. A database kept because the user chose "Start
+fresh" is not deleted.
+
+**Release note.** "Galiot now deletes the pre-0.6 local database (PostgreSQL 18,
+used before Galiot 0.7) on the first load after a successful migration, along
+with unfinished Safari 0.6.x OPFS directories. Close every other Galiot tab
+before updating: changes made in an old tab after the migration are not copied
+and are deleted with the old database. **Warning:** this deletion is permanent.
+Users who downgrade to a build before 0.7 after this release will lose their old
+local data."
+
+Not verified: the deletion has still not run in a browser.
+
 ---
 
 ---
