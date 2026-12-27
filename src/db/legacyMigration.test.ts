@@ -962,8 +962,8 @@ describe('deleting the old database', () => {
     };
   }
 
-  test('stays off until the owner turns it on', () => {
-    expect(DELETE_LEGACY_STORAGE).toBe(false);
+  test('deletes legacy storage by default', () => {
+    expect(DELETE_LEGACY_STORAGE).toBe(true);
   });
 
   test('refuses without legacy_migrated_at, then deletes once, in the real database', async () => {

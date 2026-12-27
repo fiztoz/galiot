@@ -6,8 +6,8 @@
  * PGlite 0.6 cannot open a data directory written by 0.5, so the old database
  * is opened with the pinned 0.5.17 engine (`pglite-legacy`, dynamic import
  * only) and its rows are copied into the new one inside one verified
- * transaction. Galiot's own code never writes to the old location. It stays as
- * a rollback until `DELETE_LEGACY_STORAGE` is turned on.
+ * transaction. Galiot's own code never writes to the old location. The migrated
+ * copy is deleted on a later load (`DELETE_LEGACY_STORAGE`).
  *
  * Keep this module free of browser globals and of any static import of
  * `pglite-legacy`; the main thread imports the error type from here.
@@ -25,15 +25,14 @@ export const LEGACY_DATABASE_NAME = 'galiot';
 export const DATABASE_NAME = 'galiot-pg19';
 
 /**
- * When true, the worker runs `cleanUpLegacyStorage` on every load after the
- * migration: it deletes the migrated old database, and OPFS directories whose
- * setup never finished.
+ * Enabled (issue #85): the worker runs `cleanUpLegacyStorage` on every load
+ * that does not migrate or skip the migration. It deletes the migrated old
+ * database once, and OPFS directories whose setup never finished.
  *
- * False until the owner decides to drop the rollback copy (issue #85). The
- * deletion is permanent, so someone who goes back to a build before 0.7 finds
- * no connections there.
+ * The deletion is permanent, so someone who goes back to a build before 0.7
+ * finds no connections there.
  */
-export const DELETE_LEGACY_STORAGE = false;
+export const DELETE_LEGACY_STORAGE = true;
 
 /** `_meta` keys written by this migration. */
 export const LEGACY_MIGRATED_AT = 'legacy_migrated_at';
