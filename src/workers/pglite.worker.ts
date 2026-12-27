@@ -5,7 +5,7 @@ import { worker } from '@electric-sql/pglite/worker';
 import { pg_trgm } from '@electric-sql/pglite/contrib/pg_trgm';
 import { runMigrations } from '../db/migrations';
 import {
-  browserStorageEnv, chooseDataDir, deleteIdbDatabase, OpfsAhpHangError, readStorageRecovery, recordStorageRecovery,
+  browserStorageEnv, chooseDataDir, deleteIdbDatabase, idbLastWrite, OpfsAhpHangError, readStorageRecovery, recordStorageRecovery,
 } from '../db/storage';
 import {
   cleanUpLegacyStorage, DATABASE_NAME, DB_UPGRADE_CHANNEL, DELETE_LEGACY_STORAGE, findLegacyDatabase,
@@ -92,6 +92,7 @@ worker({
       // Not awaited: startup does not depend on it, and it never rejects.
       void cleanUpLegacyStorage(db, dataDir, {
         getOpfsRoot: env.getOpfsRoot,
+        idbLastWrite: (name) => idbLastWrite(indexedDB, name),
         deleteIdbDatabase: (name) => deleteIdbDatabase(indexedDB, name),
         log: env.log,
       });

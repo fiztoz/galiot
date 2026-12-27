@@ -11,7 +11,7 @@ import { PGlite } from '@electric-sql/pglite';
 import { pg_trgm } from '@electric-sql/pglite/contrib/pg_trgm';
 import { runMigrations, SCHEMA_VERSION } from './migrations';
 import {
-  COPIED_TABLES, DELETE_LEGACY_STORAGE, LEGACY_DELETED_AT, LEGACY_MIGRATED_AT, LEGACY_MIGRATION_SKIPPED, LEGACY_SOURCE,
+  COPIED_TABLES, DELETE_LEGACY_STORAGE, LEGACY_CLOSE_GRACE_MS, LEGACY_DELETED_AT, LEGACY_MIGRATED_AT, LEGACY_MIGRATION_SKIPPED, LEGACY_SOURCE,
   LegacyMigrationError, VAULT_KEYS, cleanUpLegacyStorage, deleteLegacyStorage, findLegacyDatabase, migrateLegacy, needsMigration,
   isUpgradeEvent, isUpgradeRequest, openLegacyDatabase, runLegacyUpgrade, skipLegacyMigration, upgradeFromLegacy,
   type LegacyDb, type MigrationDb, type UpgradeChannel, type UpgradeEvent, type UpgradeRequest,
@@ -845,7 +845,7 @@ describe('upgrade channel', () => {
  * Minimal OPFS root: a directory per name, optionally with PGlite's state file.
  * An Error in place of the state text makes reading that file throw it.
  */
-function opfsRoot(entries: Record<string, string | Error | null>): OpfsDirectoryLike & { removed: string[] } {
+function opfsRoot(entries: Record<string, string | Error | null>, lastModified?: number): OpfsDirectoryLike & { removed: string[] } {
   const removed: string[] = [];
   const missing = () => Promise.reject(new DOMException('Missing', 'NotFoundError'));
   return {
@@ -859,7 +859,7 @@ function opfsRoot(entries: Record<string, string | Error | null>): OpfsDirectory
           ? {
             getFile: async () => {
               if (typeof state !== 'string') throw state;
-              return { text: async () => state };
+              return { text: async () => state, lastModified };
             },
           }
           : missing()),
@@ -930,6 +930,7 @@ describe('deleting the old database', () => {
   const FINISHED = '{"root":{"children":{"PG_VERSION":{}}},"pool":[]}';
   const UNFINISHED = '{"root":{"type":"directory","children":{}},"pool":[]}\n{"opp":"createPoolFile","args":["a"]}';
   const MIGRATED = { [LEGACY_MIGRATED_AT]: '2026-12-05T00:00:00.000Z' };
+  const MIGRATED_MS = Date.parse(MIGRATED[LEGACY_MIGRATED_AT]);
 
   /** The `_meta` statements the deletion uses, on a plain map. */
   function metaDb(entries: Record<string, string>): Pick<MigrationDb, 'query'> & { meta: Map<string, string> } {
@@ -948,14 +949,16 @@ describe('deleting the old database', () => {
     };
   }
 
-  function storage(entries: Record<string, string | Error | null> = {}) {
-    const root = opfsRoot(entries);
+  /** Old storage last written at `lastWrite`: by default, while the migration closed it. */
+  function storage(entries: Record<string, string | Error | null> = {}, lastWrite: number | null = MIGRATED_MS + 2_000) {
+    const root = opfsRoot(entries, lastWrite ?? undefined);
     const deletedIdb: string[] = [];
     const logs: string[] = [];
     return {
       root, deletedIdb, logs,
       deps: {
         getOpfsRoot: async () => root,
+        idbLastWrite: async () => lastWrite,
         deleteIdbDatabase: async (name: string) => { deletedIdb.push(name); },
         log: (message: string) => { logs.push(message); },
       },
@@ -999,6 +1002,39 @@ describe('deleting the old database', () => {
     expect(idb.deletedIdb).toEqual(['/pglite/galiot']);
   });
 
+  test('keeps an old database that was used again after its migration', async () => {
+    // Back to 0.6 on a server rollback, changes there, then this build. The
+    // record is the one 0.7 to 0.10 wrote, so existing users are covered.
+    for (const source of ['opfs-ahp://galiot', 'idb://galiot']) {
+      const { root, deletedIdb, logs, deps } = storage({ galiot: FINISHED }, MIGRATED_MS + LEGACY_CLOSE_GRACE_MS + 1);
+      const db = metaDb({ ...MIGRATED, [LEGACY_SOURCE]: source });
+      await cleanUpLegacyStorage(db, 'opfs-ahp://galiot-pg19', deps);
+      expect(root.removed).toEqual([]);
+      expect(deletedIdb).toEqual([]);
+      expect(db.meta.has(LEGACY_DELETED_AT)).toBe(false);
+      expect(logs).toEqual(['Kept the old local database: it was used again after its data was migrated.']);
+    }
+  });
+
+  test('keeps an old database when it cannot tell whether it changed', async () => {
+    const source = { [LEGACY_SOURCE]: 'opfs-ahp://galiot' };
+    const held = new DOMException('Held by another tab', 'NoModificationAllowedError');
+    for (const [meta, old] of [
+      [{ ...MIGRATED, ...source }, storage({ galiot: FINISHED }, null)],
+      [{ ...MIGRATED, ...source }, storage({ galiot: held })],
+      [{ ...MIGRATED, ...source }, storage({ galiot: null })],
+      [{ ...MIGRATED, [LEGACY_SOURCE]: 'idb://galiot' }, storage({}, null)],
+      [{ [LEGACY_MIGRATED_AT]: 'not a date', ...source }, storage({ galiot: FINISHED })],
+    ] as const) {
+      const db = metaDb(meta);
+      expect(await deleteLegacyStorage(db, old.deps)).toBe(false);
+      expect(old.root.removed).toEqual([]);
+      expect(old.deletedIdb).toEqual([]);
+      expect(db.meta.has(LEGACY_DELETED_AT)).toBe(false);
+      expect(old.logs).toEqual(['Kept the old local database: cannot tell whether it changed after its data was migrated.']);
+    }
+  });
+
   test('refuses a source that is missing or is not the old location', async () => {
     for (const source of [null, 'opfs-ahp://galiot-pg19', 'idb://galiot-pg19', 'opfs-ahp://other']) {
       const { root, deletedIdb, deps } = storage({ galiot: FINISHED, 'galiot-pg19': FINISHED });
@@ -1018,11 +1054,14 @@ describe('deleting the old database', () => {
   });
 
   test('a directory that is already gone counts as deleted', async () => {
-    const { root, deps } = storage();
-    root.removeEntry = async () => { throw new DOMException('Missing', 'NotFoundError'); };
-    const db = metaDb({ ...MIGRATED, [LEGACY_SOURCE]: 'opfs-ahp://galiot' });
-    expect(await deleteLegacyStorage(db, deps)).toBe(true);
-    expect(db.meta.has(LEGACY_DELETED_AT)).toBe(true);
+    // Gone before the check, and gone between the check and the deletion.
+    for (const entries of [{}, { galiot: FINISHED }] as Record<string, string>[]) {
+      const { root, deps } = storage(entries);
+      root.removeEntry = async () => { throw new DOMException('Missing', 'NotFoundError'); };
+      const db = metaDb({ ...MIGRATED, [LEGACY_SOURCE]: 'opfs-ahp://galiot' });
+      expect(await deleteLegacyStorage(db, deps)).toBe(true);
+      expect(db.meta.has(LEGACY_DELETED_AT)).toBe(true);
+    }
   });
 
   test('a refused deletion is logged, never thrown, and tried again on the next load', async () => {

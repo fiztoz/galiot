@@ -7,7 +7,8 @@
  * is opened with the pinned 0.5.17 engine (`pglite-legacy`, dynamic import
  * only) and its rows are copied into the new one inside one verified
  * transaction. Galiot's own code never writes to the old location. The migrated
- * copy is deleted on a later load (`DELETE_LEGACY_STORAGE`).
+ * copy is deleted on a later load (`DELETE_LEGACY_STORAGE`), unless something
+ * has written to it since.
  *
  * Keep this module free of browser globals and of any static import of
  * `pglite-legacy`; the main thread imports the error type from here.
@@ -16,7 +17,7 @@ import type { PGlite } from '@electric-sql/pglite';
 import { runMigrations, SCHEMA_VERSION } from './migrations';
 import {
   dataDirFor, existingDatabase, idbDatabaseName, opfsHasCompletedDatabase, opfsHasUnfinishedDatabase,
-  type OpfsDirectoryLike, type StorageEnv,
+  opfsLastWrite, type OpfsDirectoryLike, type StorageEnv,
 } from './storage';
 
 /** Where PGlite 0.5 builds kept the database (OPFS or IndexedDB). Only ever read. */
@@ -27,7 +28,8 @@ export const DATABASE_NAME = 'galiot-pg19';
 /**
  * Enabled (issue #85): the worker runs `cleanUpLegacyStorage` on every load
  * that does not migrate or skip the migration. It deletes the migrated old
- * database once, and OPFS directories whose setup never finished.
+ * database once, if it is unchanged since, and OPFS directories whose setup
+ * never finished.
  *
  * The deletion is permanent, so someone who goes back to a build before 0.7
  * finds no connections there.
@@ -46,6 +48,13 @@ export const LEGACY_DELETED_AT = 'legacy_deleted_at';
  * (`listing_pages`, `objects_cache`) are left behind and refill from S3.
  */
 export const COPIED_TABLES = ['_meta', 'profiles', 'transfer_tasks', 'transfer_parts', 'presigned_history'] as const;
+
+/**
+ * How long after `legacy_migrated_at` the old database may still be written by
+ * the migration itself: the copy commits, then the old engine shuts down. A
+ * slower shutdown only means that the old database is kept.
+ */
+export const LEGACY_CLOSE_GRACE_MS = 60_000;
 
 /** Vault key material that must arrive byte-identical. */
 export const VAULT_KEYS = ['salt', 'wrapped_dek', 'vault_generation', 'vault_passkey'] as const;
@@ -658,6 +667,8 @@ export async function runLegacyUpgrade(
 
 export interface LegacyStorageDeps {
   getOpfsRoot(): Promise<OpfsDirectoryLike | null>;
+  /** See `idbLastWrite`. */
+  idbLastWrite(name: string): Promise<number | 'missing' | null>;
   deleteIdbDatabase(name: string): Promise<void>;
   log?(message: string): void;
 }
@@ -670,6 +681,12 @@ export interface LegacyStorageDeps {
  * IndexedDB both held an old database, only one of them was copied, and the
  * other may hold the only copy of its data. Without `legacy_migrated_at` (the
  * user chose "Start fresh", or nothing was migrated) nothing is deleted.
+ *
+ * An old database written after its migration is kept. Someone went back to a
+ * build before 0.7, or used an old tab, and that work exists nowhere else: the
+ * migration never runs twice. The check uses the files' own times, so it also
+ * holds for data that 0.7 to 0.10 migrated. When the time is unknown, it is
+ * kept too.
  *
  * `legacy_deleted_at` is written after the deletion, so a later load never
  * deletes a database that an older build has created there since. Rejects when
@@ -684,18 +701,29 @@ export async function deleteLegacyStorage(newDb: Pick<MigrationDb, 'query'>, dep
   if (!meta.has(LEGACY_MIGRATED_AT) || meta.has(LEGACY_DELETED_AT)) return false;
 
   const source = meta.get(LEGACY_SOURCE);
+  const migratedAt = Date.parse(meta.get(LEGACY_MIGRATED_AT) ?? '');
+  // `missing` is gone already: the browser cleared it, or an earlier load was
+  // cut off between the deletion and the record below.
+  const unchanged = (lastWrite: number | 'missing' | null) => {
+    if (lastWrite === 'missing') return true;
+    if (lastWrite !== null && lastWrite <= migratedAt + LEGACY_CLOSE_GRACE_MS) return true;
+    deps.log?.(lastWrite === null || Number.isNaN(migratedAt)
+      ? 'Kept the old local database: cannot tell whether it changed after its data was migrated.'
+      : 'Kept the old local database: it was used again after its data was migrated.');
+    return false;
+  };
   if (source === dataDirFor('opfs', LEGACY_DATABASE_NAME)) {
     const root = await deps.getOpfsRoot();
-    if (!root) return false;
+    if (!root || !unchanged(await opfsLastWrite(root, LEGACY_DATABASE_NAME))) return false;
     try {
       await root.removeEntry(LEGACY_DATABASE_NAME, { recursive: true });
     } catch (err) {
-      // Gone already: the browser cleared it, or an earlier load was cut off
-      // between the deletion and the record below.
       if (!(err instanceof Error && err.name === 'NotFoundError')) throw err;
     }
   } else if (source === dataDirFor('idb', LEGACY_DATABASE_NAME)) {
-    await deps.deleteIdbDatabase(idbDatabaseName(LEGACY_DATABASE_NAME));
+    const name = idbDatabaseName(LEGACY_DATABASE_NAME);
+    if (!unchanged(await deps.idbLastWrite(name))) return false;
+    await deps.deleteIdbDatabase(name);
   } else {
     return false;
   }
@@ -708,9 +736,10 @@ export async function deleteLegacyStorage(newDb: Pick<MigrationDb, 'query'>, dep
 
 /**
  * Frees the storage that the PostgreSQL 19 upgrade left behind: the migrated
- * old database, and OPFS directories named `galiot` or `galiot-pg19` whose
- * setup never finished (0.6.x builds left those in Safari). Such a directory
- * holds no database. The one in use, `currentDataDir`, is never considered.
+ * old database (see `deleteLegacyStorage`), and OPFS directories named `galiot`
+ * or `galiot-pg19` whose setup never finished (0.6.x builds left those in
+ * Safari). Such a directory holds no database. The one in use,
+ * `currentDataDir`, is never considered.
  *
  * Never rejects. Freeing storage must not stop Galiot from starting, so a
  * refusal is logged and the next load tries again.

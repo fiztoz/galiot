@@ -9,14 +9,21 @@ For the browser’s **Refresh to update** prompt, first-rollout limitations, and
 
 ## Before upgrading: deletion of the old local database
 
-After a successful migration, Galiot deletes the pre-0.6 local database (the
+After a successful migration, Galiot deletes the old local database (the
 PostgreSQL 18 database used by Galiot before 0.7) on the next load. It deletes
 only the copy that was migrated, and only once. If the user chose "Start fresh",
 the unmigrated database stays. The same cleanup removes unfinished OPFS
 directories left by Safari 0.6.x builds, which hold no data.
 
+Galiot keeps the old database when it was used again after the migration, for
+example because you rolled the server back to 0.6 for a while, or when it cannot
+tell. The migration runs only once, so changes made there do not appear in newer
+versions. To see them again, go back to the 0.6 build. An old database that is
+kept stays in that browser until the user clears the site's data.
+
 Close every other Galiot tab before updating. Changes made in an old tab after
-the migration are not copied and are deleted with the old database.
+the migration are not copied. Those made within a minute of it can be deleted
+with the old database.
 
 **Warning:** this deletion is permanent. Users who downgrade to a build before
 0.7 after this cleanup will lose their old local data. See

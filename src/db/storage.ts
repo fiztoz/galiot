@@ -41,6 +41,8 @@ export const STORAGE_RECOVERY_KEY = 'galiot-storage-recovery';
 /** Galiot's own small IndexedDB database for the marker. Not a PGlite database. */
 export const STORAGE_MARKER_IDB_NAME = 'galiot-storage';
 const STORAGE_MARKER_IDB_STORE = 'marker';
+/** The object store Emscripten's IDBFS, and so PGlite, keeps its files in. */
+const IDBFS_STORE = 'FILE_DATA';
 
 /** PGlite's OPFS-AHP state file, present in every directory it has opened. */
 const PGLITE_STATE_FILE = 'state.txt';
@@ -104,7 +106,7 @@ export function dataDirFor(backend: StorageBackend, name: string): string {
 
 /** The parts of a `FileSystemFileHandle` these helpers use. */
 export interface OpfsFileLike {
-  getFile(): Promise<{ text(): Promise<string> }>;
+  getFile(): Promise<{ text(): Promise<string>; lastModified?: number }>;
   createWritable?: () => Promise<{ write(data: string): Promise<void>; close(): Promise<void> }>;
   createSyncAccessHandle?: () => Promise<{
     truncate(size: number): void;
@@ -244,6 +246,24 @@ export async function opfsHasUnfinishedDatabase(root: OpfsDirectoryLike, name: s
     return typeof parsed?.root === 'object' && parsed.root !== null;
   } catch {
     return false;
+  }
+}
+
+/**
+ * When the OPFS database `<name>` was last written (ms since 1970): `missing`
+ * when there is no such directory, null when that cannot be told. PGlite
+ * rewrites its state file each time it opens the database, so this one file
+ * shows any later use.
+ */
+export async function opfsLastWrite(root: OpfsDirectoryLike, name: string): Promise<number | 'missing' | null> {
+  const dir = await getDirectory(root, name);
+  if (!dir) return 'missing';
+  const state = await getFile(dir, PGLITE_STATE_FILE);
+  if (!state) return null;
+  try {
+    return (await state.getFile()).lastModified || null;
+  } catch {
+    return null;
   }
 }
 
@@ -561,6 +581,43 @@ export function deleteIdbDatabase(factory: Pick<IDBFactory, 'deleteDatabase'>, n
     request.onsuccess = () => resolve();
     request.onerror = () => reject(request.error ?? new Error(`Could not delete ${name}.`));
     request.onblocked = () => reject(new Error(`${name} is still open in another tab.`));
+  });
+}
+
+/**
+ * When the PGlite database `name` in IndexedDB was last written (ms since
+ * 1970): `missing` when there is none, null when that cannot be told. PGlite's
+ * file store (Emscripten IDBFS) keeps each file's modification time in an index.
+ */
+export function idbLastWrite(factory: Pick<IDBFactory, 'open'>, name: string): Promise<number | 'missing' | null> {
+  return new Promise((resolve, reject) => {
+    const request = factory.open(name);
+    let missing = false;
+    request.onupgradeneeded = () => {
+      // Opening would create it. Aborting leaves nothing behind.
+      missing = true;
+      request.transaction?.abort();
+    };
+    request.onerror = () => {
+      if (missing) resolve('missing');
+      else reject(request.error ?? new Error(`Could not open ${name}.`));
+    };
+    request.onsuccess = () => {
+      const db = request.result;
+      const done = (value: number | null) => { db.close(); resolve(value); };
+      try {
+        const newest = db.transaction(IDBFS_STORE, 'readonly').objectStore(IDBFS_STORE)
+          .index('timestamp').openKeyCursor(null, 'prev');
+        newest.onsuccess = () => {
+          const key = newest.result?.key;
+          done(key instanceof Date ? key.getTime() || null : null);
+        };
+        newest.onerror = () => done(null);
+      } catch {
+        // Not the layout PGlite writes.
+        done(null);
+      }
+    };
   });
 }
 
