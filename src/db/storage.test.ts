@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, test } from 'bun:test';
 import {
-  chooseDataDir, deleteIdbDatabase, existingDatabase, idbDatabaseName, OPFS_AHP_ATTEMPT_DEADLINE_MS, OpfsAhpHangError,
+  chooseDataDir, deleteIdbDatabase, existingDatabase, idbDatabaseName, idbLastWrite, OPFS_AHP_ATTEMPT_DEADLINE_MS, OpfsAhpHangError,
   opfsAhpUnsupportedEngine, readStorageRecovery, recordStorageBackend, recordStorageRecovery,
   resetOpfsAhpHang, STORAGE_MARKER_FILE, STORAGE_RECOVERY_KEY,
   type MarkerStore, type OpfsDirectoryLike, type OpfsFileLike, type StorageEnv,
@@ -700,5 +700,56 @@ describe('deleteIdbDatabase', () => {
 
   test('rejects with the browser error', async () => {
     await expect(deleteIdbDatabase(factory('error', new DOMException('Refused', 'UnknownError')), 'x')).rejects.toThrow('Refused');
+  });
+});
+
+describe('idbLastWrite', () => {
+  /** A factory that opens a database: absent, or with `newest` as its newest `timestamp` key. */
+  function factory(found: { newest?: unknown } | 'absent' | 'other layout') {
+    const calls: string[] = [];
+    const fire = (request: Record<string, unknown>, event: string) => (request[event] as (() => void) | null)?.();
+    return {
+      calls,
+      open() {
+        const request: Record<string, unknown> = {
+          error: null,
+          transaction: { abort: () => { calls.push('abort'); } },
+          result: {
+            close: () => { calls.push('close'); },
+            transaction: () => {
+              if (found === 'other layout') throw new DOMException('No such store', 'NotFoundError');
+              const cursor: Record<string, unknown> = {
+                result: typeof found === 'object' && 'newest' in found ? { key: found.newest } : null,
+              };
+              queueMicrotask(() => fire(cursor, 'onsuccess'));
+              return { objectStore: () => ({ index: () => ({ openKeyCursor: () => cursor }) }) };
+            },
+          },
+        };
+        queueMicrotask(() => {
+          if (found === 'absent') fire(request, 'onupgradeneeded');
+          fire(request, found === 'absent' ? 'onerror' : 'onsuccess');
+        });
+        return request as unknown as IDBOpenDBRequest;
+      },
+    };
+  }
+
+  test('reads the newest file time and closes the database', async () => {
+    const idb = factory({ newest: new Date(1_796_428_800_000) });
+    expect(await idbLastWrite(idb, '/pglite/galiot')).toBe(1_796_428_800_000);
+    expect(idb.calls).toEqual(['close']);
+  });
+
+  test('does not create a database that is not there', async () => {
+    const idb = factory('absent');
+    expect(await idbLastWrite(idb, '/pglite/galiot')).toBe('missing');
+    expect(idb.calls).toEqual(['abort']);
+  });
+
+  test('is unknown for an empty or unexpected database', async () => {
+    expect(await idbLastWrite(factory({}), 'x')).toBeNull();
+    expect(await idbLastWrite(factory({ newest: 5 }), 'x')).toBeNull();
+    expect(await idbLastWrite(factory('other layout'), 'x')).toBeNull();
   });
 });

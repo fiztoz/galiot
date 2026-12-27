@@ -2193,7 +2193,7 @@ now retry five times over about 30 seconds, on any error.
 
 At the owner's request, `DELETE_LEGACY_STORAGE` is now true (issue #85). This
 supersedes the retention statements in §46 and the "still off" decision in §48;
-the cleanup guards described in §48 are unchanged
+the cleanup guards described in §48 stay, with one more below
 (`src/db/legacyMigration.ts`, `src/workers/pglite.worker.ts`).
 
 On a load that neither migrates nor skips the migration, the worker deletes the
@@ -2202,15 +2202,38 @@ old database recorded as `legacy_source`, once, and only if
 left by Safari 0.6.x builds. A database kept because the user chose "Start
 fresh" is not deleted.
 
-**Release note.** "Galiot now deletes the pre-0.6 local database (PostgreSQL 18,
-used before Galiot 0.7) on the first load after a successful migration, along
-with unfinished Safari 0.6.x OPFS directories. Close every other Galiot tab
-before updating: changes made in an old tab after the migration are not copied
-and are deleted with the old database. **Warning:** this deletion is permanent.
-Users who downgrade to a build before 0.7 after this release will lose their old
-local data."
+**An old database that was used again is kept.** Someone on 0.7 or later could go
+back to 0.6 (a server rollback), work there, and upgrade again. The migration
+runs once, so that work was never copied, and the deletion as first merged
+removed it. Now the old database is deleted only if nothing has written to it
+since the migration:
 
-Not verified: the deletion has still not run in a browser.
+- On OPFS the check reads the modification time of PGlite's `state.txt`, which
+  the engine rewrites each time it opens the database. On IndexedDB it reads the
+  newest file time in the `timestamp` index that Emscripten's IDBFS keeps.
+- That time is compared with `legacy_migrated_at`, plus 60 seconds for the old
+  engine to shut down after the copy. Both already exist for everyone who
+  migrated on 0.7 to 0.10, so no new record is needed.
+- A time that is missing or unreadable means keep.
+
+The cost: opening 0.6 again without changing anything also counts as use. Such a
+copy stays until the user clears the site's data. Nothing in the app shows it;
+the reason is logged to the console on each load.
+
+**Release note.** "Galiot now deletes the old local database (PostgreSQL 18, used
+before Galiot 0.7) on the first load after a successful migration, along with
+unfinished Safari 0.6.x OPFS directories. If you went back to 0.6 after the
+migration and used it there, the old database is kept. Close every other Galiot
+tab before updating: changes made in an old tab after the migration are not
+copied. **Warning:** this deletion is permanent. Users who downgrade to a build
+before 0.7 after this release will lose their old local data."
+
+**Tried** in the built app in Chromium 158 on Linux, with a vault and a
+connection made in the 0.6.3 build, on OPFS and with OPFS hidden so that
+IndexedDB is used: migrated by 0.10.0 and then deleted by this build; and
+migrated by 0.10.0, changed in 0.6.3 more than a minute later, kept by this
+build, and opened again in 0.6.3 with the change in it. On OPFS also: migrated by
+this build and deleted on the next load. Not tried: Firefox, Edge and Safari.
 
 ---
 
