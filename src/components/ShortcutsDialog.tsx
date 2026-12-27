@@ -13,6 +13,7 @@ const GROUPS: { title: string; rows: [string, string][] }[] = [
       ['↑ / ↓', 'Move selection'],
       ['Shift + ↑ / ↓', 'Extend selection'],
       ['Enter or double-click', 'Open file or folder'],
+      ['Right-click or Shift + F10', 'Actions menu'],
       ['Drag onto local pane', 'Download to the mounted folder'],
     ],
   },

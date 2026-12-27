@@ -2148,6 +2148,31 @@ range queries that Grafana sends gave the exact daily totals. The dashboard file
 matches the types of `@grafana/schema` 13.4.1. Not tried: Prometheus 3, the
 dashboard in a running Grafana, and the PodMonitor in a cluster.
 
+## 50. Right-click menu in the file list (2026-12-27)
+
+The file list has its own right-click menu, in list and grid view. No new
+package and no new server surface: every entry was already in the app.
+
+**Only in the file list.** Text fields, the editor, previews, breadcrumbs and
+links keep the browser's menu, so paste, spelling and Copy link still work.
+Shift + right-click always gives the browser's menu.
+
+**One list of actions** (`src/lib/objectActions.ts`) feeds both the menu and the
+selection bar, so they cannot disagree about what is allowed or busy.
+
+**The menu belongs to the view it was opened on.** `Explorer.tsx` compares the
+selection, filters and listing generation on every render, so a refresh, a
+filter, a folder change or a connection change closes it before it can act on
+rows that are gone.
+
+**Tried** in the built app against a stand-in for S3, in Chromium 158 on Linux,
+and with canned data in WebKitGTK 2.52.6, the engine family Safari uses. Opening
+by keyboard was seen in Chromium only. Not tried: Safari itself, Firefox,
+Windows, a real Mac, a phone and a screen reader.
+
+Left out on purpose: long-press on touch (rows can be dragged), a menu in the
+download folder panel, and key hints beside the entries.
+
 ---
 
 ---

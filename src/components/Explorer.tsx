@@ -10,12 +10,8 @@ import {
   RefreshCw,
   Search,
   X,
-  Download,
-  Trash2,
-  Copy,
   Check,
   Loader2,
-  ArrowUp,
   List,
   LayoutGrid,
   Sigma,
@@ -28,6 +24,7 @@ import { listingCredentials, profileConfig, type DeletionPlan } from '../db/obje
 import { DeleteDialog } from './DeleteDialog';
 import { ConfirmDialog } from './ConfirmDialog';
 import { Checkbox } from './Checkbox';
+import { ContextMenu, type MenuPoint } from './ContextMenu';
 import { ShortcutsDialog } from './ShortcutsDialog';
 import { vaultService } from '../vault/vaultService';
 import {
@@ -45,12 +42,13 @@ import {
 } from './ExplorerFilterBar';
 import { formatBytes, formatDate } from '../lib/format';
 import { useExplorerSelection } from '../lib/useExplorerSelection';
+import { folderActions, objectActions, type BusyAction, type ObjectAction, type ObjectActionContext, type ObjectActionId } from '../lib/objectActions';
 import { useListingPages } from '../lib/useListingPages';
 import { CONNECTION_CHANGED, useExplorerBulkActions, type DeleteSnapshot, type ProfileSnapshot } from '../lib/useExplorerBulkActions';
 import { scheduleListingRefresh } from '../transfer/listingRefresh';
 import { PartialEnqueueError, transferManager } from '../transfer/manager';
 import { LocalPane, REMOTE_OBJECT_MIME } from './LocalPane';
-import { FolderOpen, PanelLeftClose, Pencil, Link2, FolderPlus, FolderUp, Files, Info, Snowflake, Command, Keyboard, Rows3 } from 'lucide-react';
+import { FolderOpen, PanelLeftClose, Link2, FolderPlus, FolderUp, Snowflake, Command, Keyboard, Rows3 } from 'lucide-react';
 import { collectDroppedFiles } from '../localfs/dropEntries';
 import { relativeNameOf, uploadKey } from '../transfer/paths';
 import { CommandPalette, type PaletteCommand } from './CommandPalette';
@@ -102,7 +100,18 @@ const EditorPanel = lazy(() =>
   ),
 );
 
-const objectOptionId = (index: number) => `object-option-${index}`;
+const OPTION_ID_PREFIX = 'object-option-';
+const objectOptionId = (index: number) => `${OPTION_ID_PREFIX}${index}`;
+
+/** The selection bar's own order; what each button does and when comes from `objectActions`. */
+const BAR_ORDER: readonly ObjectActionId[] = ['download', 'open', 'share', 'details', 'copy-to', 'copy-uri', 'delete'];
+const BAR_TEAL = 'bg-white dark:bg-zinc-900 border border-teal-200 dark:border-teal-800 text-teal-700 dark:text-teal-300 hover:bg-teal-50 dark:hover:bg-teal-900/40';
+const BAR_PLAIN = 'bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800';
+const BAR_RED = 'bg-white dark:bg-zinc-900 border border-red-200 dark:border-red-900 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40';
+const BAR_TONE: Partial<Record<ObjectActionId, string>> = {
+  download: 'bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-zinc-800 dark:text-zinc-100 hover:bg-zinc-50 dark:hover:bg-zinc-800',
+  details: BAR_PLAIN, 'copy-to': BAR_PLAIN, delete: BAR_RED,
+};
 
 interface ExplorerProps {
   db: AppDB;
@@ -116,7 +125,18 @@ interface ExplorerProps {
 }
 
 type ViewMode = 'list' | 'grid';
-type BusyAction = 'delete' | 'download' | 'stats' | null;
+
+/** An open right-click menu, with the view it was opened on. It is shown only while that view is unchanged. */
+interface OpenMenu {
+  id: number;
+  at: MenuPoint;
+  byKeyboard: boolean;
+  /** Rows the menu acts on; 0 for the menu on empty space. */
+  rowCount: number;
+  selection: ReadonlySet<string>;
+  filters: ObjectFilters;
+  generation: string | undefined;
+}
 
 type DraftSnapshot = { profile: ProfileSnapshot; prefix: string };
 /** A draft carried from an editor on an obsolete connection snapshot to a fresh one. */
@@ -253,6 +273,7 @@ function FolderWorkspace({
   const rowHeight = density === 'compact' ? COMPACT_ROW_HEIGHT : ROW_HEIGHT;
 
   const scrollRef = useRef<HTMLDivElement>(null);
+  const gridRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   const breadcrumbNavRef = useRef<HTMLElement>(null);
@@ -391,6 +412,7 @@ function FolderWorkspace({
   const {
     selected, setSelected, selectedRows, anchorKeyRef, lasso, activeOptionIndex,
     handleRowClick, moveSelection, handleLassoStart, handleLassoMove, handleLassoEnd,
+    cancelLasso, selectForMenu,
   } = useExplorerSelection({
     rows, rowHeight, viewMode, virtualizer, scrollRef, filters: objectFilters, onFiltersChanged,
     listingGeneration: listingPage?.generation,
@@ -470,7 +492,7 @@ function FolderWorkspace({
     planSelectedDeletion, handleDelete, handleCopyUri, handleComputeFolderSize,
   } = useExplorerBulkActions({
     db, profile, assertCurrentProfile, assertProfileRevision, assertNotLocked, report, activeWorkspace, mounted,
-    selected, setSelected, anchorKeyRef, singleDirKey, deleteSelection, deletionRef, closeDelete, setBusyAction,
+    setSelected, anchorKeyRef, deleteSelection, deletionRef, closeDelete, setBusyAction,
     setReplacePrompt, setError, setNotice,
   });
 
@@ -496,7 +518,68 @@ function FolderWorkspace({
     [navigateTo, handleDownload],
   );
 
-  const dialogOpen = paletteOpen || action !== null || details !== null || sharing !== null || bucketSearch !== null || editing !== null ||
+  const [menu, setMenu] = useState<OpenMenu | null>(null);
+  const menuIdRef = useRef(0);
+  // Decided while rendering, so the menu never shows, or acts, on a view that a
+  // refresh, filter or connection change has already replaced.
+  const openMenu = menu && !staleProfile && !navigationPending && menu.selection === selected &&
+    menu.filters === objectFilters && menu.generation === listingPage?.generation &&
+    (menu.rowCount === 0 || menu.rowCount === selectedRows.length) ? menu : null;
+  useEffect(() => {
+    if (menu && !openMenu) setMenu(null);
+  }, [menu, openMenu]);
+  const closeMenu = useCallback(() => setMenu(null), []);
+  /** What last reached the list: a menu key press, or the kind of pointer. */
+  const lastInputRef = useRef<string | null>(null);
+  const focusList = useCallback(() => {
+    (gridRef.current ?? scrollRef.current)?.focus({ preventScroll: true });
+  }, []);
+
+  /** Brings a row into view and returns the place beside it, whether or not it is on the page yet. */
+  const placeAtRow = (index: number): MenuPoint => {
+    const el = scrollRef.current;
+    if (!el) return { x: 0, y: 0 };
+    const grid = viewMode === 'grid';
+    const height = grid ? GRID_ROW_HEIGHT : rowHeight;
+    const top = (grid ? Math.floor(index / gridColumns) : index) * height;
+    if (top < el.scrollTop) el.scrollTop = top;
+    else if (top + height > el.scrollTop + el.clientHeight) el.scrollTop = top + height - el.clientHeight;
+    const rect = el.getBoundingClientRect();
+    const left = grid ? ((index % gridColumns) * el.clientWidth) / gridColumns : 0;
+    const above = rect.top + top - el.scrollTop;
+    return { x: rect.left + left + 40, y: above + height, above };
+  };
+
+  /** One handler for list and grid view, and for the empty space around the rows. */
+  const handleContextMenu = (event: React.MouseEvent<HTMLDivElement>) => {
+    const target = event.target as Element;
+    const input = lastInputRef.current;
+    lastInputRef.current = null;
+    const byKeyboard = input === 'key';
+    // The browser's own menu stays on links and text fields, with Shift + right-click,
+    // and for a long press, which may be the start of a drag.
+    if (target.closest('a[href], input:not([type="checkbox"]), textarea')) return;
+    if ((event.shiftKey && event.button === 2 && !byKeyboard) || input === 'touch') return;
+    event.preventDefault();
+    cancelLasso();
+
+    const option = target.closest(`[id^="${OPTION_ID_PREFIX}"]`);
+    // From the keyboard the browser names the focused element, which is the whole list: use its active row.
+    const index = option ? Number(option.id.slice(OPTION_ID_PREFIX.length)) : byKeyboard ? activeOptionIndex : -1;
+    const row = rows[index];
+    const selection = row ? selectForMenu(row) : selected;
+    const rect = event.currentTarget.getBoundingClientRect();
+    setMenu({
+      id: ++menuIdRef.current,
+      at: !byKeyboard ? { x: event.clientX, y: event.clientY }
+        : row ? placeAtRow(index) : { x: rect.left + 40, y: rect.top + 8 },
+      byKeyboard,
+      rowCount: row ? rows.filter(({ key }) => selection.has(key)).length : 0,
+      selection, filters: objectFilters, generation: listingPage?.generation,
+    });
+  };
+
+  const dialogOpen = openMenu !== null || paletteOpen || action !== null || details !== null || sharing !== null || bucketSearch !== null || editing !== null ||
     deleteSelection !== null || replacePrompt !== null || shortcutsOpen;
   const allowAutoLoad = autoLoad && !staleProfile && !navigationPending && !loading && !error && !nextError && !dialogOpen;
   useLayoutEffect(() => {
@@ -528,6 +611,8 @@ function FolderWorkspace({
       if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
         event.preventDefault();
         moveSelection(event.key === 'ArrowDown' ? 1 : -1, event.shiftKey);
+        // Focus follows the selection, so Shift + F10 opens the list's menu and not the browser's.
+        focusList();
       } else if (event.key === 'Enter' && selected.size === 1) {
         // Let the focused control perform its native action (especially the
         // new-tab and breadcrumb links), regardless of table selection.
@@ -541,7 +626,7 @@ function FolderWorkspace({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [dialogOpen, paletteOpen, moveSelection, rows, selected, handleRowDoubleClick]);
+  }, [dialogOpen, paletteOpen, moveSelection, focusList, rows, selected, handleRowDoubleClick]);
 
 
   /** Copy and new folder run inside S3, on the server. */
@@ -681,6 +766,56 @@ function FolderWorkspace({
 
   const isSearching = debouncedSearch.length > 0;
   const filtersActive = isFilterActive(objectFilters);
+  const actionContext: ObjectActionContext = {
+    busyAction,
+    shareTarget,
+    folderLink: (row) => folderHref(profileId, row.key, pathname),
+    open: handleRowDoubleClick,
+    share: (file, target) => setSharing({ file, target }),
+    details: setDetails,
+    download: (targets) => void handleDownload(targets),
+    copyTo: (row) => setAction({ kind: 'copy', row }),
+    copyUri: (targets) => void handleCopyUri(targets),
+    exactSize: (folder) => void handleComputeFolderSize(folder),
+    requestDelete: (targets) => {
+      if (!targets.length) return;
+      const snapshot = { profile, keys: targets.map(row => row.key), sizes: new Map(
+        targets.filter(row => !row.is_dir).map(row => [row.key, Number(row.size)]),
+      ) };
+      deletionRef.current = { snapshot };
+      setDeleteSelection(snapshot);
+    },
+  };
+  // The bar has never offered Open for a folder; a double-click and the menu do.
+  const barActions = objectActions(selectedRows, actionContext)
+    .filter(({ id }) => id !== 'open' || !selectedRows[0]?.is_dir);
+  const barButton = (action: ObjectAction) => {
+    const Icon = action.busy ? Loader2 : action.icon;
+    return (
+      <button
+        key={action.id}
+        type="button"
+        onClick={action.run}
+        disabled={action.disabled}
+        title={action.id === 'exact-size' ? 'Walk the remote subtree for an exact size' : undefined}
+        className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md font-medium transition-colors disabled:opacity-50 ${BAR_TONE[action.id] ?? BAR_TEAL}`}
+      >
+        <Icon size={13} className={action.busy ? 'animate-spin' : undefined} />
+        {action.label}
+      </button>
+    );
+  };
+  const menuOnRows = openMenu !== null && openMenu.rowCount > 0;
+  const menuItems = !openMenu ? [] : menuOnRows ? objectActions(selectedRows, actionContext) : folderActions({
+    loading,
+    uploadFiles: () => fileInputRef.current?.click(),
+    uploadFolder: () => folderInputRef.current?.click(),
+    newFolder: () => setAction({ kind: 'folder', row: null }),
+    refresh: handleRefresh,
+  });
+  const menuLabel = !menuOnRows ? 'Actions for this folder' : selectedRows.length === 1
+    ? `Actions for ${selectedRows[0]?.filename || selectedRows[0]?.key}` : `Actions for ${selectedRows.length} items`;
+
   const showNoMatchState = !loading && rows.length === 0 && (isSearching || filtersActive);
 
   return (
@@ -1041,9 +1176,22 @@ function FolderWorkspace({
       {/* Virtualized body */}
       <div
         ref={scrollRef}
+        // Takes focus back from the menu when there are no rows.
+        tabIndex={-1}
         className={`flex-1 min-h-0 overflow-y-auto relative ${
           viewMode === 'list' ? 'cursor-crosshair' : ''
         }`}
+        onContextMenu={handleContextMenu}
+        onPointerDownCapture={(event) => { lastInputRef.current = event.pointerType; }}
+        onKeyDownCapture={(event) => {
+          if (event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey)) lastInputRef.current = 'key';
+        }}
+        onClickCapture={(event) => {
+          // On a Mac, a browser may report Ctrl + click as a click too, after it opened the menu.
+          if (!openMenu) return;
+          event.preventDefault();
+          event.stopPropagation();
+        }}
         onMouseDown={handleLassoStart}
         onMouseMove={handleLassoMove}
         onMouseUp={handleLassoEnd}
@@ -1160,6 +1308,7 @@ function FolderWorkspace({
           </div>
         ) : (
           <div
+            ref={gridRef}
             role="grid"
             aria-multiselectable="true"
             aria-label="Objects in this folder"
@@ -1369,119 +1518,11 @@ function FolderWorkspace({
             </span>
           )}
 
-          {singleDirKey && (
-            <button
-              type="button"
-              onClick={() => void handleComputeFolderSize()}
-              disabled={busyAction !== null}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-white dark:bg-zinc-900 border border-teal-200 dark:border-teal-800 text-teal-700 dark:text-teal-300 hover:bg-teal-50 dark:hover:bg-teal-900/40 font-medium transition-colors disabled:opacity-50"
-              title="Walk the remote subtree for an exact size"
-            >
-              {busyAction === 'stats' ? (
-                <Loader2 size={13} className="animate-spin" />
-              ) : (
-                <ArrowUp size={13} />
-              )}
-              Exact size
-            </button>
-          )}
+          {barActions.filter(({ id }) => id === 'exact-size').map(barButton)}
 
           <div className="flex-1" />
 
-          <button
-            type="button"
-            onClick={() => void handleDownload(selectedRows)}
-            disabled={busyAction !== null}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-zinc-800 dark:text-zinc-100 hover:bg-zinc-50 dark:hover:bg-zinc-800 font-medium transition-colors disabled:opacity-50"
-          >
-            {busyAction === 'download' ? (
-              <Loader2 size={13} className="animate-spin" />
-            ) : (
-              <Download size={13} />
-            )}
-            Download
-          </button>
-
-          {selectedRows.length === 1 && !selectedRows[0]?.is_dir && (
-            <>
-            <button
-              type="button"
-              onClick={() => selectedRows[0] && setEditing(selectedRows[0])}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-white dark:bg-zinc-900 border border-teal-200 dark:border-teal-800 text-teal-700 dark:text-teal-300 hover:bg-teal-50 dark:hover:bg-teal-900/40 font-medium transition-colors"
-            >
-              <Pencil size={13} />
-              Open
-            </button>
-
-            <button
-              type="button"
-              disabled={!shareTarget || shareTarget.bucket !== selectedRows[0]?.bucket}
-              onClick={() => {
-                const file = selectedRows[0];
-                if (file && shareTarget && file.profile_id === shareTarget.profile_id && file.bucket === shareTarget.bucket) {
-                  setSharing({ file, target: shareTarget });
-                }
-              }}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-white dark:bg-zinc-900 border border-teal-200 dark:border-teal-800 text-teal-700 dark:text-teal-300 hover:bg-teal-50 dark:hover:bg-teal-900/40 font-medium transition-colors"
-            >
-              <Link2 size={13} />
-              Share
-            </button>
-
-            <button
-              type="button"
-              onClick={() => selectedRows[0] && setDetails(selectedRows[0])}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800 font-medium transition-colors"
-            >
-              <Info size={13} />
-              Details
-            </button>
-            </>
-          )}
-
-          {selectedRows.length === 1 && (
-            <>
-            <button
-              type="button"
-              onClick={() => selectedRows[0] && setAction({ kind: 'copy', row: selectedRows[0] })}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800 font-medium transition-colors"
-            >
-              <Files size={13} />
-              Copy to
-            </button>
-            </>
-          )}
-
-          <button
-            type="button"
-            onClick={() => void handleCopyUri()}
-            disabled={busyAction !== null}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-white dark:bg-zinc-900 border border-teal-200 dark:border-teal-800 text-teal-700 dark:text-teal-300 hover:bg-teal-50 dark:hover:bg-teal-900/40 font-medium transition-colors disabled:opacity-50"
-          >
-            <Copy size={13} />
-            Copy URI
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              if (!selectedRows.length) return;
-              const snapshot = { profile, keys: selectedRows.map(row => row.key), sizes: new Map(
-                selectedRows.filter(row => !row.is_dir).map(row => [row.key, Number(row.size)]),
-              ) };
-              deletionRef.current = { snapshot };
-              setDeleteSelection(snapshot);
-            }}
-            disabled={busyAction !== null || selectedRows.length === 0}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md font-medium transition-colors disabled:opacity-50 bg-white dark:bg-zinc-900 border border-red-200 dark:border-red-900 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40"
-          >
-            {busyAction === 'delete' ? (
-              <Loader2 size={13} className="animate-spin" />
-            ) : (
-              <Trash2 size={13} />
-            )}
-            Delete…
-          </button>
+          {BAR_ORDER.flatMap((id) => barActions.filter((action) => action.id === id)).map(barButton)}
 
           <button
             type="button"
@@ -1557,6 +1598,11 @@ function FolderWorkspace({
     {sharing && (
       <ShareDialog db={db} target={sharing.target} file={sharing.file}
         currentIdentity={shareTarget?.target_identity} onClose={() => setSharing(null)} />
+    )}
+
+    {openMenu && (
+      <ContextMenu key={openMenu.id} label={menuLabel} items={menuItems} at={openMenu.at} focusFirst={openMenu.byKeyboard}
+        scrollRef={scrollRef} returnFocus={focusList} onClose={closeMenu} />
     )}
 
     {details && (

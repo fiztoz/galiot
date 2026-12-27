@@ -8,6 +8,7 @@ import { localFileExists, localFolder } from '../transfer/download';
 import { transferManager } from '../transfer/manager';
 import { underFolder } from '../transfer/paths';
 import { vaultService } from '../vault/vaultService';
+import type { BusyAction } from './objectActions';
 
 export type ProfileSnapshot = ConnectionRow & { profile_revision: string };
 export interface DeleteSnapshot {
@@ -33,14 +34,12 @@ interface ExplorerBulkActionsOptions {
   report: (kind: 'notice' | 'error', text: string) => void;
   activeWorkspace: RefObject<boolean>;
   mounted: RefObject<boolean>;
-  selected: ReadonlySet<string>;
   setSelected: Dispatch<SetStateAction<ReadonlySet<string>>>;
   anchorKeyRef: RefObject<string | null>;
-  singleDirKey: string;
   deleteSelection: DeleteSnapshot | null;
   deletionRef: RefObject<{ snapshot: DeleteSnapshot; plan?: DeletionPlan } | null>;
   closeDelete: () => void;
-  setBusyAction: Dispatch<SetStateAction<'delete' | 'download' | 'stats' | null>>;
+  setBusyAction: Dispatch<SetStateAction<BusyAction>>;
   setReplacePrompt: (prompt: {
     files: { key: string; size: number; name: string }[];
     handle: FileSystemDirectoryHandle;
@@ -54,7 +53,7 @@ interface ExplorerBulkActionsOptions {
 /** Download, local download, delete, copy URI and folder-size handlers for the current selection. */
 export function useExplorerBulkActions({
   db, profile, assertCurrentProfile, assertProfileRevision, assertNotLocked, report, activeWorkspace, mounted,
-  selected, setSelected, anchorKeyRef, singleDirKey, deleteSelection, deletionRef, closeDelete, setBusyAction,
+  setSelected, anchorKeyRef, deleteSelection, deletionRef, closeDelete, setBusyAction,
   setReplacePrompt, setError, setNotice,
 }: ExplorerBulkActionsOptions) {
   const { id: profileId, bucket, endpoint, region, path_style: pathStyle, profile_revision: profileRevision } = profile;
@@ -289,23 +288,22 @@ export function useExplorerBulkActions({
     }
   }, [db, deleteSelection, assertCurrentProfile, assertNotLocked, closeDelete, report, setSelected, anchorKeyRef, deletionRef, activeWorkspace, mounted, setBusyAction, setError]);
 
-  const handleCopyUri = useCallback(async () => {
-    const uriList = [...selected].map((key) => `s3://${bucket}/${key}`).join('\n');
+  const handleCopyUri = useCallback(async (targets: ObjectRow[]) => {
+    const uriList = targets.map((row) => `s3://${bucket}/${row.key}`).join('\n');
     try {
       await navigator.clipboard.writeText(uriList);
-      setNotice(`Copied ${selected.size} S3 URI${selected.size === 1 ? '' : 's'}.`);
+      setNotice(`Copied ${targets.length} S3 URI${targets.length === 1 ? '' : 's'}.`);
     } catch {
       setNotice('Clipboard unavailable in this context.');
     }
-  }, [bucket, selected, setNotice]);
+  }, [bucket, setNotice]);
 
   /** Walks the remote subtree so the roll-up becomes exact (cache-aware, capped). */
-  const handleComputeFolderSize = useCallback(async () => {
-    if (!singleDirKey) return;
+  const handleComputeFolderSize = useCallback(async (folder: ObjectRow) => {
     setBusyAction('stats');
     setError(null);
     try {
-      const result = await harvestFolderStats(db, profile, singleDirKey);
+      const result = await harvestFolderStats(db, profile, folder.key);
       setNotice(
         result.truncated
           ? `Scanned ${result.entryCount.toLocaleString()} entries before the safety cap — the size shown is a lower bound.`
@@ -317,7 +315,7 @@ export function useExplorerBulkActions({
       setBusyAction(null);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [db, profileId, bucket, endpoint, region, pathStyle, singleDirKey]);
+  }, [db, profileId, bucket, endpoint, region, pathStyle]);
 
   return {
     handleDownload, enqueueLocalDownloads, handleDownloadToLocal,
