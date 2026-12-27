@@ -922,3 +922,222 @@ test('Exact size walks the selected folder and reports the scan', async () => {
     expect(roots).toEqual(['docs/']);
   });
 });
+
+// The right-click menu inside the real folder view.
+
+/** A folder and three files, with a list tall enough for its rows to be drawn. */
+async function withMenuList(run: (fixture: Fixture & {
+  row: (name: string) => HTMLElement;
+  scroller: () => HTMLElement;
+  fire: (target: Element, type: string, init?: object) => Promise<Event>;
+  rightClick: (target: Element, init?: object) => Promise<Event>;
+  key: (key: string, init?: object) => Promise<void>;
+  menu: () => HTMLElement | null;
+  item: (label: string) => HTMLElement;
+  calls: { op: string; args: Record<string, unknown> }[];
+}) => Promise<void>, next?: string) {
+  await withExplorer(async (fixture) => {
+    const { container, profile, render, until } = fixture;
+    for (const [name, value] of [['clientWidth', 900], ['clientHeight', 400]] as const) {
+      Object.defineProperty(window.HTMLElement.prototype, name, { configurable: true, get: () => value });
+    }
+    const calls: { op: string; args: Record<string, unknown> }[] = [];
+    vaultService.call = (async (op: string, args: Record<string, unknown>) => {
+      if (op === 's3.list') return { ...classedPage(), prefixes: ['docs/'], isTruncated: !!next, nextContinuationToken: next };
+      calls.push({ op, args });
+      if (op === 's3.head') return {};
+      if (op === 's3.delete') return { deleted: args.keys, errors: [] };
+      throw new Error(`Unexpected operation: ${op}`);
+    }) as typeof vaultService.call;
+    const fire = async (target: Element, type: string, init: object = {}) => {
+      const Kind = type.startsWith('key') ? window.KeyboardEvent : type.startsWith('pointer') ? window.PointerEvent : window.MouseEvent;
+      const event = new Kind(type, { bubbles: true, cancelable: true, ...init }) as unknown as Event;
+      await act(async () => { target.dispatchEvent(event); });
+      return event;
+    };
+    const menu = () => container.querySelector<HTMLElement>('[role="menu"]');
+    await render(profile);
+    await until(() => container.querySelectorAll('[id^="object-option-"]').length === 4);
+    await run({ ...fixture, calls, fire, menu,
+      row: name => container.querySelector<HTMLElement>(`[id^="object-option-"][aria-label="${name}"]`)!,
+      scroller: () => container.querySelector('[role="grid"]')!.parentElement!,
+      rightClick: async (target, init) => {
+        await fire(target, 'pointerdown', { button: 2, pointerType: 'mouse' });
+        await fire(target, 'mousedown', { button: 2 });
+        return fire(target, 'contextmenu', { button: 2, clientX: 50, clientY: 50, ...init });
+      },
+      key: async (key, init) => { await fire(document.activeElement ?? document.body, 'keydown', { key, ...init }); },
+      item: label => [...menu()!.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent === label)!,
+    });
+  });
+}
+
+test('a right-click acts on the row under it, or on the whole selection when the row is part of it', async () => {
+  await withMenuList(async ({ container, button, row, rightClick, menu, scroller, fire }) => {
+    const label = () => menu()?.getAttribute('aria-label');
+    for (const view of ['List view', 'Grid view']) {
+      await act(async () => container.querySelector<HTMLElement>(`button[title="${view}"]`)!.click());
+      await fire(row('a.txt'), 'click');
+      await fire(row('b.txt'), 'click', { ctrlKey: true });
+      expect((await rightClick(row('b.txt'))).defaultPrevented).toBe(true);
+      expect(label()).toBe('Actions for 2 items');
+      expect(container.textContent).toContain('2 selected');
+
+      await rightClick(row('c.txt'));
+      expect(label()).toBe('Actions for c.txt');
+      expect(container.textContent).toContain('1 selected · 300 B');
+      await rightClick(row('docs (folder)'));
+      expect(label()).toBe('Actions for docs');
+
+      await fire(row('a.txt'), 'mousedown');
+      await fire(row('a.txt'), 'click');
+      await rightClick(scroller());
+      expect(label()).toBe('Actions for this folder');
+      expect(container.textContent).toContain('1 selected · 100 B');
+      await fire(document.body, 'mousedown');
+      await act(async () => button('Clear selection')!.click());
+    }
+  });
+});
+
+test('the selection bar keeps its own buttons for a file, a folder and several items', async () => {
+  await withMenuList(async ({ container, button, row, fire }) => {
+    const bar = () => [...button('Clear selection')!.parentElement!.querySelectorAll('button')]
+      .map(({ textContent }) => textContent).filter(Boolean).join(', ');
+    await fire(row('a.txt'), 'click');
+    expect(bar()).toBe('Download, Open, Share, Details, Copy to, Copy URI, Delete…');
+    await fire(row('docs (folder)'), 'click');
+    expect(bar()).toBe('Exact size, Download, Copy to, Copy URI, Delete…');
+    await fire(row('b.txt'), 'click', { ctrlKey: true });
+    expect(bar()).toBe('Download, Copy URI, Delete…');
+    expect(container.querySelector('[role="menu"]')).toBeNull();
+  });
+});
+
+test('the browser keeps its own menu with Shift, on links, in text fields and for a long press', async () => {
+  await withMenuList(async ({ container, row, rightClick, menu, fire }) => {
+    const search = container.querySelector('input[placeholder="Search objects…"]')!;
+    const link = row('docs (folder)').querySelector('a')!;
+    for (const event of [
+      await rightClick(row('a.txt'), { shiftKey: true }), await rightClick(link), await rightClick(search),
+      await rightClick(container.querySelector('nav a')!),
+    ]) expect(event.defaultPrevented).toBe(false);
+    await fire(row('a.txt'), 'pointerdown', { pointerType: 'touch' });
+    expect((await fire(row('a.txt'), 'contextmenu')).defaultPrevented).toBe(false);
+    expect(menu()).toBeNull();
+    expect(container.textContent).not.toContain('selected');
+  });
+});
+
+test('Shift + F10 opens the menu of the active row, and the list ignores its keys meanwhile', async () => {
+  await withMenuList(async ({ container, key, menu, fire }) => {
+    const list = container.querySelector<HTMLElement>('[role="grid"]')!;
+    await key('ArrowDown');
+    await key('ArrowDown');
+    expect(document.activeElement === list).toBe(true);
+    expect(container.textContent).toContain('1 selected · 100 B');
+    // The browser names the focused list, not the row, and Shift is still down.
+    await key('F10', { shiftKey: true });
+    await fire(list, 'contextmenu', { shiftKey: true, clientX: 450, clientY: 200 });
+    expect(menu()!.getAttribute('aria-label')).toBe('Actions for a.txt');
+    expect(document.activeElement!.textContent).toBe('Open');
+    await key('ArrowDown');
+    expect(document.activeElement!.textContent).toBe('Share');
+    expect(container.textContent).toContain('1 selected · 100 B');
+    await key('Escape');
+    expect(menu()).toBeNull();
+    expect(document.activeElement === list).toBe(true);
+    await key('ArrowDown');
+    expect(container.textContent).toContain('1 selected · 200 B');
+  });
+});
+
+test('opening the menu cancels a lasso, and a late Ctrl + click does not change the selection', async () => {
+  await withMenuList(async ({ container, scroller, fire, menu, row }) => {
+    await fire(scroller(), 'mousedown', { button: 0, ctrlKey: true, clientX: 10, clientY: 5 });
+    await fire(scroller(), 'contextmenu', { button: 0, ctrlKey: true, clientX: 10, clientY: 5 });
+    expect(menu()!.getAttribute('aria-label')).toBe('Actions for this folder');
+    await fire(scroller(), 'mousemove', { clientX: 200, clientY: 100 });
+    await fire(scroller(), 'mouseup', { clientX: 200, clientY: 100 });
+    expect(container.textContent).not.toContain('selected');
+
+    await fire(row('a.txt'), 'mousedown', { button: 0, ctrlKey: true });
+    await fire(row('a.txt'), 'contextmenu', { button: 0, ctrlKey: true });
+    await fire(row('a.txt'), 'click', { ctrlKey: true });
+    await act(async () => row('a.txt').querySelector<HTMLElement>('input')!.click());
+    expect(menu()!.getAttribute('aria-label')).toBe('Actions for a.txt');
+    expect(container.textContent).toContain('1 selected · 100 B');
+  });
+});
+
+test('a refresh, a filter or a connection change closes the menu', async () => {
+  await withMenuList(async ({ db, profile, container, button, row, scroller, rightClick, menu, until }) => {
+    const settled = () => until(() => container.querySelectorAll('[id^="object-option-"]').length === 4 && !button('Refresh listing')!.disabled);
+    const change = async (apply: () => Promise<unknown>) => {
+      for (const target of ['row', 'space']) {
+        await settled();
+        await rightClick(target === 'row' ? row('a.txt') : scroller());
+        expect(menu()).not.toBeNull();
+        await apply();
+        await until(() => menu() === null);
+      }
+    };
+    await change(() => act(async () => button('Refresh listing')!.click()));
+    await change(() => act(async () => { await db.query('UPDATE profiles SET encrypted_credentials = $2 WHERE id = $1',
+      [profile.id, JSON.stringify({ iv: crypto.randomUUID(), ciphertext: 'peer' })]); }));
+    await settled();
+    await rightClick(row('a.txt'));
+    await act(async () => button('Filters')!.click());
+    await act(async () => container.querySelector<HTMLButtonElement>('#filter-storage-class')!.click());
+    const glacier = [...container.querySelectorAll<HTMLElement>('[role="option"]')].find(option => option.textContent === 'GLACIER')!;
+    await act(async () => glacier.click());
+    await until(() => menu() === null);
+  });
+});
+
+test('Delete… opens the review for exactly the rows of the menu, and deletes nothing by itself', async () => {
+  await withMenuList(async ({ container, button, row, rightClick, item, menu, calls, until, fire }) => {
+    await fire(row('b.txt'), 'click');
+    await rightClick(row('c.txt'));
+    await act(async () => item('Delete…').click());
+    expect(menu()).toBeNull();
+    await until(() => button('Delete 1 object')?.disabled === false);
+    expect(calls.filter(({ op }) => op === 's3.delete')).toEqual([]);
+    await act(async () => button('Delete 1 object')!.click());
+    await until(() => container.textContent!.includes('Deleted 1 object(s).'));
+    expect(calls.filter(({ op }) => op === 's3.delete').map(({ args }) => args.keys)).toEqual([['c.txt']]);
+  });
+});
+
+test('Copy to and New folder keep the focus in their text box', async () => {
+  await withMenuList(async ({ button, row, scroller, rightClick, item }) => {
+    for (const [target, label] of [[() => row('a.txt'), 'Copy to'], [scroller, 'New folder']] as const) {
+      await rightClick(target());
+      await act(async () => item(label).click());
+      expect(document.activeElement!.tagName).toBe('INPUT');
+      await act(async () => button('Close dialog')!.click());
+    }
+  });
+});
+
+test('loading the next page waits while the menu is open', async () => {
+  await withMenuList(async ({ row, rightClick, menu, key, until }) => {
+    const nativeSet = window.setTimeout.bind(window);
+    let waits = 0;
+    Object.defineProperty(window, 'setTimeout', { configurable: true, value: (run: TimerHandler, delay?: number) => {
+      if (delay === undefined || delay > 5000 || delay <= 4000) return nativeSet(run, delay);
+      waits++;
+      return nativeSet(() => {}, 0);
+    } });
+    try {
+      await rightClick(row('a.txt'));
+      expect(menu()).not.toBeNull();
+      await act(async () => { await Bun.sleep(30); });
+      expect(waits).toBe(0);
+      await key('Escape');
+      await until(() => waits === 1);
+    } finally {
+      Object.defineProperty(window, 'setTimeout', { configurable: true, value: nativeSet });
+    }
+  }, 'next');
+});

@@ -171,10 +171,29 @@ export function useExplorerSelection({
     [rows, rowHeight, scrollRef],
   );
 
+  /** Opening a menu ends a lasso: on a Mac, Ctrl + click starts one and opens the menu together. */
+  const cancelLasso = useCallback(() => {
+    lassoOriginRef.current = null;
+    setLasso(null);
+  }, []);
+
+  /**
+   * The selection a right-click on `row` acts on: the current one when the row
+   * is part of it, else that row alone.
+   */
+  const selectForMenu = useCallback((row: ObjectRow): ReadonlySet<string> => {
+    if (selected.has(row.key)) return selected;
+    const only = new Set([row.key]);
+    anchorKeyRef.current = row.key;
+    setSelected(only);
+    return only;
+  }, [selected]);
+
   const selectedRows = useMemo(() => rows.filter((r) => selected.has(r.key)), [rows, selected]);
 
   return {
     selected, setSelected, selectedRows, anchorKeyRef, lasso, activeOptionIndex,
     handleRowClick, moveSelection, handleLassoStart, handleLassoMove, handleLassoEnd,
+    cancelLasso, selectForMenu,
   };
 }
