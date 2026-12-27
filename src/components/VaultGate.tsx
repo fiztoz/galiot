@@ -15,8 +15,10 @@ interface VaultGateProps {
 }
 
 type GateState = 'loading' | 'error' | 'create' | 'unlock' | 'unlocked';
-const GATE_LAYOUT = 'flex-1 flex flex-col items-center justify-center p-6 bg-zinc-50/50 dark:bg-zinc-950/50';
-const GATE_CARD = 'bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-2xl p-8 max-w-md w-full shadow-lg shadow-zinc-200/50 dark:shadow-none';
+// The app shell clips its content, so the gate scrolls itself in a short window. The card centers
+// with auto margins: `justify-center` would push its top edge out of scroll reach.
+const GATE_LAYOUT = 'flex-1 min-h-0 overflow-y-auto flex flex-col items-center p-6 bg-zinc-50/50 dark:bg-zinc-950/50';
+const GATE_CARD = 'my-auto bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-2xl p-8 max-w-md w-full shadow-lg shadow-zinc-200/50 dark:shadow-none';
 
 export function VaultGate({ db, children, onUnlockChange }: VaultGateProps) {
   const [state, setState] = useState<GateState>('loading');
